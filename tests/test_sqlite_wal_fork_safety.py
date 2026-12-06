@@ -1,7 +1,9 @@
 import os
+import signal
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
@@ -69,6 +71,19 @@ class TestSqliteWalForkSafety(unittest.TestCase):
                 main_mod.arg_parser()
 
         self.assertEqual(disposed, [True])
+
+        # 当启动异常与 engine.dispose() 同时失败时，不应覆盖原始启动异常
+        with patch.object(sys, 'argv', ['biliup', 'start']), \
+                patch.object(main_mod.platform, 'system', return_value='Linux'), \
+                patch.object(db_mod, 'SessionLocal', side_effect=_fake_session_local), \
+                patch.object(db_mod, 'init', return_value=False), \
+                patch.object(models_mod.engine, 'dispose', side_effect=OSError('dispose failed')), \
+                patch.object(main_mod.config, 'load', side_effect=FileNotFoundError), \
+                patch.object(main_mod.config, 'load_from_db', side_effect=RuntimeError('original boom')):
+            with self.assertLogs('biliup', level='WARNING') as warn_logs:
+                with self.assertRaisesRegex(RuntimeError, 'original boom'):
+                    main_mod.arg_parser()
+        self.assertTrue(any('dispose failed' in msg for msg in warn_logs.output))
 
     def test_daemonize_parent_and_intermediate_child_use_os_exit(self):
         d = daemon_mod.Daemon('watch_test.pid', lambda: None)
@@ -160,18 +175,21 @@ class TestSqliteWalForkSafety(unittest.TestCase):
                         db.commit()
 
                     # 刻意不手动调用 eng.dispose()，保持连接留在 QueuePool 中，
-                    # 验证 models.py 模块加载时注册的 os.register_at_fork 回调自动清理并保护子进程。
+                    # 验证 models.py 模块加载时注册的 os.register_at_fork 回调自动清理并保护父子进程。
                     self.assertGreater(eng.pool.checkedin(), 0)
+                    old_pool = eng.pool
 
                     pid = os.fork()
                     if pid == 0:
                         try:
+                            if eng.pool is old_pool:
+                                os._exit(4)
                             errors = []
 
                             def _worker(idx):
                                 try:
                                     with session_cls() as s:
-                                        s.execute(text('INSERT INTO t (val) VALUES (:v)'), {'v': f'w_{idx}'})
+                                        s.execute(text('INSERT INTO t (val) VALUES (:v)'), {'v': f'child_{idx}'})
                                         s.commit()
                                         rows = s.execute(text('SELECT count(*) FROM t')).scalar()
                                         assert rows >= 2
@@ -187,9 +205,45 @@ class TestSqliteWalForkSafety(unittest.TestCase):
                         except BaseException:
                             os._exit(3)
 
-                    _, status = os.waitpid(pid, 0)
-                    self.assertTrue(os.WIFEXITED(status))
-                    self.assertEqual(os.WEXITSTATUS(status), 0)
+                    reaped = False
+                    try:
+                        # 父进程侧同样验证 fork 前 hook 已替换旧池，并并发读写后 dispose 模拟父进程退出关闭连接
+                        self.assertIsNot(eng.pool, old_pool)
+                        with session_cls() as parent_db:
+                            parent_db.execute(text("INSERT INTO t (val) VALUES ('parent_after_fork')"))
+                            parent_db.commit()
+                        eng.dispose()
+
+                        deadline = time.monotonic() + 15.0
+                        status = None
+                        while time.monotonic() < deadline:
+                            waited_pid, waited_status = os.waitpid(pid, os.WNOHANG)
+                            if waited_pid == pid:
+                                status = waited_status
+                                reaped = True
+                                break
+                            time.sleep(0.05)
+
+                        self.assertIsNotNone(status, 'fork 子进程在 15s 内未退出')
+                        self.assertTrue(os.WIFEXITED(status))
+                        self.assertEqual(os.WEXITSTATUS(status), 0)
+
+                        with session_cls() as verify_db:
+                            vals = {row[0] for row in verify_db.execute(text('SELECT val FROM t')).all()}
+                        self.assertIn('before_fork', vals)
+                        self.assertIn('parent_after_fork', vals)
+                        for idx in range(4):
+                            self.assertIn(f'child_{idx}', vals)
+                    finally:
+                        if not reaped:
+                            try:
+                                os.kill(pid, signal.SIGKILL)
+                            except OSError:
+                                pass
+                            try:
+                                os.waitpid(pid, 0)
+                            except OSError:
+                                pass
             finally:
                 eng.dispose()
 

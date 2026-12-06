@@ -89,6 +89,7 @@ def arg_parser():
     if not is_stop:
         from biliup.database.db import SessionLocal, init
         from biliup.database.models import engine
+        startup_exc = None
         try:
             with SessionLocal() as db:
                 from_config = False
@@ -101,9 +102,20 @@ def arg_parser():
                     if from_config:
                         config.save_to_db(db)
                 config.load_from_db(db)
+        except BaseException as exc:
+            startup_exc = exc
+            raise
         finally:
             # 释放启动阶段打开的数据库连接池，避免后续 daemon.start()/restart() fork 继承 SQLite WAL 句柄
-            engine.dispose()
+            try:
+                engine.dispose()
+            except Exception as dispose_err:
+                if startup_exc is not None:
+                    logging.getLogger('biliup').warning(
+                        f'启动异常处理期间释放数据库连接池失败: {dispose_err}'
+                    )
+                else:
+                    raise
         # db.remove()
         _deep_merge_dict(LOG_CONF, config.get('LOGGING') or {})
         if args.verbose:
