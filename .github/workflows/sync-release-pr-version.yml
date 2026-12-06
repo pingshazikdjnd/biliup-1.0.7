@@ -1,7 +1,9 @@
 name: Sync Release PR Version
 
 on:
-  pull_request_target:
+  # 仅处理同仓库 changeset-release/dev-1.0.7 发版 PR；公开仓库默认限制 pull_request_target，
+  # 同仓库 pull_request 既支持 write token 与 edited/synchronize，也能由 GitHub 自动隔离 fork PR 写权限
+  pull_request:
     types: [synchronize, edited]
     branches:
       - dev-1.0.7
@@ -23,7 +25,7 @@ jobs:
     if: >-
       !endsWith(github.actor, '[bot]') && (
         (
-          github.event_name == 'pull_request_target' &&
+          github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository &&
           github.event.pull_request.base.ref == 'dev-1.0.7' &&
           github.event.pull_request.head.ref == 'changeset-release/dev-1.0.7' &&
@@ -138,7 +140,7 @@ jobs:
                 process.exit(0);
               }
               checkWritePermission("`/version`");
-            } else if (eventName === "pull_request_target" && eventAction === "edited") {
+            } else if (eventName === "pull_request" && eventAction === "edited") {
               const eventPayload = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
               if (!eventPayload.changes || !("body" in eventPayload.changes)) {
                 write("should_run", "false");
