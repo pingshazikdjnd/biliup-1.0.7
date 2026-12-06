@@ -9,6 +9,11 @@ const STRICT_SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const VERSION_HEADING_RE = /^## (\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\s*$/;
 const MSI_MAX_MAJOR_MINOR = 255;
 const MSI_MAX_PATCH = 65535;
+const DEFAULT_RELEASE_PACKAGE_NAME = "biliup";
+
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 export const MANAGED_FILES = [
   "package.json",
   "package-lock.json",
@@ -70,6 +75,127 @@ export function parseVersionCommand(commentBody) {
     };
   }
   return { matched: true, version: rawVersion, error: null };
+}
+
+export function parseReleasePrBodyVersion(
+  prBody,
+  { packageName = DEFAULT_RELEASE_PACKAGE_NAME } = {},
+) {
+  if (typeof prBody !== "string") {
+    return { found: false, version: null, raw: null, error: null };
+  }
+  const headingRe = new RegExp(`^##\\s+${escapeRegExp(packageName)}@(.*)$`);
+  const lines = prBody.replace(/\r\n/g, "\n").split("\n");
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (fenceChar) {
+      if (
+        fenceMatch &&
+        fenceMatch[1][0] === fenceChar &&
+        fenceMatch[1].length >= fenceLen &&
+        fenceMatch[2].trim() === ""
+      ) {
+        fenceChar = "";
+        fenceLen = 0;
+      }
+      continue;
+    }
+    if (fenceMatch) {
+      fenceChar = fenceMatch[1][0];
+      fenceLen = fenceMatch[1].length;
+      continue;
+    }
+    const m = line.match(headingRe);
+    if (!m) continue;
+
+    const raw = m[1].trim();
+    if (!raw) {
+      return {
+        found: true,
+        version: null,
+        raw: "",
+        error: `PR 描述中的 \`## ${packageName}@\` 缺少版本号，示例：\`## ${packageName}@1.2.301\``,
+      };
+    }
+    if (/\s/.test(raw)) {
+      return {
+        found: true,
+        version: null,
+        raw,
+        error: `PR 描述中的 \`## ${packageName}@${raw}\` 包含多余内容，示例：\`## ${packageName}@1.2.301\``,
+      };
+    }
+    const stripped = raw.replace(/^[vV]/, "");
+    if (!stripped) {
+      return {
+        found: true,
+        version: null,
+        raw,
+        error: `PR 描述中的 \`## ${packageName}@${raw}\` 缺少版本号，示例：\`## ${packageName}@1.2.301\``,
+      };
+    }
+    if (/^[vV]/.test(stripped)) {
+      return {
+        found: true,
+        version: null,
+        raw,
+        error: `PR 描述中的 \`## ${packageName}@${raw}\` 包含多余前缀，示例：\`## ${packageName}@1.2.301\``,
+      };
+    }
+    return { found: true, version: stripped, raw, error: null };
+  }
+
+  return { found: false, version: null, raw: null, error: null };
+}
+
+export function replaceReleasePrBodyVersion(
+  prBody,
+  newVersion,
+  { packageName = DEFAULT_RELEASE_PACKAGE_NAME } = {},
+) {
+  if (typeof prBody !== "string") {
+    return { content: prBody, replaced: false };
+  }
+  const headingRe = new RegExp(`^##\\s+${escapeRegExp(packageName)}@(.*)$`);
+  const eol = prBody.includes("\r\n") ? "\r\n" : "\n";
+  const lines = prBody.replace(/\r\n/g, "\n").split("\n");
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (fenceChar) {
+      if (
+        fenceMatch &&
+        fenceMatch[1][0] === fenceChar &&
+        fenceMatch[1].length >= fenceLen &&
+        fenceMatch[2].trim() === ""
+      ) {
+        fenceChar = "";
+        fenceLen = 0;
+      }
+      continue;
+    }
+    if (fenceMatch) {
+      fenceChar = fenceMatch[1][0];
+      fenceLen = fenceMatch[1].length;
+      continue;
+    }
+    if (!headingRe.test(line)) continue;
+
+    const desired = `## ${packageName}@${newVersion}`;
+    if (line === desired) {
+      return { content: prBody, replaced: false };
+    }
+    lines[i] = desired;
+    return { content: lines.join(eol), replaced: true };
+  }
+
+  return { content: prBody, replaced: false };
 }
 
 export function compareSemver(a, b) {

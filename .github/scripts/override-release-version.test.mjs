@@ -11,7 +11,9 @@ import {
   compareSemver,
   findTopChangelogVersion,
   overrideReleaseVersion,
+  parseReleasePrBodyVersion,
   parseVersionCommand,
+  replaceReleasePrBodyVersion,
   replaceTopChangelogVersion,
   validateTargetVersion,
 } from "./override-release-version.mjs";
@@ -129,6 +131,94 @@ test("parseVersionCommand handles valid and invalid comments", () => {
     version: null,
     error: null,
   });
+});
+
+test("parseReleasePrBodyVersion and replaceReleasePrBodyVersion handle release PR bodies safely", () => {
+  const sampleBody = [
+    "This PR was opened by the Changesets release action.",
+    "",
+    "```md",
+    "## biliup@9.9.9",
+    "```",
+    "",
+    "# Releases",
+    "## biliup@1.2.4",
+    "",
+    "### Patch Changes",
+    "",
+    "- fix: 修复问题 (#35)",
+    "",
+    "## Summary by cubic",
+    "Bumps all packages to version 1.2.4.",
+  ].join("\n");
+
+  assert.deepEqual(parseReleasePrBodyVersion(sampleBody), {
+    found: true,
+    version: "1.2.4",
+    raw: "1.2.4",
+    error: null,
+  });
+
+  // 支持可选的单个 v/V 前缀
+  assert.deepEqual(
+    parseReleasePrBodyVersion(sampleBody.replace("## biliup@1.2.4", "## biliup@v1.2.301")),
+    {
+      found: true,
+      version: "1.2.301",
+      raw: "v1.2.301",
+      error: null,
+    },
+  );
+
+  // 非法格式应明确报错（空版本、多余前缀、多余参数）
+  const emptyVer = parseReleasePrBodyVersion("# Releases\n## biliup@\n");
+  assert.equal(emptyVer.found, true);
+  assert.ok(emptyVer.error);
+
+  const bareV = parseReleasePrBodyVersion("# Releases\n## biliup@v\n");
+  assert.equal(bareV.found, true);
+  assert.ok(bareV.error);
+
+  const doubleV = parseReleasePrBodyVersion("# Releases\n## biliup@vv1.2.301\n");
+  assert.equal(doubleV.found, true);
+  assert.ok(doubleV.error);
+
+  const extraTokens = parseReleasePrBodyVersion("# Releases\n## biliup@1.2.301 extra\n");
+  assert.equal(extraTokens.found, true);
+  assert.ok(extraTokens.error);
+
+  // 无标题或仅在代码块内出现时返回 found: false
+  assert.deepEqual(parseReleasePrBodyVersion("```md\n## biliup@1.2.301\n```"), {
+    found: false,
+    version: null,
+    raw: null,
+    error: null,
+  });
+  assert.deepEqual(parseReleasePrBodyVersion(null), {
+    found: false,
+    version: null,
+    raw: null,
+    error: null,
+  });
+
+  // 反向同步替换 PR 描述中的版本标题（保留代码块与其余内容）
+  const replaced = replaceReleasePrBodyVersion(sampleBody, "1.2.301");
+  assert.equal(replaced.replaced, true);
+  assert.ok(replaced.content.includes("## biliup@1.2.301"));
+  assert.ok(replaced.content.includes("```md\n## biliup@9.9.9\n```"));
+  assert.ok(replaced.content.includes("## Summary by cubic"));
+  assert.ok(!replaced.content.includes("## biliup@1.2.4"));
+
+  // 已一致时应为 no-op
+  const noop = replaceReleasePrBodyVersion(replaced.content, "1.2.301");
+  assert.equal(noop.replaced, false);
+  assert.equal(noop.content, replaced.content);
+
+  // 保留 CRLF 换行符
+  const crlfBody = "# Releases\r\n## biliup@v1.2.301\r\n\r\n- fix: test\r\n";
+  const crlfReplaced = replaceReleasePrBodyVersion(crlfBody, "1.2.301");
+  assert.equal(crlfReplaced.replaced, true);
+  assert.equal(crlfReplaced.content, "# Releases\r\n## biliup@1.2.301\r\n\r\n- fix: test\r\n");
 });
 
 test("validateTargetVersion enforces strict SemVer, monotonic upgrade, and MSI bounds", () => {

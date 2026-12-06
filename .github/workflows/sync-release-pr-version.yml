@@ -2,7 +2,7 @@ name: Sync Release PR Version
 
 on:
   pull_request_target:
-    types: [synchronize]
+    types: [synchronize, edited]
     branches:
       - dev-1.0.7
   issue_comment:
@@ -26,7 +26,11 @@ jobs:
           github.event_name == 'pull_request_target' &&
           github.event.pull_request.head.repo.full_name == github.repository &&
           github.event.pull_request.base.ref == 'dev-1.0.7' &&
-          github.event.pull_request.head.ref == 'changeset-release/dev-1.0.7'
+          github.event.pull_request.head.ref == 'changeset-release/dev-1.0.7' &&
+          (
+            github.event.action == 'synchronize' ||
+            (github.event.action == 'edited' && github.event.changes.body != null)
+          )
         ) || (
           github.event_name == 'issue_comment' &&
           github.event.issue.pull_request != null &&
@@ -65,6 +69,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action || '' }}
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
           COMMENT_BODY: ${{ github.event.comment.body || '' }}
           ACTOR: ${{ github.actor }}
@@ -73,16 +78,17 @@ jobs:
         run: |
           node --input-type=module -e '
             import { execFileSync } from "node:child_process";
-            import { appendFileSync } from "node:fs";
+            import { appendFileSync, readFileSync } from "node:fs";
             import path from "node:path";
             import { pathToFileURL } from "node:url";
 
             const scriptUrl = pathToFileURL(
               path.join(process.env.SCRIPTS_DIR, "override-release-version.mjs"),
             ).href;
-            const { parseVersionCommand } = await import(scriptUrl);
+            const { parseVersionCommand, parseReleasePrBodyVersion } = await import(scriptUrl);
 
             const eventName = process.env.EVENT_NAME;
+            const eventAction = process.env.EVENT_ACTION;
             const prNumber = process.env.PR_NUMBER;
             const repo = process.env.REPO;
             const actor = process.env.ACTOR;
@@ -91,24 +97,51 @@ jobs:
             const comment = (body) => {
               execFileSync("gh", ["pr", "comment", prNumber, "--repo", repo, "--body", body], { stdio: "inherit" });
             };
-
-            let parsed = null;
-            if (eventName === "issue_comment") {
-              parsed = parseVersionCommand(process.env.COMMENT_BODY);
-              if (!parsed.matched) {
-                write("should_run", "false");
-                process.exit(0);
+            const checkWritePermission = (triggerLabel) => {
+              let permRaw = "";
+              try {
+                permRaw = execFileSync(
+                  "gh",
+                  ["api", `repos/${repo}/collaborators/${actor}/permission`, "--jq", ".permission"],
+                  { encoding: "utf8" },
+                ).trim();
+              } catch {
+                permRaw = "none";
               }
-              const permRaw = execFileSync(
-                "gh",
-                ["api", `repos/${repo}/collaborators/${actor}/permission`, "--jq", ".permission"],
-                { encoding: "utf8" },
-              ).trim();
               if (!["admin", "maintain", "write"].includes(permRaw)) {
-                comment(`❌ 用户 \`${actor}\` 没有仓库写权限（当前权限：\`${permRaw || "none"}\`），无权执行 \`/version\`。`);
+                comment(`❌ 用户 \`${actor}\` 没有仓库写权限（当前权限：\`${permRaw || "none"}\`），无权通过 ${triggerLabel} 修改发版版本号。`);
                 write("should_run", "false");
                 process.exit(0);
               }
+            };
+
+            let parsedCommand = null;
+            let isBodyEditTrigger = false;
+            if (eventName === "issue_comment") {
+              parsedCommand = parseVersionCommand(process.env.COMMENT_BODY);
+              if (!parsedCommand.matched) {
+                write("should_run", "false");
+                process.exit(0);
+              }
+              checkWritePermission("`/version`");
+            } else if (eventName === "pull_request_target" && eventAction === "edited") {
+              const eventPayload = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
+              if (!eventPayload.changes || !("body" in eventPayload.changes)) {
+                write("should_run", "false");
+                process.exit(0);
+              }
+              const beforeParsed = parseReleasePrBodyVersion(eventPayload.changes.body?.from ?? "");
+              const eventAfterParsed = parseReleasePrBodyVersion(eventPayload.pull_request?.body ?? "");
+              if (!eventAfterParsed.found) {
+                write("should_run", "false");
+                process.exit(0);
+              }
+              if (beforeParsed.found && beforeParsed.raw === eventAfterParsed.raw) {
+                write("should_run", "false");
+                process.exit(0);
+              }
+              checkWritePermission("编辑 PR 描述版本号");
+              isBodyEditTrigger = true;
             }
 
             const rawPr = execFileSync(
@@ -122,7 +155,7 @@ jobs:
             const headRepo = pr.head?.repo?.full_name || "";
 
             if (pr.state !== "open") {
-              if (eventName === "issue_comment") {
+              if (eventName === "issue_comment" || isBodyEditTrigger) {
                 comment("❌ 当前 PR 已关闭或已合并，无法修改发版版本号。");
               }
               write("should_run", "false");
@@ -143,12 +176,24 @@ jobs:
 
             let targetVersion = "";
             if (eventName === "issue_comment") {
-              if (parsed.error) {
-                comment(`❌ 版本号命令无效：${parsed.error}`);
+              if (parsedCommand.error) {
+                comment(`❌ 版本号命令无效：${parsedCommand.error}`);
                 write("should_run", "false");
                 process.exit(1);
               }
-              targetVersion = parsed.version;
+              targetVersion = parsedCommand.version;
+            } else if (isBodyEditTrigger) {
+              const liveParsed = parseReleasePrBodyVersion(pr.body ?? "");
+              if (!liveParsed.found) {
+                write("should_run", "false");
+                process.exit(0);
+              }
+              if (liveParsed.error) {
+                comment(`❌ PR 描述中的版本号格式无效：${liveParsed.error}`);
+                write("should_run", "false");
+                process.exit(1);
+              }
+              targetVersion = liveParsed.version;
             }
 
             write("should_run", "true");
@@ -156,6 +201,7 @@ jobs:
             write("head_ref", headRef);
             write("base_ref", baseRef);
             write("target_version", targetVersion);
+            write("is_body_edit", isBodyEditTrigger ? "true" : "false");
           '
 
       - name: Checkout PR branch
@@ -238,9 +284,60 @@ jobs:
 
           > ⚠️ 合并本 PR 前请勿再向 \`${BASE_REF}\` 推送或合并其他 PR，否则 Changesets 机器人会重新覆盖本发版分支。"
 
-      - name: Confirm already synced on comment trigger
+      - name: Sync PR description version heading
+        if: steps.meta.outputs.should_run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.meta.outputs.pr_number }}
+          NEW_VERSION: ${{ steps.sync.outputs.version }}
+          SCRIPTS_DIR: ${{ runner.temp }}/release-scripts
+        run: |
+          node --input-type=module -e '
+            import { execFileSync } from "node:child_process";
+            import path from "node:path";
+            import { pathToFileURL } from "node:url";
+
+            const scriptUrl = pathToFileURL(
+              path.join(process.env.SCRIPTS_DIR, "override-release-version.mjs"),
+            ).href;
+            const { replaceReleasePrBodyVersion } = await import(scriptUrl);
+
+            const repo = process.env.REPO;
+            const prNumber = process.env.PR_NUMBER;
+            const newVersion = process.env.NEW_VERSION;
+            if (!newVersion) process.exit(0);
+
+            try {
+              const rawPr = execFileSync(
+                "gh",
+                ["api", `repos/${repo}/pulls/${prNumber}`],
+                { encoding: "utf8" },
+              );
+              const pr = JSON.parse(rawPr);
+              const { content, replaced } = replaceReleasePrBodyVersion(
+                pr.body ?? "",
+                newVersion,
+              );
+              if (!replaced) {
+                console.log("PR description version heading already matches target version.");
+                process.exit(0);
+              }
+              execFileSync(
+                "gh",
+                ["api", "-X", "PATCH", `repos/${repo}/pulls/${prNumber}`, "--input", "-"],
+                { input: JSON.stringify({ body: content }), stdio: ["pipe", "inherit", "inherit"] },
+              );
+              console.log(`Updated PR #${prNumber} description heading to biliup@${newVersion}.`);
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              console.warn(`::warning::Failed to sync PR description heading: ${msg}`);
+            }
+          '
+
+      - name: Confirm already synced on explicit trigger
         if: >-
-          github.event_name == 'issue_comment' &&
+          (github.event_name == 'issue_comment' || steps.meta.outputs.is_body_edit == 'true') &&
           steps.meta.outputs.should_run == 'true' &&
           steps.sync.outputs.changed == 'false'
         env:
