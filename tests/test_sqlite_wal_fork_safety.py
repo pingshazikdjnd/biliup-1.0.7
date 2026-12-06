@@ -102,7 +102,32 @@ class TestSqliteWalForkSafety(unittest.TestCase):
         mock_os_exit2.assert_called_once_with(0)
         mock_sys_exit2.assert_not_called()
 
-    def test_fork_hooks_dispose_engine_safely(self):
+    def test_daemonize_ignores_broken_pipe_on_stdio_flush(self):
+        d = daemon_mod.Daemon('watch_test.pid', lambda: None)
+
+        class _ParentExited(BaseException):
+            def __init__(self, code):
+                self.code = code
+
+        broken_stream = MagicMock()
+        broken_stream.flush.side_effect = BrokenPipeError('Broken pipe')
+
+        with patch.object(daemon_mod.sys, 'stdout', broken_stream), \
+                patch.object(daemon_mod.sys, 'stderr', broken_stream), \
+                patch.object(daemon_mod.os, 'fork', create=True, return_value=9999), \
+                patch.object(daemon_mod.os, '_exit', side_effect=lambda code: (_ for _ in ()).throw(_ParentExited(code))):
+            with self.assertRaises(_ParentExited) as ctx:
+                d._daemonize()
+        self.assertEqual(ctx.exception.code, 0)
+
+    def test_fork_hooks_registration_and_error_logging(self):
+        with patch.object(models_mod.os, 'register_at_fork', create=True) as mock_register:
+            models_mod._register_sqlite_fork_hooks()
+        mock_register.assert_called_once_with(
+            before=models_mod._dispose_engine_before_fork,
+            after_in_child=models_mod._dispose_engine_after_fork_in_child,
+        )
+
         with patch.object(models_mod.engine, 'dispose') as mock_dispose:
             models_mod._dispose_engine_before_fork()
             models_mod._dispose_engine_after_fork_in_child()
@@ -110,13 +135,15 @@ class TestSqliteWalForkSafety(unittest.TestCase):
         self.assertEqual(mock_dispose.call_args_list[0].kwargs, {})
         self.assertEqual(mock_dispose.call_args_list[1].kwargs, {'close': False})
 
-        # 异常不应向上抛出，避免阻断 fork
-        with patch.object(models_mod.engine, 'dispose', side_effect=RuntimeError('ignored')):
-            models_mod._dispose_engine_before_fork()
+        # before hook 异常应记录 warning 且不阻断 fork；after_in_child 异常不阻断 fork
+        with patch.object(models_mod.engine, 'dispose', side_effect=RuntimeError('dispose boom')):
+            with self.assertLogs('biliup', level='WARNING') as warn_logs:
+                models_mod._dispose_engine_before_fork()
+            self.assertTrue(any('dispose boom' in msg for msg in warn_logs.output))
             models_mod._dispose_engine_after_fork_in_child()
 
     @unittest.skipUnless(hasattr(os, 'fork'), 'POSIX os.fork required')
-    def test_wal_concurrent_access_survives_fork_after_dispose(self):
+    def test_wal_concurrent_access_survives_fork_via_registered_hooks(self):
         from sqlalchemy import create_engine, text
         from sqlalchemy.orm import sessionmaker
 
@@ -126,41 +153,43 @@ class TestSqliteWalForkSafety(unittest.TestCase):
             models_mod.event.listen(eng, 'connect', models_mod._configure_sqlite_pragmas)
             session_cls = sessionmaker(bind=eng, autocommit=False)
             try:
-                with session_cls() as db:
-                    db.execute(text('CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)'))
-                    db.execute(text("INSERT INTO t (val) VALUES ('before_fork')"))
-                    db.commit()
+                with patch.object(models_mod, 'engine', eng):
+                    with session_cls() as db:
+                        db.execute(text('CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT)'))
+                        db.execute(text("INSERT INTO t (val) VALUES ('before_fork')"))
+                        db.commit()
 
-                # 模拟 __main__.py 在 fork 前释放连接池
-                eng.dispose()
+                    # 刻意不手动调用 eng.dispose()，保持连接留在 QueuePool 中，
+                    # 验证 models.py 模块加载时注册的 os.register_at_fork 回调自动清理并保护子进程。
+                    self.assertGreater(eng.pool.checkedin(), 0)
 
-                pid = os.fork()
-                if pid == 0:
-                    try:
-                        errors = []
+                    pid = os.fork()
+                    if pid == 0:
+                        try:
+                            errors = []
 
-                        def _worker(idx):
-                            try:
-                                with session_cls() as s:
-                                    s.execute(text('INSERT INTO t (val) VALUES (:v)'), {'v': f'w_{idx}'})
-                                    s.commit()
-                                    rows = s.execute(text('SELECT count(*) FROM t')).scalar()
-                                    assert rows >= 2
-                            except Exception as exc:
-                                errors.append(exc)
+                            def _worker(idx):
+                                try:
+                                    with session_cls() as s:
+                                        s.execute(text('INSERT INTO t (val) VALUES (:v)'), {'v': f'w_{idx}'})
+                                        s.commit()
+                                        rows = s.execute(text('SELECT count(*) FROM t')).scalar()
+                                        assert rows >= 2
+                                except Exception as exc:
+                                    errors.append(exc)
 
-                        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
-                        for t in threads:
-                            t.start()
-                        for t in threads:
-                            t.join()
-                        os._exit(0 if not errors else 2)
-                    except BaseException:
-                        os._exit(3)
+                            threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
+                            for t in threads:
+                                t.start()
+                            for t in threads:
+                                t.join()
+                            os._exit(0 if not errors else 2)
+                        except BaseException:
+                            os._exit(3)
 
-                _, status = os.waitpid(pid, 0)
-                self.assertTrue(os.WIFEXITED(status))
-                self.assertEqual(os.WEXITSTATUS(status), 0)
+                    _, status = os.waitpid(pid, 0)
+                    self.assertTrue(os.WIFEXITED(status))
+                    self.assertEqual(os.WEXITSTATUS(status), 0)
             finally:
                 eng.dispose()
 

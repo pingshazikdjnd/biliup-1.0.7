@@ -58,8 +58,11 @@ def _dispose_engine_before_fork():
     """在 os.fork() 前释放连接池，避免子进程继承父进程的 SQLite WAL/SHM 文件描述符。"""
     try:
         engine.dispose()
-    except Exception:
-        pass
+    except Exception as exc:
+        try:
+            logger.warning(f"fork 前释放 SQLite 连接池失败: {exc}")
+        except Exception:
+            pass
 
 
 def _dispose_engine_after_fork_in_child():
@@ -70,11 +73,15 @@ def _dispose_engine_after_fork_in_child():
         pass
 
 
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(
-        before=_dispose_engine_before_fork,
-        after_in_child=_dispose_engine_after_fork_in_child,
-    )
+def _register_sqlite_fork_hooks():
+    if hasattr(os, "register_at_fork"):
+        os.register_at_fork(
+            before=_dispose_engine_before_fork,
+            after_in_child=_dispose_engine_after_fork_in_child,
+        )
+
+
+_register_sqlite_fork_hooks()
 
 convention = {
     "ix": 'ix_%(column_0_label)s',

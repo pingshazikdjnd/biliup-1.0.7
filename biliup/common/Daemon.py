@@ -83,6 +83,16 @@ def _is_live_biliup_pid(pid: int) -> bool:
     return _inspect_biliup_pid(pid) is not False
 
 
+def _safe_flush_stdio():
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+
+
 # python模拟linux的守护进程
 class Daemon(object):
     def __init__(self, pidfile, fn, change_currentdirectory=False, stdin='/dev/null', stdout='/dev/null',
@@ -96,8 +106,7 @@ class Daemon(object):
         self.cd = change_currentdirectory
 
     def _daemonize(self):
-        sys.stdout.flush()
-        sys.stderr.flush()
+        _safe_flush_stdio()
         try:
             pid = os.fork()  # 第一次fork，生成子进程，脱离父进程
             if pid > 0:
@@ -120,8 +129,7 @@ class Daemon(object):
             sys.exit(1)
 
         # 重定向文件描述符
-        sys.stdout.flush()
-        sys.stderr.flush()
+        _safe_flush_stdio()
         # with open(self.stdin, 'r') as si, open(self.stdout, 'a+') as so, open(self.stderr, 'ab+', 0) as se:
         si = open(self.stdin, 'r')
         so = open(self.stdout, 'a+')
