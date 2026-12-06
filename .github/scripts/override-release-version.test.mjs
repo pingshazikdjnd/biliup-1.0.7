@@ -266,6 +266,111 @@ test("overrideReleaseVersion syncs all files via --target-version and supports r
   }
 });
 
+test("overrideReleaseVersion preserves manual kind overrides while refreshing auto-classified kind changes", () => {
+  const dir = createFixtureRepo();
+  try {
+    // 准备包含两条 fix 记录的 1.2.4 发版提交
+    writeFile(
+      dir,
+      "CHANGELOG.md",
+      [
+        "# 更新日志",
+        "",
+        "## 标签含义",
+        "",
+        "- 🔧已修复的问题",
+        "",
+        "## 1.2.4",
+        "",
+        "### Patch Changes",
+        "",
+        "- fix: 手工改为 warn 的条目",
+        "- fix: 优化上传",
+        "",
+        "## 1.2.3",
+        "",
+        "### Patch Changes",
+        "",
+        "- fix: 旧修复 (#33)",
+        "",
+      ].join("\n"),
+    );
+    overrideReleaseVersion({
+      cwd: dir,
+      targetVersion: "1.2.4",
+      baseRef: "dev-1.0.7",
+      skipRemoteTagCheck: true,
+      syncScriptPath: SYNC_SCRIPT,
+    });
+    git(dir, ["add", "-A"]);
+    git(dir, ["commit", "-m", "chore(release): prepare two fix items"]);
+
+    // 1. 维护者仅手工把第一条从 fix 改为 warn，第二条保持自动生成的 fix
+    const webCl = JSON.parse(readFileSync(path.join(dir, "app/changelog.generated.json"), "utf8"));
+    assert.deepEqual(
+      webCl[0].items.map((item) => ({ title: item.title, kind: item.kind })),
+      [
+        { title: "手工改为 warn 的条目", kind: "fix" },
+        { title: "优化上传", kind: "fix" },
+      ],
+    );
+    webCl[0].items[0].kind = "warn";
+    writeFile(dir, "app/changelog.generated.json", JSON.stringify(webCl, null, 2) + "\n");
+    git(dir, ["add", "app/changelog.generated.json"]);
+    git(dir, ["commit", "-m", "chore: manually override first item kind to warn"]);
+
+    // 2. 维护者在 CHANGELOG.md 中将第二条从 fix: 优化上传 改为 feat: 优化上传（标题不变，不改 generated.json）
+    const nextChangelog = readFileSync(path.join(dir, "CHANGELOG.md"), "utf8").replace(
+      "- fix: 优化上传",
+      "- feat: 优化上传",
+    );
+    writeFile(dir, "CHANGELOG.md", nextChangelog);
+    git(dir, ["add", "CHANGELOG.md"]);
+    git(dir, ["commit", "-m", "docs: reclassify upload optimization as feat"]);
+
+    // 3. 重新同步同版本：手工 warn 保留，非手工旧 fix 必须刷新为 feat
+    const resSame = overrideReleaseVersion({
+      cwd: dir,
+      targetVersion: "1.2.4",
+      baseRef: "dev-1.0.7",
+      skipRemoteTagCheck: true,
+      syncScriptPath: SYNC_SCRIPT,
+    });
+    assert.equal(resSame.changed, true);
+    assert.ok(resSame.changedFiles.includes("app/changelog.generated.json"));
+    const webAfterSame = JSON.parse(readFileSync(path.join(dir, "app/changelog.generated.json"), "utf8"));
+    assert.deepEqual(
+      webAfterSame[0].items.map((item) => ({ title: item.title, kind: item.kind })),
+      [
+        { title: "手工改为 warn 的条目", kind: "warn" },
+        { title: "优化上传", kind: "feat" },
+      ],
+    );
+
+    // 4. 提交同步结果后再改版到 1.2.301，手工 warn 与刷新后的 feat 均保持正确
+    git(dir, ["add", "-A"]);
+    git(dir, ["commit", "-m", "chore(release): sync refreshed kinds"]);
+    const resOverride = overrideReleaseVersion({
+      cwd: dir,
+      targetVersion: "1.2.301",
+      baseRef: "dev-1.0.7",
+      skipRemoteTagCheck: true,
+      syncScriptPath: SYNC_SCRIPT,
+    });
+    assert.equal(resOverride.version, "1.2.301");
+    const webAfterOverride = JSON.parse(readFileSync(path.join(dir, "app/changelog.generated.json"), "utf8"));
+    assert.deepEqual(
+      webAfterOverride[0].items.map((item) => ({ title: item.title, kind: item.kind })),
+      [
+        { title: "手工改为 warn 的条目", kind: "warn" },
+        { title: "优化上传", kind: "feat" },
+      ],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("overrideReleaseVersion rejects reverting, downgrading, or reusing historical changelog versions", () => {
   const dir = createFixtureRepo();
   try {

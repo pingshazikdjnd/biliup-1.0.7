@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { extractSection, parseChangelogSection } from "./sync-version.mjs";
+
 const STRICT_SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const VERSION_HEADING_RE = /^## (\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\s*$/;
 const MSI_MAX_MAJOR_MINOR = 255;
@@ -306,6 +308,31 @@ function gitShowFile(baseRef, relPath, cwd) {
   return res.stdout;
 }
 
+function readPairedChangelogForWebEntries(cwd, headChangelog) {
+  const dirtyRes = spawnSync(
+    "git",
+    ["status", "--porcelain", "--", "app/changelog.generated.json"],
+    { cwd, encoding: "utf8" },
+  );
+  if (dirtyRes.status === 0 && dirtyRes.stdout.trim().length > 0) {
+    return headChangelog;
+  }
+  const logRes = spawnSync(
+    "git",
+    ["log", "-n", "1", "--format=%H", "--", "app/changelog.generated.json"],
+    { cwd, encoding: "utf8" },
+  );
+  const lastWebCommit = logRes.status === 0 ? logRes.stdout.trim() : "";
+  if (!lastWebCommit) {
+    return headChangelog;
+  }
+  try {
+    return gitShowFile(lastWebCommit, "CHANGELOG.md", cwd);
+  } catch {
+    return headChangelog;
+  }
+}
+
 function checkRemoteTagExists(tag, cwd) {
   const res = spawnSync(
     "git",
@@ -412,7 +439,8 @@ export function overrideReleaseVersion({
 
   const previousVersion = headTopVersion;
 
-  // 保留当前 PR 条目中维护者手工调整过的 WebUI item.kind（同版本重跑时同时保留 date）
+  // 仅保留维护者手工修改过的 WebUI item.kind（对比 app/changelog.generated.json 最后写入时对应的 CHANGELOG 自动分类）；
+  // 同版本重跑时同时保留原 date
   const webChangelogPath = path.join(cwd, "app/changelog.generated.json");
   let preservedWebDate = null;
   const preservedKindsByTitle = new Map();
@@ -428,9 +456,22 @@ export function overrideReleaseVersion({
             preservedWebDate = matched.date;
           }
           if (Array.isArray(matched.items)) {
+            const pairedChangelog = readPairedChangelogForWebEntries(cwd, headChangelog);
+            const pairedTopVersion = findTopChangelogVersion(pairedChangelog);
+            const pairedSection =
+              extractSection(pairedChangelog, previousVersion) ||
+              (pairedTopVersion ? extractSection(pairedChangelog, pairedTopVersion) : "");
+            const autoKindsByTitle = new Map();
+            for (const autoItem of parseChangelogSection(pairedSection).items) {
+              if (autoItem && typeof autoItem.title === "string" && autoItem.kind) {
+                autoKindsByTitle.set(autoItem.title, autoItem.kind);
+              }
+            }
             for (const item of matched.items) {
               if (item && typeof item.title === "string" && typeof item.kind === "string" && item.kind) {
-                preservedKindsByTitle.set(item.title, item.kind);
+                if (autoKindsByTitle.get(item.title) !== item.kind) {
+                  preservedKindsByTitle.set(item.title, item.kind);
+                }
               }
             }
           }
