@@ -113,6 +113,10 @@ test("parseVersionCommand handles valid and invalid comments", () => {
   assert.ok(parseVersionCommand("/version").error);
   assert.equal(parseVersionCommand("/version v").matched, true);
   assert.ok(parseVersionCommand("/version v").error);
+  assert.equal(parseVersionCommand("/version vv1.2.301").matched, true);
+  assert.ok(parseVersionCommand("/version vv1.2.301").error);
+  assert.equal(parseVersionCommand("/version vV").matched, true);
+  assert.ok(parseVersionCommand("/version vV").error);
   assert.equal(parseVersionCommand("/version 1.2.301 extra").matched, true);
   assert.ok(parseVersionCommand("/version 1.2.301 extra").error);
   assert.deepEqual(parseVersionCommand("/versioning 1.2.301"), {
@@ -221,6 +225,8 @@ test("overrideReleaseVersion syncs all files via --target-version and supports r
     writeFile(dir, "app/changelog.generated.json", JSON.stringify(webCl, null, 2) + "\n");
     git(dir, ["add", "-A"]);
     git(dir, ["commit", "-m", "chore(release): sync 1.2.301"]);
+    // 未跟踪的无关文件不应影响 changedFiles 判定
+    writeFile(dir, "untracked_noise.tmp", "ignore me\n");
     const resNoop = overrideReleaseVersion({
       cwd: dir,
       targetVersion: "1.2.301",
@@ -229,6 +235,8 @@ test("overrideReleaseVersion syncs all files via --target-version and supports r
       syncScriptPath: SYNC_SCRIPT,
     });
     assert.equal(resNoop.changed, false);
+    assert.deepEqual(resNoop.changedFiles, []);
+    rmSync(path.join(dir, "untracked_noise.tmp"), { force: true });
     const webClAfterNoop = JSON.parse(readFileSync(path.join(dir, "app/changelog.generated.json"), "utf8"));
     assert.equal(webClAfterNoop[0].date, "2020-01-01");
 

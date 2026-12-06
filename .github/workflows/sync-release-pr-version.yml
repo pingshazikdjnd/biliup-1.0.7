@@ -31,7 +31,7 @@ jobs:
           github.event_name == 'issue_comment' &&
           github.event.issue.pull_request != null &&
           contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
-          startsWith(github.event.comment.body, '/version')
+          contains(github.event.comment.body, '/version')
         )
       )
     permissions:
@@ -42,7 +42,8 @@ jobs:
       - name: Checkout default branch scripts
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: dev-1.0.7
+          persist-credentials: false
           sparse-checkout: |
             .github/scripts
           sparse-checkout-cone-mode: false
@@ -66,6 +67,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
           COMMENT_BODY: ${{ github.event.comment.body || '' }}
+          ACTOR: ${{ github.actor }}
           REPO: ${{ github.repository }}
           SCRIPTS_DIR: ${{ runner.temp }}/release-scripts
         run: |
@@ -83,6 +85,7 @@ jobs:
             const eventName = process.env.EVENT_NAME;
             const prNumber = process.env.PR_NUMBER;
             const repo = process.env.REPO;
+            const actor = process.env.ACTOR;
             const out = process.env.GITHUB_OUTPUT;
             const write = (k, v) => appendFileSync(out, `${k}=${String(v ?? "").replace(/[\r\n]+/g, " ")}\n`);
             const comment = (body) => {
@@ -93,6 +96,16 @@ jobs:
             if (eventName === "issue_comment") {
               parsed = parseVersionCommand(process.env.COMMENT_BODY);
               if (!parsed.matched) {
+                write("should_run", "false");
+                process.exit(0);
+              }
+              const permRaw = execFileSync(
+                "gh",
+                ["api", `repos/${repo}/collaborators/${actor}/permission`, "--jq", ".permission"],
+                { encoding: "utf8" },
+              ).trim();
+              if (!["admin", "maintain", "write"].includes(permRaw)) {
+                comment(`❌ 用户 \`${actor}\` 没有仓库写权限（当前权限：\`${permRaw || "none"}\`），无权执行 \`/version\`。`);
                 write("should_run", "false");
                 process.exit(0);
               }
@@ -157,7 +170,7 @@ jobs:
         if: steps.meta.outputs.should_run == 'true'
         env:
           BASE_REF: ${{ steps.meta.outputs.base_ref }}
-        run: git fetch origin "$BASE_REF"
+        run: git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
 
       - name: Override and sync release version
         id: sync
@@ -207,7 +220,16 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -u
+          mapfile -t FILES_TO_ADD < <(printf '%s\n' "$CHANGED_FILES" | tr ',' '\n' | sed 's/^ *//; s/ *$//' | grep -v '^$')
+          if [ "${#FILES_TO_ADD[@]}" -eq 0 ]; then
+            echo "No managed files to add; skipping commit."
+            exit 0
+          fi
+          git add -- "${FILES_TO_ADD[@]}"
+          if git diff --cached --quiet; then
+            echo "No staged changes after adding managed files; skipping commit."
+            exit 0
+          fi
           git commit -m "chore(release): sync version to ${NEW_VERSION}"
           git push origin "HEAD:${HEAD_REF}"
           gh pr comment "$PR_NUMBER" --repo "$REPO" --body "✅ 已将发版 PR 版本号同步为 \`${NEW_VERSION}\`（原 \`${PREV_VERSION}\`），并自动更新以下文件：

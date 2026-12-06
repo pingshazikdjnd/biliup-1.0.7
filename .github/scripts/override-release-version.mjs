@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,6 +7,19 @@ const STRICT_SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const VERSION_HEADING_RE = /^## (\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\s*$/;
 const MSI_MAX_MAJOR_MINOR = 255;
 const MSI_MAX_PATCH = 65535;
+export const MANAGED_FILES = [
+  "package.json",
+  "package-lock.json",
+  "CHANGELOG.md",
+  "crates/stream-gears/Cargo.toml",
+  "tauri-app/src-tauri/Cargo.toml",
+  "tauri-app/src-tauri/tauri.conf.json",
+  "tauri-app/package.json",
+  "tauri-app/package-lock.json",
+  "Cargo.lock",
+  "docs/content/docs/guide/CHANGELOG.md",
+  "app/changelog.generated.json",
+];
 
 export function parseVersionCommand(commentBody) {
   if (typeof commentBody !== "string") {
@@ -45,6 +58,13 @@ export function parseVersionCommand(commentBody) {
       matched: true,
       version: null,
       error: "缺少版本号参数，用法：`/version 1.2.301`",
+    };
+  }
+  if (/^[vV]/.test(rawVersion)) {
+    return {
+      matched: true,
+      version: null,
+      error: `版本号参数 \`${parts[0]}\` 包含多余前缀，用法：\`/version 1.2.301\``,
     };
   }
   return { matched: true, version: rawVersion, error: null };
@@ -437,10 +457,23 @@ export function overrideReleaseVersion({
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
   const resolvedSyncScript =
     syncScriptPath || path.join(scriptDir, "sync-version.mjs");
-  execFileSync(process.execPath, [resolvedSyncScript], {
+  const syncRes = spawnSync(process.execPath, [resolvedSyncScript], {
     cwd,
-    stdio: "inherit",
+    encoding: "utf8",
   });
+  if (syncRes.stdout) process.stdout.write(syncRes.stdout);
+  if (syncRes.stderr) process.stderr.write(syncRes.stderr);
+  if (syncRes.status !== 0) {
+    const stderrLines = (syncRes.stderr || "")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const rootErr =
+      stderrLines.find((l) => /^[A-Za-z]*Error:/.test(l)) ||
+      stderrLines[0] ||
+      `exit code ${syncRes.status}`;
+    throw new Error(`sync-version.mjs 执行失败: ${rootErr}`);
+  }
 
   if (preservedWebDate && existsSync(webChangelogPath)) {
     writePreservingEol(webChangelogPath, (norm) => {
@@ -455,10 +488,14 @@ export function overrideReleaseVersion({
     });
   }
 
-  const statusRes = spawnSync("git", ["status", "--porcelain"], {
-    cwd,
-    encoding: "utf8",
-  });
+  const statusRes = spawnSync(
+    "git",
+    ["status", "--porcelain", "--", ...MANAGED_FILES],
+    {
+      cwd,
+      encoding: "utf8",
+    },
+  );
   if (statusRes.status !== 0) {
     throw new Error(`git status 失败: ${(statusRes.stderr || "").trim()}`);
   }
