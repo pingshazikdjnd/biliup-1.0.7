@@ -1,5 +1,16 @@
 [
   {
+    "version": "1.2.4",
+    "tag": "v1.2.4",
+    "date": "2026-12-06",
+    "items": [
+      {
+        "kind": "fix",
+        "title": "修复 daemon fork 继承 SQLite WAL 连接池导致并发 disk I/O error (#35)"
+      }
+    ]
+  },
+  {
     "version": "1.2.3",
     "tag": "v1.2.3",
     "date": "2026-12-05",
