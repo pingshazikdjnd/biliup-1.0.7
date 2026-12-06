@@ -40,6 +40,13 @@ export function parseVersionCommand(commentBody) {
     };
   }
   const rawVersion = parts[0].replace(/^[vV]/, "");
+  if (!rawVersion) {
+    return {
+      matched: true,
+      version: null,
+      error: "缺少版本号参数，用法：`/version 1.2.301`",
+    };
+  }
   return { matched: true, version: rawVersion, error: null };
 }
 
@@ -54,7 +61,7 @@ export function compareSemver(a, b) {
   return 0;
 }
 
-export function validateTargetVersion(rawVersion, { baseVersion = null } = {}) {
+export function validateTargetVersion(rawVersion, { baseVersion = undefined } = {}) {
   if (typeof rawVersion !== "string" || !rawVersion.trim()) {
     return { ok: false, version: null, error: "版本号不能为空。" };
   }
@@ -81,20 +88,35 @@ export function validateTargetVersion(rawVersion, { baseVersion = null } = {}) {
       error: `版本号 \`${version}\` 超出 Windows MSI 限制（major/minor <= ${MSI_MAX_MAJOR_MINOR}，patch <= ${MSI_MAX_PATCH}）。`,
     };
   }
-  if (baseVersion) {
-    const cmp = compareSemver(version, baseVersion);
-    if (cmp === 0 || version === baseVersion) {
+  if (baseVersion !== undefined && baseVersion !== null) {
+    if (typeof baseVersion !== "string" || !baseVersion.trim()) {
+      return {
+        ok: false,
+        version: null,
+        error: "基准分支版本号为空或缺失，无法执行版本递增校验。",
+      };
+    }
+    const normalizedBase = baseVersion.trim();
+    const cmp = compareSemver(version, normalizedBase);
+    if (cmp === null) {
+      return {
+        ok: false,
+        version: null,
+        error: `基准分支版本号 \`${normalizedBase}\` 不是合法的三段式 SemVer，无法执行版本递增校验。`,
+      };
+    }
+    if (cmp === 0) {
       return {
         ok: false,
         version: null,
         error: `目标版本号 \`${version}\` 与基准分支当前版本相同；如需覆盖已发布版本，请先删除旧 Release 与 tag 后手动触发 Release workflow。`,
       };
     }
-    if (cmp !== null && cmp < 0) {
+    if (cmp < 0) {
       return {
         ok: false,
         version: null,
-        error: `目标版本号 \`${version}\` 低于基准分支当前版本 \`${baseVersion}\`，不允许降级发版（Windows MSI 也会拒绝降级安装）。`,
+        error: `目标版本号 \`${version}\` 低于基准分支当前版本 \`${normalizedBase}\`，不允许降级发版（Windows MSI 也会拒绝降级安装）。`,
       };
     }
   }

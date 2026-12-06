@@ -207,7 +207,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
+          git add -u
           git commit -m "chore(release): sync version to ${NEW_VERSION}"
           git push origin "HEAD:${HEAD_REF}"
           gh pr comment "$PR_NUMBER" --repo "$REPO" --body "✅ 已将发版 PR 版本号同步为 \`${NEW_VERSION}\`（原 \`${PREV_VERSION}\`），并自动更新以下文件：

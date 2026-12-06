@@ -111,6 +111,8 @@ test("parseVersionCommand handles valid and invalid comments", () => {
   });
   assert.equal(parseVersionCommand("/version").matched, true);
   assert.ok(parseVersionCommand("/version").error);
+  assert.equal(parseVersionCommand("/version v").matched, true);
+  assert.ok(parseVersionCommand("/version v").error);
   assert.equal(parseVersionCommand("/version 1.2.301 extra").matched, true);
   assert.ok(parseVersionCommand("/version 1.2.301 extra").error);
   assert.deepEqual(parseVersionCommand("/versioning 1.2.301"), {
@@ -135,6 +137,9 @@ test("validateTargetVersion enforces strict SemVer, monotonic upgrade, and MSI b
   assert.equal(validateTargetVersion("1.2.3", { baseVersion: "1.2.3" }).ok, false);
   assert.equal(validateTargetVersion("1.2.2", { baseVersion: "1.2.3" }).ok, false);
   assert.equal(validateTargetVersion("1.1.99", { baseVersion: "1.2.3" }).ok, false);
+  assert.equal(validateTargetVersion("1.2.4", { baseVersion: "" }).ok, false);
+  assert.equal(validateTargetVersion("1.2.4", { baseVersion: "invalid" }).ok, false);
+  assert.equal(validateTargetVersion("1.2.4", { baseVersion: "1.2.3-beta.1" }).ok, false);
   assert.equal(validateTargetVersion("1.2.03").ok, false);
   assert.equal(validateTargetVersion("1.2.3.1").ok, false);
   assert.equal(validateTargetVersion("1.2.3-beta.1").ok, false);
