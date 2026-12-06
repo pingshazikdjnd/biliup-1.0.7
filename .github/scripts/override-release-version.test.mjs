@@ -7,6 +7,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  collectChangelogVersions,
+  compareSemver,
   findTopChangelogVersion,
   overrideReleaseVersion,
   parseVersionCommand,
@@ -123,9 +125,16 @@ test("parseVersionCommand handles valid and invalid comments", () => {
   });
 });
 
-test("validateTargetVersion enforces strict SemVer and MSI bounds", () => {
+test("validateTargetVersion enforces strict SemVer, monotonic upgrade, and MSI bounds", () => {
+  assert.equal(compareSemver("1.2.301", "1.2.3"), 1);
+  assert.equal(compareSemver("1.2.3", "1.2.3"), 0);
+  assert.equal(compareSemver("1.2.2", "1.2.3"), -1);
+
   assert.equal(validateTargetVersion("1.2.301", { baseVersion: "1.2.3" }).ok, true);
+  assert.equal(validateTargetVersion("1.3.0", { baseVersion: "1.2.3" }).ok, true);
   assert.equal(validateTargetVersion("1.2.3", { baseVersion: "1.2.3" }).ok, false);
+  assert.equal(validateTargetVersion("1.2.2", { baseVersion: "1.2.3" }).ok, false);
+  assert.equal(validateTargetVersion("1.1.99", { baseVersion: "1.2.3" }).ok, false);
   assert.equal(validateTargetVersion("1.2.03").ok, false);
   assert.equal(validateTargetVersion("1.2.3.1").ok, false);
   assert.equal(validateTargetVersion("1.2.3-beta.1").ok, false);
@@ -175,9 +184,25 @@ test("overrideReleaseVersion syncs all files via --target-version and supports r
     assert.ok(res1.changedFiles.includes("app/changelog.generated.json"));
 
     assert.equal(JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8")).version, "1.2.301");
-    assert.equal(JSON.parse(readFileSync(path.join(dir, "package-lock.json"), "utf8")).version, "1.2.301");
+    const rootLock = JSON.parse(readFileSync(path.join(dir, "package-lock.json"), "utf8"));
+    assert.equal(rootLock.version, "1.2.301");
+    assert.equal(rootLock.packages[""].version, "1.2.301");
+
+    const tauriPkg = JSON.parse(readFileSync(path.join(dir, "tauri-app/package.json"), "utf8"));
+    assert.equal(tauriPkg.version, "1.2.301");
+    const tauriLock = JSON.parse(readFileSync(path.join(dir, "tauri-app/package-lock.json"), "utf8"));
+    assert.equal(tauriLock.version, "1.2.301");
+    assert.equal(tauriLock.packages[""].version, "1.2.301");
+    assert.equal(
+      JSON.parse(readFileSync(path.join(dir, "tauri-app/src-tauri/tauri.conf.json"), "utf8")).version,
+      "1.2.301",
+    );
+
     assert.ok(readFileSync(path.join(dir, "crates/stream-gears/Cargo.toml"), "utf8").includes('version = "1.2.301"'));
-    assert.ok(readFileSync(path.join(dir, "Cargo.lock"), "utf8").includes('version = "1.2.301"'));
+    assert.ok(readFileSync(path.join(dir, "tauri-app/src-tauri/Cargo.toml"), "utf8").includes('version = "1.2.301"'));
+    const cargoLock = readFileSync(path.join(dir, "Cargo.lock"), "utf8");
+    assert.match(cargoLock, /\[\[package\]\]\r?\nname = "stream-gears"\r?\nversion = "1\.2\.301"/);
+    assert.match(cargoLock, /\[\[package\]\]\r?\nname = "tauri-app"\r?\nversion = "1\.2\.301"/);
 
     const docsCl = readFileSync(path.join(dir, "docs/content/docs/guide/CHANGELOG.md"), "utf8");
     assert.ok(docsCl.includes("## 1.2.301"));
@@ -186,7 +211,9 @@ test("overrideReleaseVersion syncs all files via --target-version and supports r
     const webCl = JSON.parse(readFileSync(path.join(dir, "app/changelog.generated.json"), "utf8"));
     assert.deepEqual(webCl.map((e) => e.version), ["1.2.301", "1.2.3"]);
 
-    // 提交后再重复执行相同版本号应为 no-op (changed = false)
+    // 模拟跨午夜后（日期变化）对同一版本重复执行，应保留原 date 且为真正的 no-op (changed = false)
+    webCl[0].date = "2020-01-01";
+    writeFile(dir, "app/changelog.generated.json", JSON.stringify(webCl, null, 2) + "\n");
     git(dir, ["add", "-A"]);
     git(dir, ["commit", "-m", "chore(release): sync 1.2.301"]);
     const resNoop = overrideReleaseVersion({
@@ -197,6 +224,8 @@ test("overrideReleaseVersion syncs all files via --target-version and supports r
       syncScriptPath: SYNC_SCRIPT,
     });
     assert.equal(resNoop.changed, false);
+    const webClAfterNoop = JSON.parse(readFileSync(path.join(dir, "app/changelog.generated.json"), "utf8"));
+    assert.equal(webClAfterNoop[0].date, "2020-01-01");
 
     // 模拟用户在 PR 中直接手动编辑 package.json 为 1.2.302，不传 targetVersion 自动同步
     writeFile(dir, "package.json", JSON.stringify({ name: "biliup", version: "1.2.302" }, null, 2) + "\n");
@@ -221,7 +250,7 @@ test("overrideReleaseVersion syncs all files via --target-version and supports r
   }
 });
 
-test("overrideReleaseVersion rejects reverting to base version", () => {
+test("overrideReleaseVersion rejects reverting, downgrading, or reusing historical changelog versions", () => {
   const dir = createFixtureRepo();
   try {
     assert.throws(
@@ -234,6 +263,38 @@ test("overrideReleaseVersion rejects reverting to base version", () => {
           syncScriptPath: SYNC_SCRIPT,
         }),
       /与基准分支当前版本相同/,
+    );
+    assert.throws(
+      () =>
+        overrideReleaseVersion({
+          cwd: dir,
+          targetVersion: "1.2.2",
+          baseRef: "dev-1.0.7",
+          skipRemoteTagCheck: true,
+          syncScriptPath: SYNC_SCRIPT,
+        }),
+      /低于基准分支当前版本/,
+    );
+
+    // 基准分支历史 CHANGELOG 中已存在 1.2.9 时应拒绝复用
+    git(dir, ["checkout", "dev-1.0.7"]);
+    const baseCl = readFileSync(path.join(dir, "CHANGELOG.md"), "utf8");
+    writeFile(dir, "CHANGELOG.md", `${baseCl}\n## 1.2.9\n\n- fix: historical\n`);
+    git(dir, ["add", "CHANGELOG.md"]);
+    git(dir, ["commit", "-m", "docs: historical entry"]);
+    assert.ok(collectChangelogVersions(readFileSync(path.join(dir, "CHANGELOG.md"), "utf8")).has("1.2.9"));
+
+    git(dir, ["checkout", "changeset-release/dev-1.0.7"]);
+    assert.throws(
+      () =>
+        overrideReleaseVersion({
+          cwd: dir,
+          targetVersion: "1.2.9",
+          baseRef: "dev-1.0.7",
+          skipRemoteTagCheck: true,
+          syncScriptPath: SYNC_SCRIPT,
+        }),
+      /已存在于历史 CHANGELOG\.md 记录中/,
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -49,9 +49,9 @@ flowchart LR
    - `.github/workflows/release.yml` 自动读取自上次发版 tag 以来新增的 PR 标题/提交并生成变更条目，由机器人创建或更新 `chore(release): version packages` PR。
    - 若尚未合并 `Version Packages` PR，后续继续合并的 `feat:` / `fix:` PR 会自动汇总追加到同一个 `Version Packages` PR 中。
 3. 需要自定义发版版本号时（例如想把 `1.2.4` 改为 `1.2.301`），支持在机器人创建的 `Version Packages` PR 中**任选以下一种方式**：
-   - **PR 评论一键改版**：直接在 `Version Packages` PR 下评论 `/version 1.2.301`（支持带或不带 `v` 前缀，仅限仓库维护者）。
+   - **PR 评论一键改版**：直接在 `Version Packages` PR 下评论 `/version 1.2.301`（支持带或不带 `v` 前缀，仅限仓库所有者、组织成员或协作者，即 `OWNER` / `MEMBER` / `COLLABORATOR`）。
    - **直接编辑 `package.json`**：在 `Version Packages` PR 中修改根 `package.json` 的 `"version"` 字段并提交。
-   - `.github/workflows/sync-release-pr-version.yml` 会自动校验版本号格式（三段式 SemVer、兼容 Windows MSI `patch <= 65535`、且不与远端已有 tag 冲突），同步更新 `CHANGELOG.md`、`Cargo.toml`、`Cargo.lock`、`tauri.conf.json`、文档更新日志及 WebUI 内置更新日志，并将结果自动推回该 PR 分支。
+   - `.github/workflows/sync-release-pr-version.yml` 会自动校验版本号格式（三段式 SemVer、兼容 Windows MSI `major/minor <= 255` 且 `patch <= 65535`、严格高于基准分支版本，且不与历史日志及远端已有 tag 冲突），同步更新 `CHANGELOG.md`、`package-lock.json`、`Cargo.toml`、`Cargo.lock`、`tauri-app/package.json`、`tauri-app/package-lock.json`、`tauri.conf.json`、文档更新日志及 WebUI 内置更新日志，并将结果自动推回该 PR 分支。
    - > **注意**：改完版本号后请尽快合并该发版 PR，避免合并前再向 `dev-1.0.7` 合并其他 PR 导致 `changesets/action` 重置发版分支。
 4. 需要正式发版时，**合并 `Version Packages` PR** 到 `dev-1.0.7`：
    - `release.yml` 检测到无未消费的 changeset 且远端尚无当前版本号对应的 tag（且非基线版本），即自动打 `vX.Y.Z` tag 并推送。

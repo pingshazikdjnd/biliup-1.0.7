@@ -43,6 +43,17 @@ export function parseVersionCommand(commentBody) {
   return { matched: true, version: rawVersion, error: null };
 }
 
+export function compareSemver(a, b) {
+  const ma = String(a ?? "").trim().match(STRICT_SEMVER_RE);
+  const mb = String(b ?? "").trim().match(STRICT_SEMVER_RE);
+  if (!ma || !mb) return null;
+  for (let i = 1; i <= 3; i++) {
+    const diff = Number(ma[i]) - Number(mb[i]);
+    if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
 export function validateTargetVersion(rawVersion, { baseVersion = null } = {}) {
   if (typeof rawVersion !== "string" || !rawVersion.trim()) {
     return { ok: false, version: null, error: "版本号不能为空。" };
@@ -70,14 +81,58 @@ export function validateTargetVersion(rawVersion, { baseVersion = null } = {}) {
       error: `版本号 \`${version}\` 超出 Windows MSI 限制（major/minor <= ${MSI_MAX_MAJOR_MINOR}，patch <= ${MSI_MAX_PATCH}）。`,
     };
   }
-  if (baseVersion && version === baseVersion) {
-    return {
-      ok: false,
-      version: null,
-      error: `目标版本号 \`${version}\` 与基准分支当前版本相同；如需覆盖已发布版本，请先删除旧 Release 与 tag 后手动触发 Release workflow。`,
-    };
+  if (baseVersion) {
+    const cmp = compareSemver(version, baseVersion);
+    if (cmp === 0 || version === baseVersion) {
+      return {
+        ok: false,
+        version: null,
+        error: `目标版本号 \`${version}\` 与基准分支当前版本相同；如需覆盖已发布版本，请先删除旧 Release 与 tag 后手动触发 Release workflow。`,
+      };
+    }
+    if (cmp !== null && cmp < 0) {
+      return {
+        ok: false,
+        version: null,
+        error: `目标版本号 \`${version}\` 低于基准分支当前版本 \`${baseVersion}\`，不允许降级发版（Windows MSI 也会拒绝降级安装）。`,
+      };
+    }
   }
   return { ok: true, version, error: null };
+}
+
+export function collectChangelogVersions(markdown) {
+  const versions = new Set();
+  if (typeof markdown !== "string") return versions;
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (fenceChar) {
+      if (
+        fenceMatch &&
+        fenceMatch[1][0] === fenceChar &&
+        fenceMatch[1].length >= fenceLen &&
+        fenceMatch[2].trim() === ""
+      ) {
+        fenceChar = "";
+        fenceLen = 0;
+      }
+      continue;
+    }
+    if (fenceMatch) {
+      fenceChar = fenceMatch[1][0];
+      fenceLen = fenceMatch[1].length;
+      continue;
+    }
+    const m = line.match(VERSION_HEADING_RE);
+    if (m) {
+      versions.add(m[1]);
+    }
+  }
+  return versions;
 }
 
 export function findTopChangelogVersion(markdown) {
@@ -299,6 +354,13 @@ export function overrideReleaseVersion({
   const baseChangelog = gitShowFile(baseRef, "CHANGELOG.md", cwd);
   const headTopVersion = findTopChangelogVersion(headChangelog);
   const baseTopVersion = findTopChangelogVersion(baseChangelog);
+  const baseHistoricalVersions = collectChangelogVersions(baseChangelog);
+
+  if (baseHistoricalVersions.has(finalVersion)) {
+    throw new Error(
+      `目标版本号 \`${finalVersion}\` 已存在于历史 CHANGELOG.md 记录中，不能复用历史版本号。`,
+    );
+  }
 
   if (!headTopVersion || headTopVersion === baseTopVersion) {
     throw new Error(
@@ -307,6 +369,25 @@ export function overrideReleaseVersion({
   }
 
   const previousVersion = headTopVersion;
+
+  // 同版本重复同步时保留已生成的 WebUI 更新日志日期，确保跨午夜重跑仍为幂等 no-op
+  const webChangelogPath = path.join(cwd, "app/changelog.generated.json");
+  let preservedWebDate = null;
+  if (previousVersion === finalVersion && existsSync(webChangelogPath)) {
+    try {
+      const currentWebEntries = JSON.parse(readFileSync(webChangelogPath, "utf8"));
+      if (Array.isArray(currentWebEntries)) {
+        const matched = currentWebEntries.find(
+          (entry) => entry && entry.version === finalVersion && typeof entry.date === "string",
+        );
+        if (matched) {
+          preservedWebDate = matched.date;
+        }
+      }
+    } catch {
+      // 忽略损坏的旧 JSON，交由后续基准恢复与 sync-version 重建
+    }
+  }
 
   if (headTopVersion !== finalVersion) {
     const { content } = replaceTopChangelogVersion(
@@ -338,6 +419,19 @@ export function overrideReleaseVersion({
     cwd,
     stdio: "inherit",
   });
+
+  if (preservedWebDate && existsSync(webChangelogPath)) {
+    writePreservingEol(webChangelogPath, (norm) => {
+      const entries = JSON.parse(norm);
+      if (Array.isArray(entries)) {
+        const matched = entries.find((entry) => entry && entry.version === finalVersion);
+        if (matched && matched.date !== preservedWebDate) {
+          matched.date = preservedWebDate;
+        }
+      }
+      return `${JSON.stringify(entries, null, 2)}\n`;
+    });
+  }
 
   const statusRes = spawnSync("git", ["status", "--porcelain"], {
     cwd,

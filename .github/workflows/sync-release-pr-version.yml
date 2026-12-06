@@ -1,7 +1,7 @@
 name: Sync Release PR Version
 
 on:
-  pull_request:
+  pull_request_target:
     types: [synchronize]
     branches:
       - dev-1.0.7
@@ -23,9 +23,10 @@ jobs:
     if: >-
       !endsWith(github.actor, '[bot]') && (
         (
-          github.event_name == 'pull_request' &&
+          github.event_name == 'pull_request_target' &&
           github.event.pull_request.head.repo.full_name == github.repository &&
-          startsWith(github.event.pull_request.head.ref, 'changeset-release/')
+          github.event.pull_request.base.ref == 'dev-1.0.7' &&
+          github.event.pull_request.head.ref == 'changeset-release/dev-1.0.7'
         ) || (
           github.event_name == 'issue_comment' &&
           github.event.issue.pull_request != null &&
@@ -41,6 +42,7 @@ jobs:
       - name: Checkout default branch scripts
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.repository.default_branch }}
           sparse-checkout: |
             .github/scripts
           sparse-checkout-cone-mode: false
@@ -87,19 +89,13 @@ jobs:
               execFileSync("gh", ["pr", "comment", prNumber, "--repo", repo, "--body", body], { stdio: "inherit" });
             };
 
-            let targetVersion = "";
+            let parsed = null;
             if (eventName === "issue_comment") {
-              const parsed = parseVersionCommand(process.env.COMMENT_BODY);
+              parsed = parseVersionCommand(process.env.COMMENT_BODY);
               if (!parsed.matched) {
                 write("should_run", "false");
                 process.exit(0);
               }
-              if (parsed.error) {
-                comment(`❌ 版本号命令无效：${parsed.error}`);
-                write("should_run", "false");
-                process.exit(1);
-              }
-              targetVersion = parsed.version;
             }
 
             const rawPr = execFileSync(
@@ -120,12 +116,26 @@ jobs:
               process.exit(0);
             }
 
-            if (headRepo !== repo || !headRef.startsWith("changeset-release/")) {
+            if (
+              headRepo !== repo ||
+              baseRef !== "dev-1.0.7" ||
+              headRef !== "changeset-release/dev-1.0.7"
+            ) {
               if (eventName === "issue_comment") {
-                comment("❌ `/version` 仅支持在机器人创建的 `changeset-release/*` 发版 PR 中使用。");
+                comment("❌ `/version` 仅支持在指向 `dev-1.0.7` 的 `changeset-release/dev-1.0.7` 发版 PR 中使用。");
               }
               write("should_run", "false");
               process.exit(0);
+            }
+
+            let targetVersion = "";
+            if (eventName === "issue_comment") {
+              if (parsed.error) {
+                comment(`❌ 版本号命令无效：${parsed.error}`);
+                write("should_run", "false");
+                process.exit(1);
+              }
+              targetVersion = parsed.version;
             }
 
             write("should_run", "true");
