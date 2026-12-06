@@ -53,7 +53,7 @@ flowchart LR
    - **PR 评论一键改版**：直接在 `Version Packages` PR 下评论 `/version 1.2.301`（支持带或不带 `v` 前缀，仅限仓库所有者、组织成员或协作者，即 `OWNER` / `MEMBER` / `COLLABORATOR` 且具备仓库写权限）。
    - **直接编辑 `package.json`**：在 `Version Packages` PR 中修改根 `package.json` 的 `"version"` 字段并提交。
    - `.github/workflows/sync-release-pr-version.yml` 会自动校验版本号格式（三段式 SemVer、兼容 Windows MSI `major/minor <= 255` 且 `patch <= 65535`、严格高于基准分支版本，且不与历史日志及远端已有 tag 冲突），同步更新 `CHANGELOG.md`、`package-lock.json`、`Cargo.toml`、`Cargo.lock`、`tauri-app/package.json`、`tauri-app/package-lock.json`、`tauri.conf.json`、文档更新日志、WebUI 内置更新日志以及 PR 描述中的 `## biliup@<版本号>` 标题，并将结果自动推回该 PR 分支。
-   - > **注意**：保存 PR 描述或发出 `/version` 后，请等待约 20 秒看到 `Sync Release PR Version` 完成并收到机器人 ✅ 回复后再点 Merge；改完版本号后请尽快合并该发版 PR，避免合并前再向 `dev-1.0.7` 合并其他 PR 导致 `changesets/action` 重置发版分支。
+   - > **注意**：保存 PR 描述或发出 `/version` 后，请等待约 20 秒看到 `Sync Release PR Version` 执行成功并收到机器人 ✅ 或 ℹ️ 回复后再点 Merge；改完版本号后请尽快合并该发版 PR，避免合并前再向 `dev-1.0.7` 合并其他 PR 导致 `changesets/action` 重置发版分支。
 4. 需要正式发版时，**合并 `Version Packages` PR** 到 `dev-1.0.7`：
    - `release.yml` 检测到无未消费的 changeset 且远端尚无当前版本号对应的 tag（且非基线版本），即自动打 `vX.Y.Z` tag 并推送。
 5. `build-release.yml` 由 `v*` tag 触发：

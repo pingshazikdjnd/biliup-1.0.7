@@ -14,6 +14,38 @@ const DEFAULT_RELEASE_PACKAGE_NAME = "biliup";
 function escapeRegExp(str) {
   return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
+
+function* iterLinesOutsideFence(lines) {
+  let fenceChar = "";
+  let fenceLen = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (fenceChar) {
+      if (
+        fenceMatch &&
+        fenceMatch[1][0] === fenceChar &&
+        fenceMatch[1].length >= fenceLen &&
+        fenceMatch[2].trim() === ""
+      ) {
+        fenceChar = "";
+        fenceLen = 0;
+      }
+      continue;
+    }
+    if (fenceMatch) {
+      // CommonMark: backtick fence info strings cannot contain backticks
+      if (fenceMatch[1][0] === "`" && fenceMatch[2].includes("`")) {
+        yield { line, index: i };
+        continue;
+      }
+      fenceChar = fenceMatch[1][0];
+      fenceLen = fenceMatch[1].length;
+      continue;
+    }
+    yield { line, index: i };
+  }
+}
 export const MANAGED_FILES = [
   "package.json",
   "package-lock.json",
@@ -86,28 +118,19 @@ export function parseReleasePrBodyVersion(
   }
   const headingRe = new RegExp(`^##\\s+${escapeRegExp(packageName)}@(.*)$`);
   const lines = prBody.replace(/\r\n/g, "\n").split("\n");
-  let fenceChar = "";
-  let fenceLen = 0;
+  let inReleases = false;
 
-  for (const line of lines) {
-    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-    if (fenceChar) {
-      if (
-        fenceMatch &&
-        fenceMatch[1][0] === fenceChar &&
-        fenceMatch[1].length >= fenceLen &&
-        fenceMatch[2].trim() === ""
-      ) {
-        fenceChar = "";
-        fenceLen = 0;
-      }
+  for (const { line } of iterLinesOutsideFence(lines)) {
+    if (/^#\s+Releases\s*$/i.test(line)) {
+      inReleases = true;
       continue;
     }
-    if (fenceMatch) {
-      fenceChar = fenceMatch[1][0];
-      fenceLen = fenceMatch[1].length;
+    if (inReleases && /^#\s+/.test(line)) {
+      inReleases = false;
       continue;
     }
+    if (!inReleases) continue;
+
     const m = line.match(headingRe);
     if (!m) continue;
 
@@ -157,45 +180,34 @@ export function replaceReleasePrBodyVersion(
   { packageName = DEFAULT_RELEASE_PACKAGE_NAME } = {},
 ) {
   if (typeof prBody !== "string") {
-    return { content: prBody, replaced: false };
+    return { content: prBody, replaced: false, found: false };
   }
   const headingRe = new RegExp(`^##\\s+${escapeRegExp(packageName)}@(.*)$`);
   const eol = prBody.includes("\r\n") ? "\r\n" : "\n";
   const lines = prBody.replace(/\r\n/g, "\n").split("\n");
-  let fenceChar = "";
-  let fenceLen = 0;
+  let inReleases = false;
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-    if (fenceChar) {
-      if (
-        fenceMatch &&
-        fenceMatch[1][0] === fenceChar &&
-        fenceMatch[1].length >= fenceLen &&
-        fenceMatch[2].trim() === ""
-      ) {
-        fenceChar = "";
-        fenceLen = 0;
-      }
+  for (const { line, index } of iterLinesOutsideFence(lines)) {
+    if (/^#\s+Releases\s*$/i.test(line)) {
+      inReleases = true;
       continue;
     }
-    if (fenceMatch) {
-      fenceChar = fenceMatch[1][0];
-      fenceLen = fenceMatch[1].length;
+    if (inReleases && /^#\s+/.test(line)) {
+      inReleases = false;
       continue;
     }
+    if (!inReleases) continue;
     if (!headingRe.test(line)) continue;
 
     const desired = `## ${packageName}@${newVersion}`;
     if (line === desired) {
-      return { content: prBody, replaced: false };
+      return { content: prBody, replaced: false, found: true };
     }
-    lines[i] = desired;
-    return { content: lines.join(eol), replaced: true };
+    lines[index] = desired;
+    return { content: lines.join(eol), replaced: true, found: true };
   }
 
-  return { content: prBody, replaced: false };
+  return { content: prBody, replaced: false, found: false };
 }
 
 export function compareSemver(a, b) {
@@ -275,28 +287,8 @@ export function collectChangelogVersions(markdown) {
   const versions = new Set();
   if (typeof markdown !== "string") return versions;
   const lines = markdown.replace(/\r\n/g, "\n").split("\n");
-  let fenceChar = "";
-  let fenceLen = 0;
 
-  for (const line of lines) {
-    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-    if (fenceChar) {
-      if (
-        fenceMatch &&
-        fenceMatch[1][0] === fenceChar &&
-        fenceMatch[1].length >= fenceLen &&
-        fenceMatch[2].trim() === ""
-      ) {
-        fenceChar = "";
-        fenceLen = 0;
-      }
-      continue;
-    }
-    if (fenceMatch) {
-      fenceChar = fenceMatch[1][0];
-      fenceLen = fenceMatch[1].length;
-      continue;
-    }
+  for (const { line } of iterLinesOutsideFence(lines)) {
     const m = line.match(VERSION_HEADING_RE);
     if (m) {
       versions.add(m[1]);
@@ -308,28 +300,8 @@ export function collectChangelogVersions(markdown) {
 export function findTopChangelogVersion(markdown) {
   if (typeof markdown !== "string") return null;
   const lines = markdown.replace(/\r\n/g, "\n").split("\n");
-  let fenceChar = "";
-  let fenceLen = 0;
 
-  for (const line of lines) {
-    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-    if (fenceChar) {
-      if (
-        fenceMatch &&
-        fenceMatch[1][0] === fenceChar &&
-        fenceMatch[1].length >= fenceLen &&
-        fenceMatch[2].trim() === ""
-      ) {
-        fenceChar = "";
-        fenceLen = 0;
-      }
-      continue;
-    }
-    if (fenceMatch) {
-      fenceChar = fenceMatch[1][0];
-      fenceLen = fenceMatch[1].length;
-      continue;
-    }
+  for (const { line } of iterLinesOutsideFence(lines)) {
     const m = line.match(VERSION_HEADING_RE);
     if (m) {
       return m[1];
@@ -344,30 +316,9 @@ export function replaceTopChangelogVersion(markdown, oldVersion, newVersion) {
   }
   const eol = markdown.includes("\r\n") ? "\r\n" : "\n";
   const lines = markdown.replace(/\r\n/g, "\n").split("\n");
-  let fenceChar = "";
-  let fenceLen = 0;
   let replaced = false;
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
-    if (fenceChar) {
-      if (
-        fenceMatch &&
-        fenceMatch[1][0] === fenceChar &&
-        fenceMatch[1].length >= fenceLen &&
-        fenceMatch[2].trim() === ""
-      ) {
-        fenceChar = "";
-        fenceLen = 0;
-      }
-      continue;
-    }
-    if (fenceMatch) {
-      fenceChar = fenceMatch[1][0];
-      fenceLen = fenceMatch[1].length;
-      continue;
-    }
+  for (const { line, index } of iterLinesOutsideFence(lines)) {
     const m = line.match(VERSION_HEADING_RE);
     if (m) {
       if (m[1] !== oldVersion) {
@@ -375,7 +326,7 @@ export function replaceTopChangelogVersion(markdown, oldVersion, newVersion) {
           `CHANGELOG.md 顶部版本号为 ${m[1]}，与预期 ${oldVersion} 不一致`,
         );
       }
-      lines[i] = `## ${newVersion}`;
+      lines[index] = `## ${newVersion}`;
       replaced = true;
       break;
     }

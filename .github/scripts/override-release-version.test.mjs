@@ -187,8 +187,14 @@ test("parseReleasePrBodyVersion and replaceReleasePrBodyVersion handle release P
   assert.equal(extraTokens.found, true);
   assert.ok(extraTokens.error);
 
-  // 无标题或仅在代码块内出现时返回 found: false
+  // 无 # Releases 段落、仅出现在 # Releases 之前、或仅在代码块内出现时应安全处理
   assert.deepEqual(parseReleasePrBodyVersion("```md\n## biliup@1.2.301\n```"), {
+    found: false,
+    version: null,
+    raw: null,
+    error: null,
+  });
+  assert.deepEqual(parseReleasePrBodyVersion("## biliup@1.2.301\n"), {
     found: false,
     version: null,
     raw: null,
@@ -201,22 +207,54 @@ test("parseReleasePrBodyVersion and replaceReleasePrBodyVersion handle release P
     error: null,
   });
 
+  // # Releases 之前出现同名标题或行内含反引号的伪围栏（如 ```js`）不应干扰真正的发布版本标题
+  const bodyWithStrayAndInlineBackticks = [
+    "## biliup@0.0.1",
+    "",
+    "```js` inline backtick should not open a code fence",
+    "",
+    "# Releases",
+    "## biliup@1.2.4",
+    "",
+    "# Notes",
+    "## biliup@8.8.8",
+  ].join("\n");
+  assert.deepEqual(parseReleasePrBodyVersion(bodyWithStrayAndInlineBackticks), {
+    found: true,
+    version: "1.2.4",
+    raw: "1.2.4",
+    error: null,
+  });
+  const replacedScoped = replaceReleasePrBodyVersion(bodyWithStrayAndInlineBackticks, "1.2.301");
+  assert.equal(replacedScoped.found, true);
+  assert.equal(replacedScoped.replaced, true);
+  assert.ok(replacedScoped.content.includes("## biliup@0.0.1"));
+  assert.ok(replacedScoped.content.includes("# Releases\n## biliup@1.2.301"));
+  assert.ok(replacedScoped.content.includes("# Notes\n## biliup@8.8.8"));
+
   // 反向同步替换 PR 描述中的版本标题（保留代码块与其余内容）
   const replaced = replaceReleasePrBodyVersion(sampleBody, "1.2.301");
+  assert.equal(replaced.found, true);
   assert.equal(replaced.replaced, true);
   assert.ok(replaced.content.includes("## biliup@1.2.301"));
   assert.ok(replaced.content.includes("```md\n## biliup@9.9.9\n```"));
   assert.ok(replaced.content.includes("## Summary by cubic"));
   assert.ok(!replaced.content.includes("## biliup@1.2.4"));
 
-  // 已一致时应为 no-op
+  // 已一致时返回 found: true, replaced: false；缺失时返回 found: false, replaced: false
   const noop = replaceReleasePrBodyVersion(replaced.content, "1.2.301");
+  assert.equal(noop.found, true);
   assert.equal(noop.replaced, false);
   assert.equal(noop.content, replaced.content);
+
+  const missing = replaceReleasePrBodyVersion("No releases heading here", "1.2.301");
+  assert.equal(missing.found, false);
+  assert.equal(missing.replaced, false);
 
   // 保留 CRLF 换行符
   const crlfBody = "# Releases\r\n## biliup@v1.2.301\r\n\r\n- fix: test\r\n";
   const crlfReplaced = replaceReleasePrBodyVersion(crlfBody, "1.2.301");
+  assert.equal(crlfReplaced.found, true);
   assert.equal(crlfReplaced.replaced, true);
   assert.equal(crlfReplaced.content, "# Releases\r\n## biliup@1.2.301\r\n\r\n- fix: test\r\n");
 });

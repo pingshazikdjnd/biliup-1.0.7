@@ -77,7 +77,7 @@ jobs:
           SCRIPTS_DIR: ${{ runner.temp }}/release-scripts
         run: |
           node --input-type=module -e '
-            import { execFileSync } from "node:child_process";
+            import { execFileSync, spawnSync } from "node:child_process";
             import { appendFileSync, readFileSync } from "node:fs";
             import path from "node:path";
             import { pathToFileURL } from "node:url";
@@ -98,15 +98,28 @@ jobs:
               execFileSync("gh", ["pr", "comment", prNumber, "--repo", repo, "--body", body], { stdio: "inherit" });
             };
             const checkWritePermission = (triggerLabel) => {
+              const res = spawnSync(
+                "gh",
+                ["api", `repos/${repo}/collaborators/${actor}/permission`, "--jq", ".permission"],
+                { encoding: "utf8" },
+              );
               let permRaw = "";
-              try {
-                permRaw = execFileSync(
-                  "gh",
-                  ["api", `repos/${repo}/collaborators/${actor}/permission`, "--jq", ".permission"],
-                  { encoding: "utf8" },
+              if (res.status === 0) {
+                permRaw = (res.stdout || "").trim();
+              } else {
+                const errText = (
+                  res.stderr ||
+                  res.stdout ||
+                  (res.error ? res.error.message : "")
                 ).trim();
-              } catch {
-                permRaw = "none";
+                if (/\bHTTP 404\b|\b404\b/.test(errText)) {
+                  permRaw = "none";
+                } else {
+                  console.error(
+                    `::error::Failed to verify repository permission for ${actor}: ${errText || `exit code ${res.status}`}`,
+                  );
+                  process.exit(1);
+                }
               }
               if (!["admin", "maintain", "write"].includes(permRaw)) {
                 comment(`❌ 用户 \`${actor}\` 没有仓库写权限（当前权限：\`${permRaw || "none"}\`），无权通过 ${triggerLabel} 修改发版版本号。`);
@@ -116,6 +129,7 @@ jobs:
             };
 
             let parsedCommand = null;
+            let eventAfterParsed = null;
             let isBodyEditTrigger = false;
             if (eventName === "issue_comment") {
               parsedCommand = parseVersionCommand(process.env.COMMENT_BODY);
@@ -131,7 +145,7 @@ jobs:
                 process.exit(0);
               }
               const beforeParsed = parseReleasePrBodyVersion(eventPayload.changes.body?.from ?? "");
-              const eventAfterParsed = parseReleasePrBodyVersion(eventPayload.pull_request?.body ?? "");
+              eventAfterParsed = parseReleasePrBodyVersion(eventPayload.pull_request?.body ?? "");
               if (!eventAfterParsed.found) {
                 write("should_run", "false");
                 process.exit(0);
@@ -183,18 +197,17 @@ jobs:
               }
               targetVersion = parsedCommand.version;
             } else if (isBodyEditTrigger) {
-              const liveParsed = parseReleasePrBodyVersion(pr.body ?? "");
-              if (!liveParsed.found) {
-                write("should_run", "false");
-                process.exit(0);
-              }
-              if (liveParsed.error) {
-                comment(`❌ PR 描述中的版本号格式无效：${liveParsed.error}`);
+              if (eventAfterParsed.error) {
+                comment(`❌ PR 描述中的版本号格式无效：${eventAfterParsed.error}`);
                 write("should_run", "false");
                 process.exit(1);
               }
-              targetVersion = liveParsed.version;
+              targetVersion = eventAfterParsed.version;
             }
+
+            const initialBodyParsed = isBodyEditTrigger
+              ? eventAfterParsed
+              : parseReleasePrBodyVersion(pr.body ?? "");
 
             write("should_run", "true");
             write("pr_number", prNumber);
@@ -202,6 +215,8 @@ jobs:
             write("base_ref", baseRef);
             write("target_version", targetVersion);
             write("is_body_edit", isBodyEditTrigger ? "true" : "false");
+            write("expected_body_found", initialBodyParsed.found ? "true" : "false");
+            write("expected_body_raw", initialBodyParsed.found ? initialBodyParsed.raw : "");
           '
 
       - name: Checkout PR branch
@@ -291,6 +306,8 @@ jobs:
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ steps.meta.outputs.pr_number }}
           NEW_VERSION: ${{ steps.sync.outputs.version }}
+          EXPECTED_BODY_FOUND: ${{ steps.meta.outputs.expected_body_found }}
+          EXPECTED_BODY_RAW: ${{ steps.meta.outputs.expected_body_raw }}
           SCRIPTS_DIR: ${{ runner.temp }}/release-scripts
         run: |
           node --input-type=module -e '
@@ -301,11 +318,13 @@ jobs:
             const scriptUrl = pathToFileURL(
               path.join(process.env.SCRIPTS_DIR, "override-release-version.mjs"),
             ).href;
-            const { replaceReleasePrBodyVersion } = await import(scriptUrl);
+            const { parseReleasePrBodyVersion, replaceReleasePrBodyVersion } = await import(scriptUrl);
 
             const repo = process.env.REPO;
             const prNumber = process.env.PR_NUMBER;
             const newVersion = process.env.NEW_VERSION;
+            const expectedBodyFound = process.env.EXPECTED_BODY_FOUND === "true";
+            const expectedBodyRaw = process.env.EXPECTED_BODY_RAW || "";
             if (!newVersion) process.exit(0);
 
             try {
@@ -315,10 +334,26 @@ jobs:
                 { encoding: "utf8" },
               );
               const pr = JSON.parse(rawPr);
-              const { content, replaced } = replaceReleasePrBodyVersion(
-                pr.body ?? "",
+              const liveBody = pr.body ?? "";
+              const liveParsed = parseReleasePrBodyVersion(liveBody);
+              if (!liveParsed.found) {
+                console.log("No # Releases / ## biliup@... heading found in PR description; skipping update.");
+                process.exit(0);
+              }
+              if (!expectedBodyFound || liveParsed.raw !== expectedBodyRaw) {
+                console.log(
+                  `PR description version heading changed during this run (${expectedBodyFound ? expectedBodyRaw : "<none>"} -> ${liveParsed.raw}); skipping writeback to preserve newer edit.`,
+                );
+                process.exit(0);
+              }
+              const { content, replaced, found } = replaceReleasePrBodyVersion(
+                liveBody,
                 newVersion,
               );
+              if (!found) {
+                console.log("No # Releases / ## biliup@... heading found in PR description; skipping update.");
+                process.exit(0);
+              }
               if (!replaced) {
                 console.log("PR description version heading already matches target version.");
                 process.exit(0);
@@ -331,7 +366,8 @@ jobs:
               console.log(`Updated PR #${prNumber} description heading to biliup@${newVersion}.`);
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
-              console.warn(`::warning::Failed to sync PR description heading: ${msg}`);
+              console.error(`::error::Failed to sync PR description heading: ${msg}`);
+              process.exitCode = 1;
             }
           '
 
