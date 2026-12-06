@@ -1,6 +1,7 @@
 import copy
 import json
 import logging
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import List, Dict, Any
@@ -51,6 +52,29 @@ def _configure_sqlite_pragmas(dbapi_connection, _connection_record):
                 cursor.close()
             except Exception:
                 pass
+
+
+def _dispose_engine_before_fork():
+    """在 os.fork() 前释放连接池，避免子进程继承父进程的 SQLite WAL/SHM 文件描述符。"""
+    try:
+        engine.dispose()
+    except Exception:
+        pass
+
+
+def _dispose_engine_after_fork_in_child():
+    """在 fork 子进程中重置连接池（close=False 避免误关父进程持有的底层句柄）。"""
+    try:
+        engine.dispose(close=False)
+    except Exception:
+        pass
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_dispose_engine_before_fork,
+        after_in_child=_dispose_engine_after_fork_in_child,
+    )
 
 convention = {
     "ix": 'ix_%(column_0_label)s',

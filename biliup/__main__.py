@@ -88,17 +88,22 @@ def arg_parser():
 
     if not is_stop:
         from biliup.database.db import SessionLocal, init
-        with SessionLocal() as db:
-            from_config = False
-            try:
-                config.load(args.config)
-                from_config = True
-            except FileNotFoundError:
-                print(f'新版本不依赖配置文件，请访问 WebUI 修改配置')
-            if init(args.no_http, from_config):
-                if from_config:
-                    config.save_to_db(db)
-            config.load_from_db(db)
+        from biliup.database.models import engine
+        try:
+            with SessionLocal() as db:
+                from_config = False
+                try:
+                    config.load(args.config)
+                    from_config = True
+                except FileNotFoundError:
+                    print(f'新版本不依赖配置文件，请访问 WebUI 修改配置')
+                if init(args.no_http, from_config):
+                    if from_config:
+                        config.save_to_db(db)
+                config.load_from_db(db)
+        finally:
+            # 释放启动阶段打开的数据库连接池，避免后续 daemon.start()/restart() fork 继承 SQLite WAL 句柄
+            engine.dispose()
         # db.remove()
         _deep_merge_dict(LOG_CONF, config.get('LOGGING') or {})
         if args.verbose:

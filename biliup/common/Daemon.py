@@ -96,10 +96,12 @@ class Daemon(object):
         self.cd = change_currentdirectory
 
     def _daemonize(self):
+        sys.stdout.flush()
+        sys.stderr.flush()
         try:
             pid = os.fork()  # 第一次fork，生成子进程，脱离父进程
             if pid > 0:
-                sys.exit(0)  # 退出主进程
+                os._exit(0)  # 退出主进程（避免触发 atexit/GC 关闭子进程共享的资源）
         except OSError as e:
             sys.stderr.write('fork #1 failed: %d (%s)\n' % (e.errno, e.strerror))
             sys.exit(1)
@@ -112,7 +114,7 @@ class Daemon(object):
         try:
             pid = os.fork()  # 第二次fork，禁止进程打开终端
             if pid > 0:
-                sys.exit(0)
+                os._exit(0)
         except OSError as e:
             sys.stderr.write('fork #2 failed: %d (%s)\n' % (e.errno, e.strerror))
             sys.exit(1)
