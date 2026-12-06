@@ -8,6 +8,12 @@
 
 # 更新日志
 
+## 1.2.4
+
+### Patch Changes
+
+- fix: 修复 daemon fork 继承 SQLite WAL 连接池导致并发 disk I/O error (#35)
+
 ## 1.2.3
 
 ### Patch Changes

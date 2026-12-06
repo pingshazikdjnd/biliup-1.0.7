@@ -19,6 +19,12 @@ top = false
 - 🔧已修复的问题
 - ⚠️需要手动操作的更新信息
 
+## 1.2.4
+
+### Patch Changes
+
+- fix: 修复 daemon fork 继承 SQLite WAL 连接池导致并发 disk I/O error (#35)
+
 ## 1.2.3
 
 ### Patch Changes
