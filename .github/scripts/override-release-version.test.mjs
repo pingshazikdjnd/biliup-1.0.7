@@ -220,11 +220,12 @@ test("overrideReleaseVersion syncs all files via --target-version and supports r
     const webCl = JSON.parse(readFileSync(path.join(dir, "app/changelog.generated.json"), "utf8"));
     assert.deepEqual(webCl.map((e) => e.version), ["1.2.301", "1.2.3"]);
 
-    // 模拟跨午夜后（日期变化）对同一版本重复执行，应保留原 date 且为真正的 no-op (changed = false)
+    // 模拟跨午夜后（日期变化）且维护者手工调整了 item.kind，对同一版本重复执行应保留原 date 与 kind 且为真正 no-op
     webCl[0].date = "2020-01-01";
+    webCl[0].items[0].kind = "warn";
     writeFile(dir, "app/changelog.generated.json", JSON.stringify(webCl, null, 2) + "\n");
     git(dir, ["add", "-A"]);
-    git(dir, ["commit", "-m", "chore(release): sync 1.2.301"]);
+    git(dir, ["commit", "-m", "chore(release): sync 1.2.301 with custom kind"]);
     // 未跟踪的无关文件不应影响 changedFiles 判定
     writeFile(dir, "untracked_noise.tmp", "ignore me\n");
     const resNoop = overrideReleaseVersion({
@@ -239,8 +240,9 @@ test("overrideReleaseVersion syncs all files via --target-version and supports r
     rmSync(path.join(dir, "untracked_noise.tmp"), { force: true });
     const webClAfterNoop = JSON.parse(readFileSync(path.join(dir, "app/changelog.generated.json"), "utf8"));
     assert.equal(webClAfterNoop[0].date, "2020-01-01");
+    assert.equal(webClAfterNoop[0].items[0].kind, "warn");
 
-    // 模拟用户在 PR 中直接手动编辑 package.json 为 1.2.302，不传 targetVersion 自动同步
+    // 模拟用户在 PR 中直接手动编辑 package.json 为 1.2.302，不传 targetVersion 自动同步且继续保留手工 kind
     writeFile(dir, "package.json", JSON.stringify({ name: "biliup", version: "1.2.302" }, null, 2) + "\n");
     git(dir, ["add", "package.json"]);
     git(dir, ["commit", "-m", "chore: edit package.json to 1.2.302"]);
@@ -257,6 +259,7 @@ test("overrideReleaseVersion syncs all files via --target-version and supports r
 
     const webCl2 = JSON.parse(readFileSync(path.join(dir, "app/changelog.generated.json"), "utf8"));
     assert.deepEqual(webCl2.map((e) => e.version), ["1.2.302", "1.2.3"]);
+    assert.equal(webCl2[0].items[0].kind, "warn");
     assert.ok(!readFileSync(path.join(dir, "docs/content/docs/guide/CHANGELOG.md"), "utf8").includes("## 1.2.301"));
   } finally {
     rmSync(dir, { recursive: true, force: true });

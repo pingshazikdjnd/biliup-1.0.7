@@ -412,18 +412,28 @@ export function overrideReleaseVersion({
 
   const previousVersion = headTopVersion;
 
-  // 同版本重复同步时保留已生成的 WebUI 更新日志日期，确保跨午夜重跑仍为幂等 no-op
+  // 保留当前 PR 条目中维护者手工调整过的 WebUI item.kind（同版本重跑时同时保留 date）
   const webChangelogPath = path.join(cwd, "app/changelog.generated.json");
   let preservedWebDate = null;
-  if (previousVersion === finalVersion && existsSync(webChangelogPath)) {
+  const preservedKindsByTitle = new Map();
+  if (existsSync(webChangelogPath)) {
     try {
       const currentWebEntries = JSON.parse(readFileSync(webChangelogPath, "utf8"));
       if (Array.isArray(currentWebEntries)) {
         const matched = currentWebEntries.find(
-          (entry) => entry && entry.version === finalVersion && typeof entry.date === "string",
+          (entry) => entry && entry.version === previousVersion,
         );
         if (matched) {
-          preservedWebDate = matched.date;
+          if (previousVersion === finalVersion && typeof matched.date === "string") {
+            preservedWebDate = matched.date;
+          }
+          if (Array.isArray(matched.items)) {
+            for (const item of matched.items) {
+              if (item && typeof item.title === "string" && typeof item.kind === "string" && item.kind) {
+                preservedKindsByTitle.set(item.title, item.kind);
+              }
+            }
+          }
         }
       }
     } catch {
@@ -463,25 +473,36 @@ export function overrideReleaseVersion({
   });
   if (syncRes.stdout) process.stdout.write(syncRes.stdout);
   if (syncRes.stderr) process.stderr.write(syncRes.stderr);
-  if (syncRes.status !== 0) {
+  if (syncRes.error || syncRes.status !== 0) {
     const stderrLines = (syncRes.stderr || "")
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean);
     const rootErr =
+      (syncRes.error ? syncRes.error.message : null) ||
       stderrLines.find((l) => /^[A-Za-z]*Error:/.test(l)) ||
+      (syncRes.signal ? `terminated by signal ${syncRes.signal}` : null) ||
       stderrLines[0] ||
       `exit code ${syncRes.status}`;
     throw new Error(`sync-version.mjs 执行失败: ${rootErr}`);
   }
 
-  if (preservedWebDate && existsSync(webChangelogPath)) {
+  if ((preservedWebDate || preservedKindsByTitle.size > 0) && existsSync(webChangelogPath)) {
     writePreservingEol(webChangelogPath, (norm) => {
       const entries = JSON.parse(norm);
       if (Array.isArray(entries)) {
         const matched = entries.find((entry) => entry && entry.version === finalVersion);
-        if (matched && matched.date !== preservedWebDate) {
-          matched.date = preservedWebDate;
+        if (matched) {
+          if (preservedWebDate && matched.date !== preservedWebDate) {
+            matched.date = preservedWebDate;
+          }
+          if (preservedKindsByTitle.size > 0 && Array.isArray(matched.items)) {
+            for (const item of matched.items) {
+              if (item && typeof item.title === "string" && preservedKindsByTitle.has(item.title)) {
+                item.kind = preservedKindsByTitle.get(item.title);
+              }
+            }
+          }
         }
       }
       return `${JSON.stringify(entries, null, 2)}\n`;
