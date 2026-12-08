@@ -22,7 +22,7 @@ top = false
 
 
 ## INSTALLATION
-0. 安装 __Python 3.7+__ 和 __pip__
+0. 安装 __Python 3.11+__ 和 __pip__
  > 如需录制 斗鱼(Douyu) 平台，请额外安装至少一个 __JavaScript 解释器__。
  > 支持且不限于以下的  __JavaScript 解释器__，点击名字可跳转至下载页。
  > Please install at least one of the following Javascript interpreter.

@@ -2,6 +2,9 @@
   "name": "biliup",
   "version": "1.2.4",
   "private": true,
+  "engines": {
+    "node": "^18.18.0 || ^19.8.0 || >=20.0.0"
+  },
   "scripts": {
     "dev": "next dev",
     "build": "next build && ncp ./out ./biliup/web/public",
