@@ -36,7 +36,7 @@ humantime = "2.2.0"
 axum = { version = "0.8", optional = true }
 tower-http = { version = "0.6.2", features = ["cors"], optional = true }
 reqwest = { version = "0.12", default-features = false }
-sqlx = { version = "0.8", features = [ "runtime-tokio-rustls", "sqlite" ], optional = true }
+sqlx = { version = "0.9", features = [ "runtime-tokio", "tls-rustls", "sqlite" ], optional = true }
 
 [features]
 server = ["indexmap", "axum", "tower-http", "sqlx"]
