@@ -1,5 +1,16 @@
 [
   {
+    "version": "1.2.5",
+    "tag": "v1.2.5",
+    "date": "2026-12-09",
+    "items": [
+      {
+        "kind": "fix",
+        "title": "升级 Python、Rust（pyo3 0.30 / sqlx 0.9）与 Next.js 15.5.29 依赖（#39）"
+      }
+    ]
+  },
+  {
     "version": "1.2.4",
     "tag": "v1.2.4",
     "date": "2026-12-06",

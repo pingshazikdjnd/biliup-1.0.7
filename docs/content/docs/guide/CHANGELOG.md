@@ -19,6 +19,12 @@ top = false
 - 🔧已修复的问题
 - ⚠️需要手动操作的更新信息
 
+## 1.2.5
+
+### Patch Changes
+
+- 9355f9d: 升级 Python、Rust（pyo3 0.30 / sqlx 0.9）与 Next.js 15.5.29 依赖（#39）
+
 ## 1.2.4
 
 ### Patch Changes
