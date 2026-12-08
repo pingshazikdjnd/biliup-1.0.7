@@ -270,7 +270,9 @@ class TestPR9PythonHttpsAndOps(unittest.IsolatedAsyncioTestCase):
             def _fake_stamp(cfg, *args, **kwargs):
                 from alembic.script import ScriptDirectory
                 captured_cfg['cfg'] = cfg
-                captured_cfg['parsed_locations'] = list(ScriptDirectory.from_config(cfg)._version_locations)
+                captured_cfg['parsed_locations'] = [
+                    os.fspath(p) for p in ScriptDirectory.from_config(cfg)._version_locations
+                ]
 
             def _fake_revision(cfg, **kwargs):
                 captured_cfg['version_path'] = kwargs.get('version_path')
