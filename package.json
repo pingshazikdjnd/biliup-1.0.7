@@ -2,6 +2,9 @@
   "name": "biliup",
   "version": "1.2.4",
   "private": true,
+  "engines": {
+    "node": "^18.18.0 || ^19.8.0 || >=20.0.0"
+  },
   "scripts": {
     "dev": "next dev",
     "build": "next build && ncp ./out ./biliup/web/public",
@@ -14,7 +17,7 @@
     "@douyinfe/semi-ui": "^2.75.0",
     "artplayer": "^5.2.1",
     "mpegts.js": "^1.8.0",
-    "next": "^14.2.26",
+    "next": "^15.5.29",
     "qrcode.react": "^3.1.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
@@ -28,7 +31,7 @@
     "@types/react": "^18.3.3",
     "@types/react-dom": "^18.3.0",
     "eslint": "^9.17.0",
-    "eslint-config-next": "^15.1.3",
+    "eslint-config-next": "^15.5.29",
     "eslint-config-prettier": "^9.1.0",
     "ncp": "^2.0.0",
     "sass": "^1.87.0",

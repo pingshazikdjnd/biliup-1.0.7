@@ -257,7 +257,7 @@ def migrate_via_alembic():
         version_locs = [versions_scripts_path]
         if os.path.isdir(pkg_versions_path):
             version_locs.append(pkg_versions_path)
-        alembic_cfg.set_main_option('version_path_separator', 'os')
+        alembic_cfg.set_main_option('path_separator', 'os')
         alembic_cfg.set_main_option('version_locations', os.pathsep.join(version_locs))
     alembic_cfg.set_main_option('script_location', script_path)
     command.stamp(alembic_cfg, 'head', purge=True)  # 将当前标记为最新版

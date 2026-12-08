@@ -18,7 +18,7 @@ use tracing::info;
 
 use typed_builder::TypedBuilder;
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum UploadLine {
     Bda2,

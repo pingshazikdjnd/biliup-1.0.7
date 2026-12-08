@@ -16,7 +16,7 @@ top = false
 
 ## Requirements
 
-Before using the biliup, you need to install the [python](https://www.python.org/) ≥ 3.8.
+Before using the biliup, you need to install the [python](https://www.python.org/) ≥ 3.11.
 
 ## Run the biliup Directly
 

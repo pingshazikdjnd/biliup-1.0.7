@@ -18,7 +18,7 @@ use biliup::downloader::util::Segmentable;
 use tracing_subscriber::layer::SubscriberExt;
 
 #[derive(Debug, Clone)]
-#[pyclass(set_all)]
+#[pyclass(from_py_object, set_all)]
 pub struct PySegment {
     // #[pyo3(attribute("time"))]
     time: Option<u64>,
@@ -58,10 +58,10 @@ fn download_with_callback(
     header_map: HashMap<String, String>,
     file_name: &str,
     segment: PySegment,
-    file_name_callback_fn: Option<PyObject>,
+    file_name_callback_fn: Option<Py<PyAny>>,
     proxy: Option<String>,
 ) -> PyResult<()> {
-    py.allow_threads(|| {
+    py.detach(|| {
         // 输出到控制台中
         // use of deprecated function `time::util::local_offset::set_soundness`: no longer needed; TZ is refreshed manually
         // unsafe {
@@ -104,7 +104,7 @@ fn download_with_callback(
 
         let file_name_hook = file_name_callback_fn.map(|callback_fn| -> CallbackFn {
             Box::new(move |fmt_file_name| {
-                Python::with_gil(|py| match callback_fn.call1(py, (fmt_file_name,)) {
+                Python::attach(|py| match callback_fn.call1(py, (fmt_file_name,)) {
                     Ok(_) => {}
                     Err(_) => {
                         tracing::error!("Unable to invoke the callback function.")
@@ -138,7 +138,7 @@ fn download_with_callback(
 #[pyfunction]
 #[pyo3(signature = (file = "cookies.json".to_string(), proxy = None))]
 fn login_by_cookies(py: Python<'_>, file: String, proxy: Option<String>) -> PyResult<bool> {
-    py.allow_threads(|| {
+    py.detach(|| {
         let rt = tokio::runtime::Runtime::new()
             .map_err(|err| pyo3::exceptions::PyRuntimeError::new_err(err.to_string()))?;
         let result = rt.block_on(async { login::login_by_cookies(&file, proxy.as_deref()).await });
@@ -160,7 +160,7 @@ fn send_sms(
     phone: u64,
     proxy: Option<String>,
 ) -> PyResult<String> {
-    py.allow_threads(|| {
+    py.detach(|| {
         let rt = tokio::runtime::Runtime::new()
             .map_err(|err| pyo3::exceptions::PyRuntimeError::new_err(err.to_string()))?;
         let result =
@@ -184,7 +184,7 @@ fn login_by_sms(
 ) -> PyResult<bool> {
     let payload: serde_json::Value = serde_json::from_str(&ret)
         .map_err(|err| pyo3::exceptions::PyValueError::new_err(format!("invalid sms payload: {err}")))?;
-    py.allow_threads(|| {
+    py.detach(|| {
         let rt = tokio::runtime::Runtime::new()
             .map_err(|err| pyo3::exceptions::PyRuntimeError::new_err(err.to_string()))?;
         let result = rt.block_on(async {
@@ -199,7 +199,7 @@ fn login_by_sms(
 
 #[pyfunction]
 fn get_qrcode(py: Python<'_>, proxy: Option<String>) -> PyResult<String> {
-    py.allow_threads(|| {
+    py.detach(|| {
         let rt = tokio::runtime::Runtime::new()
             .map_err(|err| pyo3::exceptions::PyRuntimeError::new_err(err.to_string()))?;
         let result = rt.block_on(async { login::get_qrcode(proxy.as_deref()).await });
@@ -217,7 +217,7 @@ fn get_qrcode(py: Python<'_>, proxy: Option<String>) -> PyResult<String> {
 fn login_by_qrcode(py: Python<'_>, ret: String, proxy: Option<String>) -> PyResult<String> {
     let payload: serde_json::Value = serde_json::from_str(&ret)
         .map_err(|err| pyo3::exceptions::PyValueError::new_err(format!("invalid qrcode payload: {err}")))?;
-    py.allow_threads(|| {
+    py.detach(|| {
         let rt = tokio::runtime::Runtime::new()
             .map_err(|err| pyo3::exceptions::PyRuntimeError::new_err(err.to_string()))?;
         rt.block_on(async {
@@ -238,7 +238,7 @@ fn login_by_web_cookies(
     bili_jct: String,
     proxy: Option<String>,
 ) -> PyResult<bool> {
-    py.allow_threads(|| {
+    py.detach(|| {
         let rt = tokio::runtime::Runtime::new()
             .map_err(|err| pyo3::exceptions::PyRuntimeError::new_err(err.to_string()))?;
         let result = rt.block_on(async {
@@ -261,7 +261,7 @@ fn login_by_web_qrcode(
     dede_user_id: String,
     proxy: Option<String>,
 ) -> PyResult<bool> {
-    py.allow_threads(|| {
+    py.detach(|| {
         let rt = tokio::runtime::Runtime::new()
             .map_err(|err| pyo3::exceptions::PyRuntimeError::new_err(err.to_string()))?;
         let result = rt.block_on(async {
@@ -307,7 +307,7 @@ fn upload(
     submit: Option<String>,
     proxy: Option<String>,
 ) -> PyResult<()> {
-    py.allow_threads(|| {
+    py.detach(|| {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;

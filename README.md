@@ -3,7 +3,7 @@
   <h1>biliup</h1>
   <p>基于上游 <a href="https://github.com/biliup/biliup">biliup/biliup</a> 二次开发维护的稳定增强分支，保留原有开箱即用 WebUI 与多平台录播投稿能力，并重点强化了录制稳定性、上传可靠性与运维安全。</p>
   <p>
-    <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.9%2B-blue?style=flat" alt="Python" /></a>
+    <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-blue?style=flat" alt="Python" /></a>
     <a href="https://github.com/pingshazikdjnd/biliup-1.0.7/releases/latest"><img src="https://img.shields.io/github/v/release/pingshazikdjnd/biliup-1.0.7?style=flat" alt="Release" /></a>
     <a href="https://github.com/pingshazikdjnd/biliup-1.0.7/releases"><img src="https://img.shields.io/github/downloads/pingshazikdjnd/biliup-1.0.7/total.svg?style=flat" alt="Downloads" /></a>
     <a href="https://github.com/pingshazikdjnd/biliup-1.0.7/blob/dev-1.0.7/LICENSE"><img src="https://img.shields.io/github/license/pingshazikdjnd/biliup-1.0.7?style=flat" alt="License" /></a>
@@ -45,11 +45,11 @@
 - 或下载对应 Python 架构的 `.whl` 文件通过 `pip` 安装。
 
 ### Linux / macOS
-1. 前往本仓库 [Releases](https://github.com/pingshazikdjnd/biliup-1.0.7/releases/latest) 复制对应架构的 `.whl` 下载链接（以下以 Linux x86_64 虚拟环境安装 `v1.0.8` 为例）：
+1. 确保已安装 Python ≥ 3.11，前往本仓库 [Releases](https://github.com/pingshazikdjnd/biliup-1.0.7/releases/latest) 复制对应架构的 `.whl` 下载链接（以下以 Linux x86_64 虚拟环境安装为例，请将 `<version>` 替换为实际发布版本）：
    ```bash
    python3 -m venv /opt/biliup
    /opt/biliup/bin/pip install -U pip
-   /opt/biliup/bin/pip install "https://github.com/pingshazikdjnd/biliup-1.0.7/releases/download/v1.0.8/biliup-1.0.8-cp38-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"
+   /opt/biliup/bin/pip install "https://github.com/pingshazikdjnd/biliup-1.0.7/releases/download/v<version>/biliup-<version>-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl"
    ln -sf /opt/biliup/bin/biliup /usr/local/bin/biliup
    ```
    > 也可以先将对应架构的 `.whl` 下载到本地后执行 `/opt/biliup/bin/pip install ./biliup-*.whl`。
@@ -73,7 +73,7 @@ curl -fL https://github.com/hua0512/rust-srec/releases/download/mesio-v0.8.1/mes
 
 ### frontend
 
-1. 确保 Node.js 版本 ≥ 18
+1. 确保 Node.js 版本 ≥ 18.18（推荐 20 LTS 及以上）
 2. 安装依赖：`npm i`
 3. 启动开发服务器：`npm run dev`
 4. 访问：`http://localhost:3000`
