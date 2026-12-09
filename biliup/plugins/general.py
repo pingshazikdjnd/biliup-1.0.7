@@ -1,9 +1,19 @@
 from threading import Event
 from ykdl.common import url_to_module
-import yt_dlp
 
+from biliup.common.youtube_tools import get_yt_dlp, track_yt_dlp_job
 from ..engine.download import DownloadBase
 from . import logger
+
+yt_dlp = get_yt_dlp()
+
+
+def _resolve_yt_dlp():
+    global yt_dlp
+    latest = get_yt_dlp()
+    if latest is not yt_dlp and getattr(yt_dlp, '__name__', None) == 'yt_dlp':
+        yt_dlp = latest
+    return yt_dlp
 
 
 class YDownload(DownloadBase):
@@ -12,34 +22,40 @@ class YDownload(DownloadBase):
         self.ydl_opts = {}
 
     async def acheck_stream(self, is_check=False):
-        try:
-            self.get_sinfo()
-            return True
-        except yt_dlp.utils.DownloadError:
-            logger.debug('%s未开播或读取下载信息失败' % self.fname)
-            return False
+        with track_yt_dlp_job():
+            ydl_mod = _resolve_yt_dlp()
+            try:
+                self.get_sinfo(ydl_mod=ydl_mod)
+                return True
+            except ydl_mod.utils.DownloadError:
+                logger.debug('%s未开播或读取下载信息失败' % self.fname)
+                return False
 
-    def get_sinfo(self):
+    def get_sinfo(self, ydl_mod=None):
         info_list = []
-        with yt_dlp.YoutubeDL() as ydl:
-            if self.url:
-                info = ydl.extract_info(self.url, download=False)
-            else:
-                logger.debug('%s不存在' % self.__class__.__name__)
-                return
-            for i in info['formats']:
-                info_list.append(i['format_id'])
-            logger.debug(info_list)
+        with track_yt_dlp_job():
+            ydl_mod = ydl_mod or _resolve_yt_dlp()
+            with ydl_mod.YoutubeDL() as ydl:
+                if self.url:
+                    info = ydl.extract_info(self.url, download=False)
+                else:
+                    logger.debug('%s不存在' % self.__class__.__name__)
+                    return
+                for i in info['formats']:
+                    info_list.append(i['format_id'])
+                logger.debug(info_list)
         return info_list
 
     def download(self):
-        try:
-            filename = self.gen_download_filename(is_fmt=True) + '.' + self.suffix
-            self.ydl_opts = {'outtmpl': filename}
-            with yt_dlp.YoutubeDL(self.ydl_opts) as ydl:
-                ydl.download([self.url])
-        except yt_dlp.utils.DownloadError:
-            return 1
+        with track_yt_dlp_job():
+            ydl_mod = _resolve_yt_dlp()
+            try:
+                filename = self.gen_download_filename(is_fmt=True) + '.' + self.suffix
+                self.ydl_opts = {'outtmpl': filename}
+                with ydl_mod.YoutubeDL(self.ydl_opts) as ydl:
+                    ydl.download([self.url])
+            except ydl_mod.utils.DownloadError:
+                return 1
         return 0
 
 

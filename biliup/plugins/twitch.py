@@ -7,14 +7,23 @@ import time
 from typing import AsyncGenerator, List
 from urllib.parse import urlencode
 
-import yt_dlp
-
 from biliup.common.util import client
+from biliup.common.youtube_tools import get_yt_dlp, track_yt_dlp_job
 from biliup.config import config
 from biliup.Danmaku import DanmakuClient
 from . import logger
 from ..engine.decorators import Plugin
 from ..engine.download import DownloadBase, BatchCheck
+
+yt_dlp = get_yt_dlp()
+
+
+def _resolve_yt_dlp():
+    global yt_dlp
+    latest = get_yt_dlp()
+    if latest is not yt_dlp and getattr(yt_dlp, '__name__', None) == 'yt_dlp':
+        yt_dlp = latest
+    return yt_dlp
 
 VALID_URL_BASE = r'https?://(?:(?:www|go|m)\.)?twitch\.tv/(?P<id>[0-9_a-zA-Z]+)'
 VALID_URL_VIDEOS = r'https?://(?:(?:www|go|m)\.)?twitch\.tv/(?P<id>[^/]+)/(?:videos|profile|clips)'
@@ -38,32 +47,36 @@ class TwitchVideos(DownloadBase):
             else:
                 cookie = None
 
-            with yt_dlp.YoutubeDL({'download_archive': 'archive.txt', 'cookiefile': cookie}) as ydl:
-                try:
-                    info = ydl.extract_info(self.url, download=False, process=False)
-                    for entry in info['entries']:
-                        if ydl.in_download_archive(entry):
+            with track_yt_dlp_job():
+                ydl_mod = _resolve_yt_dlp()
+                with ydl_mod.YoutubeDL({'download_archive': 'archive.txt', 'cookiefile': cookie}) as ydl:
+                    try:
+                        info = ydl.extract_info(self.url, download=False, process=False)
+                        for entry in info['entries']:
+                            if ydl.in_download_archive(entry):
+                                continue
+                            if not is_check:
+                                download_info = ydl.extract_info(entry['url'], download=False)
+                                self.room_title = download_info['title']
+                                self.raw_stream_url = download_info['url']
+                                thumbnails = download_info.get('thumbnails')
+                                if type(thumbnails) is list and len(thumbnails) > 0:
+                                    self.live_cover_url = thumbnails[len(thumbnails) - 1].get('url')
+                                self.twitch_download_entry = entry
+                            return True
+                    except Exception as e:
+                        if 'Unauthorized' in str(e):
+                            TwitchUtils.invalid_auth_token()
                             continue
-                        if not is_check:
-                            download_info = ydl.extract_info(entry['url'], download=False)
-                            self.room_title = download_info['title']
-                            self.raw_stream_url = download_info['url']
-                            thumbnails = download_info.get('thumbnails')
-                            if type(thumbnails) is list and len(thumbnails) > 0:
-                                self.live_cover_url = thumbnails[len(thumbnails) - 1].get('url')
-                            self.twitch_download_entry = entry
-                        return True
-                except Exception as e:
-                    if 'Unauthorized' in str(e):
-                        TwitchUtils.invalid_auth_token()
-                        continue
-                    else:
-                        logger.warning(f"{self.url}：获取错误", exc_info=True)
-                return False
+                        else:
+                            logger.warning(f"{self.url}：获取错误", exc_info=True)
+                    return False
 
     def download_success_callback(self):
-        with yt_dlp.YoutubeDL({'download_archive': 'archive.txt'}) as ydl:
-            ydl.record_download_archive(self.twitch_download_entry)
+        with track_yt_dlp_job():
+            ydl_mod = _resolve_yt_dlp()
+            with ydl_mod.YoutubeDL({'download_archive': 'archive.txt'}) as ydl:
+                ydl.record_download_archive(self.twitch_download_entry)
 
 
 @Plugin.download(regexp=VALID_URL_BASE)

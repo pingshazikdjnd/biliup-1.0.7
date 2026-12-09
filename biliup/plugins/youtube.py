@@ -7,14 +7,21 @@ import subprocess
 import threading
 from typing import Optional
 
-import yt_dlp
-
-from yt_dlp import DownloadError
-from yt_dlp.utils import DateRange
+from biliup.common.youtube_tools import build_youtube_ydl_opts, get_yt_dlp, track_yt_dlp_job
 from biliup.config import config
 from ..engine.decorators import Plugin
 from . import logger
 from ..engine.download import DownloadBase
+
+yt_dlp = get_yt_dlp()
+
+
+def _resolve_yt_dlp():
+    global yt_dlp
+    latest = get_yt_dlp()
+    if latest is not yt_dlp and getattr(yt_dlp, '__name__', None) == 'yt_dlp':
+        yt_dlp = latest
+    return yt_dlp
 
 VALID_URL_BASE = r'https?://(?:(?:www|m)\.)?youtube\.com/(?P<id>(?!.*?/live$).*?)\??(.*?)'
 VALID_URL_LIVE = r'https?://(?:(?:www|m)\.)?youtube\.com/(?P<id>.*?)/live'
@@ -41,8 +48,11 @@ class YoutubeLive(DownloadBase):
         info = None
         try:
             def _extract_live_info():
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    return ydl.extract_info(self.url, download=False)
+                with track_yt_dlp_job():
+                    ydl_mod = _resolve_yt_dlp()
+                    opts = build_youtube_ydl_opts(ydl_opts, cfg=config, for_download=False)
+                    with ydl_mod.YoutubeDL(opts) as ydl:
+                        return ydl.extract_info(self.url, download=False)
 
             info = await asyncio.to_thread(_extract_live_info)
             if not isinstance(info, dict):
@@ -163,18 +173,22 @@ class YoutubeLive(DownloadBase):
                         logger.error(f"{self.plugin_msg}: 结束 ytarchive 进程失败 -> {e}")
         else:
             try:
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    ydl.download([self.__webpage_url])
-                    # 下载成功的情况下移动到运行目录
-                    if os.path.exists(self.cache_dir):
-                        for file in os.listdir(self.cache_dir):
-                            shutil.move(f'{self.cache_dir}/{file}', '.')
-            except DownloadError as e:
-                if 'ffmpeg is not installed' in e.msg:
-                    logger.error(f"{self.plugin_msg}: ffmpeg未安装，无法下载")
-                else:
-                    logger.error(f"{self.plugin_msg}: {e.msg}")
-                return False
+                with track_yt_dlp_job():
+                    ydl_mod = _resolve_yt_dlp()
+                    opts = build_youtube_ydl_opts(ydl_opts, cfg=config, for_download=True)
+                    try:
+                        with ydl_mod.YoutubeDL(opts) as ydl:
+                            ydl.download([self.__webpage_url])
+                            # 下载成功的情况下移动到运行目录
+                            if os.path.exists(self.cache_dir):
+                                for file in os.listdir(self.cache_dir):
+                                    shutil.move(f'{self.cache_dir}/{file}', '.')
+                    except ydl_mod.DownloadError as e:
+                        if 'ffmpeg is not installed' in e.msg:
+                            logger.error(f"{self.plugin_msg}: ffmpeg未安装，无法下载")
+                        else:
+                            logger.error(f"{self.plugin_msg}: {e.msg}")
+                        return False
             finally:
                 # 清理意外退出可能产生的多余文件
                 try:
@@ -217,13 +231,20 @@ class Youtube(DownloadBase):
 
     async def acheck_stream(self, is_check=False):
         def _check_sync():
-            with yt_dlp.YoutubeDL({
-                'download_archive': 'archive.txt',
-                'cookiefile': self.youtube_cookie,
-                'ignoreerrors': True,
-                'extractor_retries': 0,
-                'proxy': proxy,
-            }) as ydl:
+            with track_yt_dlp_job():
+                ydl_mod = _resolve_yt_dlp()
+                DateRange = ydl_mod.utils.DateRange
+                check_opts = build_youtube_ydl_opts({
+                    'download_archive': 'archive.txt',
+                    'cookiefile': self.youtube_cookie,
+                    'ignoreerrors': True,
+                    'extractor_retries': 0,
+                    'proxy': proxy,
+                }, cfg=config, for_download=False)
+                return _run_check_with_ydl(ydl_mod, DateRange, check_opts)
+
+        def _run_check_with_ydl(ydl_mod, DateRange, check_opts):
+            with ydl_mod.YoutubeDL(check_opts) as ydl:
                 # 获取信息的时候不要过滤
                 ydl_archive = copy.deepcopy(ydl.archive)
                 ydl.archive = set()
@@ -318,45 +339,50 @@ class Youtube(DownloadBase):
         # ydl下载的文件在下载失败时不可控
         # 临时存储在其他地方
         download_dir = f'./cache/temp/youtube/{filename}'
+        ydl = None
         try:
-            ydl_opts = {
-                'outtmpl': f'{download_dir}/{filename}.%(ext)s',
-                'cookiefile': self.youtube_cookie,
-                'break_on_reject': True,
-                'download_archive': 'archive.txt',
-                'format': 'bestvideo',
-                # 'proxy': proxyUrl,
-            }
+            with track_yt_dlp_job():
+                ydl_mod = _resolve_yt_dlp()
+                ydl_opts = {
+                    'outtmpl': f'{download_dir}/{filename}.%(ext)s',
+                    'cookiefile': self.youtube_cookie,
+                    'break_on_reject': True,
+                    'download_archive': 'archive.txt',
+                    'format': 'bestvideo',
+                    # 'proxy': proxyUrl,
+                }
 
-            if self.youtube_prefer_vcodec is not None:
-                ydl_opts['format'] += f"[vcodec~='^({self.youtube_prefer_vcodec})']"
-            if self.youtube_max_videosize is not None and self.is_download:
-                # 直播时无需限制文件大小
-                ydl_opts['format'] += f"[filesize<{self.youtube_max_videosize}]"
-            if self.youtube_max_resolution is not None:
-                ydl_opts['format'] += f"[height<={self.youtube_max_resolution}]"
-            ydl_opts['format'] += "+bestaudio"
-            if self.youtube_prefer_acodec is not None:
-                ydl_opts['format'] += f"[acodec~='^({self.youtube_prefer_acodec})']"
-            # 不能由yt_dlp创建会占用文件夹
-            if not os.path.exists(download_dir):
-                os.makedirs(download_dir)
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                if not self.is_download:
-                    # 直播模式不过滤但是能写入过滤
-                    ydl.archive = set()
-                ydl.download([self.download_url])
-            # 下载成功的情况下移动到运行目录
-            for file in os.listdir(download_dir):
-                shutil.move(f'{download_dir}/{file}', '.')
-        except DownloadError as e:
-            if 'Requested format is not available' in e.msg:
-                logger.error(f"{Youtube.__name__}: {self.url}: 无法获取到流，请检查vcodec,acodec,height,filesize设置")
-            elif 'ffmpeg is not installed' in e.msg:
-                logger.error(f"{Youtube.__name__}: {self.url}: ffmpeg未安装，无法下载")
-            else:
-                logger.error(f"{Youtube.__name__}: {self.url}: {e.msg}")
-            return False
+                if self.youtube_prefer_vcodec is not None:
+                    ydl_opts['format'] += f"[vcodec~='^({self.youtube_prefer_vcodec})']"
+                if self.youtube_max_videosize is not None and self.is_download:
+                    # 直播时无需限制文件大小
+                    ydl_opts['format'] += f"[filesize<{self.youtube_max_videosize}]"
+                if self.youtube_max_resolution is not None:
+                    ydl_opts['format'] += f"[height<={self.youtube_max_resolution}]"
+                ydl_opts['format'] += "+bestaudio"
+                if self.youtube_prefer_acodec is not None:
+                    ydl_opts['format'] += f"[acodec~='^({self.youtube_prefer_acodec})']"
+                # 不能由yt_dlp创建会占用文件夹
+                if not os.path.exists(download_dir):
+                    os.makedirs(download_dir)
+                opts = build_youtube_ydl_opts(ydl_opts, cfg=config, for_download=True)
+                try:
+                    with ydl_mod.YoutubeDL(opts) as ydl:
+                        if not self.is_download:
+                            # 直播模式不过滤但是能写入过滤
+                            ydl.archive = set()
+                        ydl.download([self.download_url])
+                except ydl_mod.DownloadError as e:
+                    if 'Requested format is not available' in e.msg:
+                        logger.error(f"{Youtube.__name__}: {self.url}: 无法获取到流，请检查vcodec,acodec,height,filesize设置")
+                    elif 'ffmpeg is not installed' in e.msg:
+                        logger.error(f"{Youtube.__name__}: {self.url}: ffmpeg未安装，无法下载")
+                    else:
+                        logger.error(f"{Youtube.__name__}: {self.url}: {e.msg}")
+                    return False
+                # 下载成功的情况下移动到运行目录
+                for file in os.listdir(download_dir):
+                    shutil.move(f'{download_dir}/{file}', '.')
         finally:
             # 清理意外退出可能产生的多余文件
             try:

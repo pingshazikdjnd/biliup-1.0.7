@@ -6,6 +6,17 @@ binaries = []
 hiddenimports = []
 tmp_ret = collect_all('biliup.plugins')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+for _pkg in ('yt_dlp_ejs', 'yt_dlp_plugins'):
+    try:
+        _ret = collect_all(_pkg)
+        datas += _ret[0]; binaries += _ret[1]; hiddenimports += _ret[2]
+    except Exception as _exc:
+        print(f'[biliup.spec] WARNING: collect_all({_pkg!r}) failed: {_exc}')
+for _meta_pkg in ('yt-dlp', 'yt-dlp-ejs'):
+    try:
+        datas += copy_metadata(_meta_pkg)
+    except Exception as _exc:
+        print(f'[biliup.spec] WARNING: copy_metadata({_meta_pkg!r}) failed: {_exc}')
 # datas += copy_metadata('biliup')
 
 a = Analysis(

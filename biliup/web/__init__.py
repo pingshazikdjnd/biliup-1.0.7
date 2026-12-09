@@ -10,6 +10,7 @@ import multiprocessing
 import os
 import pathlib
 import re
+import sys
 import concurrent.futures
 import tempfile
 import threading
@@ -1176,6 +1177,63 @@ def _read_last_n_complete_lines(file_path, n=50):
         return [line.decode('utf-8', errors='replace') for line in lines[-n:]], consumed_offset, observed_size, file_id
 
 
+@routes.get('/v1/youtube/tools/status')
+async def youtube_tools_status(request):
+    from biliup.common.youtube_tools import get_youtube_tools_status
+    try:
+        result = await asyncio.to_thread(get_youtube_tools_status, config.data)
+        return web.json_response(result)
+    except Exception:
+        logger.exception('获取 YouTube 工具状态失败')
+        return web.json_response({'error': '获取 YouTube 工具状态失败，请查看服务端日志'}, status=500)
+
+
+@routes.get('/v1/youtube/yt-dlp/check-update')
+async def youtube_check_yt_dlp_update(request):
+    from biliup.common.youtube_tools import check_yt_dlp_update, validate_proxy_url
+    cfg = dict(config.data)
+    if 'proxy' in request.query:
+        raw_proxy = request.query.get('proxy', '').strip()
+        try:
+            validated = validate_proxy_url(raw_proxy)
+        except ValueError as e:
+            return web.json_response({'error': str(e)}, status=400)
+        cfg['youtube_tool_proxy'] = validated or ''
+    try:
+        result = await asyncio.to_thread(check_yt_dlp_update, cfg)
+        return web.json_response(result)
+    except ValueError as e:
+        return web.json_response({'error': str(e)}, status=400)
+    except Exception:
+        logger.exception('检查 yt-dlp 更新失败')
+        return web.json_response({'error': '检查 yt-dlp 更新失败，请检查网络连接或代理设置并查看服务端日志'}, status=502)
+
+
+@routes.post('/v1/youtube/yt-dlp/update')
+async def youtube_update_yt_dlp(request):
+    from biliup.common.youtube_tools import update_yt_dlp, validate_proxy_url
+    cfg = dict(config.data)
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    if isinstance(body, dict) and 'proxy' in body:
+        raw_proxy = str(body.get('proxy') or '').strip()
+        try:
+            validated = validate_proxy_url(raw_proxy)
+        except ValueError as e:
+            return web.json_response({'error': str(e)}, status=400)
+        cfg['youtube_tool_proxy'] = validated or ''
+    try:
+        result = await asyncio.to_thread(update_yt_dlp, cfg)
+        return web.json_response(result)
+    except ValueError as e:
+        return web.json_response({'error': str(e)}, status=400)
+    except Exception:
+        logger.exception('更新 yt-dlp 失败')
+        return web.json_response({'error': '更新 yt-dlp 失败，请检查网络连接或代理设置并查看服务端日志'}, status=502)
+
+
 @routes.get('/v1/static-token')
 async def get_static_token(request):
     """签发仅限单文件短时有效的静态资源访问令牌（用于视频播放）"""
@@ -1411,6 +1469,9 @@ def create_app(password=None, static_dir=None):
 
     async def _on_cleanup(_app):
         _shutdown_qr_pool()
+        yt_tools = sys.modules.get('biliup.common.youtube_tools')
+        if yt_tools is not None and hasattr(yt_tools, '_cleanup_managed_processes'):
+            yt_tools._cleanup_managed_processes()
 
     app.on_cleanup.append(_on_cleanup)
     return app

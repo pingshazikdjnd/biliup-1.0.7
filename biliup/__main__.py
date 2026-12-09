@@ -133,6 +133,12 @@ def arg_parser():
 
 
 async def main(args):
+    try:
+        from biliup.common.youtube_tools import activate_yt_dlp_override
+        activate_yt_dlp_override()
+    except Exception:
+        logging.getLogger('biliup').warning('初始化 yt-dlp 本地版本覆盖失败', exc_info=True)
+
     from biliup.app import event_manager
     from biliup.engine.download import recover_stale_mesio_tmp
 
