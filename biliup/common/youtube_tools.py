@@ -381,8 +381,20 @@ def _read_manifest(path: Path) -> Dict[str, Any]:
 
 def _write_manifest(path: Path, data: Dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -1474,12 +1486,14 @@ def _ensure_bgutil_rs_binary(
 
 
 def _bgutil_deno_supports_host_flag(entry_ts: Path) -> bool:
-    """Verify bgutil-deno server entry supports explicit --host loopback binding (upstream >= 2.0)."""
+    """Verify bgutil-deno server entry declares a CLI --host option (upstream >= 2.0)."""
     try:
         content = entry_ts.read_text(encoding='utf-8', errors='ignore')
     except OSError:
         return False
-    return '--host' in content
+    stripped = re.sub(r'/\*.*?\*/', '', content, flags=re.DOTALL)
+    stripped = re.sub(r'//[^\n]*', '', stripped)
+    return bool(re.search(r'\.option\s*\(\s*[\'"][^\'"]*--host\b[^\'"]*[\'"]', stripped))
 
 
 def _ensure_bgutil_deno_server_dir(

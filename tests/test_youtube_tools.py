@@ -744,10 +744,10 @@ def test_pot_provider_bgutil_deno_no_master_fallback_sets_deno_dir_and_port(
     # Must bypass unverified mirror for bgutil-deno tag source zip (no upstream SHA256)
     assert downloaded_urls[-1] == 'https://github.com/Brainicism/bgutil-ytdlp-pot-provider/archive/refs/tags/2.0.2.zip'
 
-    # Pre-2.0 cached server lacking --host flag must be treated as obsolete and replaced
+    # Pre-2.0 cached server lacking --host option declaration (even if mentioned in comments) must be replaced
     stale_entry = tools_dir / 'bgutil-deno' / 'server' / 'src' / 'main.ts'
     stale_entry.parent.mkdir(parents=True, exist_ok=True)
-    stale_entry.write_text('console.log("legacy 1.2.2 without host option");\n', encoding='utf-8')
+    stale_entry.write_text('// TODO: add --host flag\nconsole.log("legacy 1.2.2");\n', encoding='utf-8')
 
     # deno install succeeds; must use real deno, set DENO_DIR under tools_dir, and pass --host 127.0.0.1 --port 4417
     install_calls = []
@@ -1139,9 +1139,11 @@ def test_pot_child_registered_before_readiness_wait_and_autoreload_respects_acti
     spawned_proc.poll.return_value = None
     monkeypatch.setattr(yt.subprocess, 'Popen', lambda cmd, **kwargs: spawned_proc)
 
+    seen_registered = []
+
     def _wait_and_trigger_cleanup(url, proc, timeout=20.0):
-        # Child must already be tracked before readiness finishes so restart cleanup can terminate it
-        assert 'bgutil-rs' in yt._managed_processes
+        # Record registration state rather than asserting inside callback (ensure_pot_provider catches Exception)
+        seen_registered.append('bgutil-rs' in yt._managed_processes)
         yt._cleanup_managed_processes()
         spawned_proc.poll.return_value = 0
         return False, ''
@@ -1151,16 +1153,20 @@ def test_pot_child_registered_before_readiness_wait_and_autoreload_respects_acti
         {'youtube_pot_provider': 'bgutil-rs', 'youtube_pot_server_url': 'http://127.0.0.1:4416'},
         tools_dir=tools_dir,
     )
+    assert seen_registered == [True]
     assert info.available is False
     spawned_proc.terminate.assert_called_once()
     assert 'bgutil-rs' not in yt._managed_processes
 
-    # AutoReload._work_free() must treat active track_yt_dlp_job() as busy
-    monkeypatch.setattr(reload_mod.os, 'listdir', lambda path='.': [])
+    # AutoReload._work_free() must treat active track_yt_dlp_job() as busy and become free once it exits
+    empty_cwd = tmp_path / 'empty_cwd'
+    empty_cwd.mkdir()
+    monkeypatch.chdir(empty_cwd)
     with yt.track_yt_dlp_job():
         assert yt.has_active_yt_dlp_jobs() is True
         assert reload_mod.AutoReload._work_free() is False
     assert yt.has_active_yt_dlp_jobs() is False
+    assert reload_mod.AutoReload._work_free() is True
 
 
 def test_reload_restart_cleans_up_managed_processes(tmp_path, monkeypatch):
