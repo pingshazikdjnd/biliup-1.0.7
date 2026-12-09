@@ -15,6 +15,8 @@ import pytest
 
 from biliup.common import youtube_tools as yt
 
+_REAL_CLEANUP_MANAGED_PROCESSES = yt._cleanup_managed_processes
+
 
 def _make_zip_bytes(files: dict[str, bytes]) -> bytes:
     buf = io.BytesIO()
@@ -31,26 +33,45 @@ def _reset_youtube_tools_state(tmp_path, monkeypatch):
     monkeypatch.setattr(yt, '_cached_builtin_yt_dlp_version', None)
     monkeypatch.setattr(yt, '_cached_builtin_ejs_version', None)
     monkeypatch.setattr(yt, '_pending_yt_dlp_reload', False)
+    monkeypatch.setattr(yt, '_pending_override_swap', None)
+    monkeypatch.setattr(yt, '_pending_obsolete_cleanup', None)
+    monkeypatch.setattr(yt, '_deno_download_backoff', None)
     yt._binary_version_cache.clear()
     orig_sys_path = list(sys.path)
     orig_meta_path = list(sys.meta_path)
+    orig_yt_modules = {
+        k: v for k, v in sys.modules.items()
+        if k == 'yt_dlp' or k.startswith('yt_dlp.')
+        or k == 'yt_dlp_ejs' or k.startswith('yt_dlp_ejs.')
+        or k == 'yt_dlp_plugins' or k.startswith('yt_dlp_plugins.')
+    }
     orig_active = yt._active_override_path
     orig_finder = yt._active_override_finder
     yield
-    yt._cleanup_managed_processes()
+    _REAL_CLEANUP_MANAGED_PROCESSES()
     yt._set_override_sys_path(None)
     sys.path[:] = orig_sys_path
     sys.meta_path[:] = orig_meta_path
+    for mod_name in list(sys.modules.keys()):
+        if (
+            mod_name == 'yt_dlp' or mod_name.startswith('yt_dlp.')
+            or mod_name == 'yt_dlp_ejs' or mod_name.startswith('yt_dlp_ejs.')
+            or mod_name == 'yt_dlp_plugins' or mod_name.startswith('yt_dlp_plugins.')
+        ):
+            sys.modules.pop(mod_name, None)
+    sys.modules.update(orig_yt_modules)
     yt._active_override_path = orig_active
     yt._active_override_finder = orig_finder
     yt._binary_version_cache.clear()
 
 
 def test_safe_extract_zip_blocks_traversal_and_symlinks(tmp_path):
+    out_dir = tmp_path / 'out'
     bad_zip = tmp_path / 'bad.zip'
     bad_zip.write_bytes(_make_zip_bytes({'../escape.txt': b'nope'}))
     with pytest.raises(ValueError, match='不安全'):
-        yt._safe_extract_zip(bad_zip, tmp_path / 'out')
+        yt._safe_extract_zip(bad_zip, out_dir)
+    assert not (tmp_path / 'escape.txt').exists()
 
     sym_zip = tmp_path / 'sym.zip'
     with zipfile.ZipFile(sym_zip, 'w') as zf:
@@ -59,6 +80,7 @@ def test_safe_extract_zip_blocks_traversal_and_symlinks(tmp_path):
         zf.writestr(info, '/etc/passwd')
     with pytest.raises(ValueError, match='符号链接'):
         yt._safe_extract_zip(sym_zip, tmp_path / 'out2')
+    assert not (tmp_path / 'out2' / 'link').exists()
 
 
 def test_safe_extract_tar_blocks_symlinks_hardlinks_and_traversal(tmp_path):
@@ -88,19 +110,45 @@ def test_safe_extract_tar_blocks_symlinks_hardlinks_and_traversal(tmp_path):
         tf.addfile(info, io.BytesIO(data))
     with pytest.raises(ValueError, match='不安全'):
         yt._safe_extract_tar(trav_tar, tmp_path / 'out_trav')
+    assert not (tmp_path / 'evil.txt').exists()
 
 
-def test_yt_dlp_override_installs_meta_path_finder_and_cleans_obsolete(tmp_path, monkeypatch):
+def test_atomic_replace_preserves_backup_when_restore_fails(tmp_path, monkeypatch):
+    target = tmp_path / 'target'
+    target.mkdir()
+    (target / 'old.txt').write_text('old', encoding='utf-8')
+    staging = tmp_path / 'staging'
+    staging.mkdir()
+
+    real_move = yt.shutil.move
+    calls = {'n': 0}
+
+    def _failing_move(src, dst):
+        calls['n'] += 1
+        if calls['n'] == 1:
+            return real_move(src, dst)
+        raise OSError('disk full')
+
+    monkeypatch.setattr(yt.shutil, 'move', _failing_move)
+    with pytest.raises(OSError, match='disk full'):
+        yt._atomic_replace_dir(staging, target)
+    assert not target.exists()
+    backups = list(tmp_path.glob('.target.bak-*'))
+    assert len(backups) == 1
+    assert (backups[0] / 'old.txt').read_text(encoding='utf-8') == 'old'
+
+
+def test_yt_dlp_override_installs_meta_path_finder_loads_module_and_cleans_obsolete(tmp_path, monkeypatch):
     tools_dir = tmp_path / 'youtube_tools'
     override_dir = tools_dir / 'yt-dlp'
     (override_dir / 'yt_dlp').mkdir(parents=True)
-    (override_dir / 'yt_dlp' / '__init__.py').write_text('# fake\n', encoding='utf-8')
+    (override_dir / 'yt_dlp' / '__init__.py').write_text('__override_marker__ = "2026.12.20"\n', encoding='utf-8')
     yt._write_manifest(
         override_dir / 'manifest.json',
         {'yt_dlp_version': '2026.12.20', 'yt_dlp_ejs_version': '0.9.1'},
     )
 
-    # Override newer than builtin -> MetaPathFinder installed at sys.meta_path[0] (ahead of PyiFrozenImporter)
+    # Override newer than builtin -> MetaPathFinder installed at sys.meta_path[0] and actually imports override yt_dlp
     monkeypatch.setattr(yt, 'get_builtin_yt_dlp_version', lambda tools_dir=None: '2026.12.06')
     monkeypatch.setattr(yt, 'get_builtin_ejs_version', lambda tools_dir=None: '0.9.0')
     state = yt.activate_yt_dlp_override(tools_dir)
@@ -109,6 +157,10 @@ def test_yt_dlp_override_installs_meta_path_finder_and_cleans_obsolete(tmp_path,
     assert str(override_dir.resolve()) == sys.path[0]
     assert isinstance(sys.meta_path[0], yt._YtDlpOverrideFinder)
     assert sys.meta_path[0].override_dir == str(override_dir.resolve())
+
+    loaded_mod = yt.get_yt_dlp(tools_dir)
+    assert getattr(loaded_mod, '__override_marker__', None) == '2026.12.20'
+    assert str(override_dir.resolve()) in str(Path(loaded_mod.__file__).resolve())
 
     # New biliup release ships builtin >= override -> removes finder & cleans obsolete override dir
     monkeypatch.setattr(yt, 'get_builtin_yt_dlp_version', lambda tools_dir=None: '2026.12.20')
@@ -121,8 +173,13 @@ def test_yt_dlp_override_installs_meta_path_finder_and_cleans_obsolete(tmp_path,
     assert not any(isinstance(f, yt._YtDlpOverrideFinder) for f in sys.meta_path)
 
 
-def test_check_update_deferred_and_idle_hot_reload_cleans_plugin_finder(tmp_path, monkeypatch):
+def test_check_update_deferred_swap_repeat_skip_and_plugin_finder_cleanup(tmp_path, monkeypatch):
     tools_dir = tmp_path / 'youtube_tools'
+    override_dir = tools_dir / 'yt-dlp'
+    (override_dir / 'yt_dlp').mkdir(parents=True)
+    (override_dir / 'yt_dlp' / '__init__.py').write_text('__version__ = "2026.12.10"\n', encoding='utf-8')
+    yt._write_manifest(override_dir / 'manifest.json', {'yt_dlp_version': '2026.12.10', 'yt_dlp_ejs_version': '0.9.0'})
+
     monkeypatch.setattr(yt, 'get_builtin_yt_dlp_version', lambda tools_dir=None: '2026.12.06')
     monkeypatch.setattr(yt, 'get_builtin_ejs_version', lambda tools_dir=None: '0.9.0')
 
@@ -161,6 +218,7 @@ def test_check_update_deferred_and_idle_hot_reload_cleans_plugin_finder(tmp_path
             }
         ],
     }
+    wheel_downloads = {'count': 0}
 
     class FakeResp:
         def __init__(self, json_data=None, content=b''):
@@ -196,8 +254,10 @@ def test_check_update_deferred_and_idle_hot_reload_cleans_plugin_finder(tmp_path
             if 'yt-dlp-ejs/0.9.2/json' in url:
                 return FakeResp(json_data=ejs_meta)
             if url.endswith('yt_dlp.whl'):
+                wheel_downloads['count'] += 1
                 return FakeResp(content=yt_whl)
             if url.endswith('yt_dlp_ejs.whl'):
+                wheel_downloads['count'] += 1
                 return FakeResp(content=ejs_whl)
             raise AssertionError(f'unexpected url: {url}')
 
@@ -216,27 +276,30 @@ def test_check_update_deferred_and_idle_hot_reload_cleans_plugin_finder(tmp_path
     stale_finder = PluginFinder()
     sys.meta_path.append(stale_finder)
 
-    # While a job is active, update defers reload and sets _pending_yt_dlp_reload
+    # While a job is active, update stages files but DEFERS replacing override_dir until job finishes!
     with yt.track_yt_dlp_job():
         res = yt.update_yt_dlp({}, tools_dir=tools_dir)
         assert res['updated'] is True
         assert res['reloaded'] is False
-        assert yt._pending_yt_dlp_reload is True
+        assert yt._pending_override_swap is not None
+        assert '2026.12.10' in (override_dir / 'yt_dlp' / '__init__.py').read_text(encoding='utf-8')
         assert stale_finder in sys.meta_path
 
-    # Exiting the last active job automatically flushes the deferred reload and cleans PluginFinder!
+    # Exiting the last active job atomically swaps override_dir and cleans PluginFinder!
+    assert yt._pending_override_swap is None
     assert yt._pending_yt_dlp_reload is False
     assert stale_finder not in sys.meta_path
-    assert (tools_dir / 'yt-dlp' / 'yt_dlp' / '__init__.py').is_file()
-    assert (tools_dir / 'yt-dlp' / 'yt_dlp_ejs' / '__init__.py').is_file()
+    assert '2026.12.25' in (override_dir / 'yt_dlp' / '__init__.py').read_text(encoding='utf-8')
+    assert (override_dir / 'yt_dlp_ejs' / '__init__.py').is_file()
 
-    # Idle update reloads immediately
-    res_idle = yt.update_yt_dlp({}, tools_dir=tools_dir)
-    assert res_idle['updated'] is True
-    assert res_idle['reloaded'] is True
+    # Retrying update when override already matches latest skips redownloading!
+    dl_before = wheel_downloads['count']
+    res_repeat = yt.update_yt_dlp({}, tools_dir=tools_dir)
+    assert res_repeat['updated'] is False
+    assert wheel_downloads['count'] == dl_before
 
 
-def test_validation_guards_proxy_mirror_and_custom_runtime_path(tmp_path, monkeypatch, caplog):
+def test_validation_guards_proxy_mirror_arch_and_custom_runtime_path(tmp_path, monkeypatch, caplog):
     with pytest.raises(ValueError, match='代理地址格式无效'):
         yt.validate_proxy_url('ftp://127.0.0.1:21')
     with pytest.raises(ValueError, match='代理地址格式无效'):
@@ -247,6 +310,12 @@ def test_validation_guards_proxy_mirror_and_custom_runtime_path(tmp_path, monkey
         yt.validate_proxy_url('http://127.0.0.1:0')
     assert yt.validate_proxy_url('socks5h://127.0.0.1:10808') == 'socks5h://127.0.0.1:10808'
 
+    # Mirror MUST be HTTPS (reject plain HTTP and other schemes)
+    with pytest.raises(ValueError, match='https://'):
+        yt._normalize_mirror_url('https://github.com/a/b', 'http://mirror.example.com')
+    with pytest.raises(ValueError, match='https://'):
+        yt._normalize_mirror_url('https://github.com/a/b', 'javascript://evil')
+
     # Malformed / out-of-range PO Token ports must degrade cleanly without raising
     for bad_url in ('http://127.0.0.1:99999', '0.0.0.0:abc', 'http://127.0.0.1:0'):
         bad_pot = yt.ensure_pot_provider(
@@ -256,11 +325,21 @@ def test_validation_guards_proxy_mirror_and_custom_runtime_path(tmp_path, monkey
         assert bad_pot.available is False
         assert '端口号无效' in bad_pot.error
 
+    # Managed provider rejects non-loopback bind addresses (e.g. 0.0.0.0)
+    non_loop = yt.ensure_pot_provider(
+        {'youtube_pot_provider': 'bgutil-rs', 'youtube_pot_server_url': 'http://0.0.0.0:4416'},
+        tools_dir=tmp_path / 'youtube_tools',
+    )
+    assert non_loop.available is False
+    assert '仅允许绑定本机回环地址' in non_loop.error
+
+    # Unsupported CPU architecture rejected explicitly
+    monkeypatch.setattr(yt.platform, 'machine', lambda: 'riscv64')
+    with pytest.raises(RuntimeError, match='暂不支持自动下载当前 CPU 架构'):
+        yt._get_deno_release_asset()
+
     # Windows-style separators stripped on all platforms
     assert yt._sanitize_filename(r'..\..\bgutil-pot.exe') == 'bgutil-pot.exe'
-
-    with pytest.raises(ValueError, match='http:// 或 https://'):
-        yt._normalize_mirror_url('https://github.com/a/b', 'javascript://evil')
 
     # Arbitrary non-runtime binary must NOT be executed
     fake_sh = tmp_path / 'evil.exe'
@@ -284,14 +363,19 @@ def test_match_bgutil_rs_asset_name_skips_shared_libs(monkeypatch):
     assets = [
         {'name': 'libbgutil_pot_linux_x86_64.so', 'browser_download_url': 'https://github.com/x/lib.so'},
         {'name': 'bgutil-pot-linux-x86_64.sha256', 'browser_download_url': 'https://github.com/x/bin.sha256'},
-        {'name': 'bgutil-pot-linux-x86_64', 'browser_download_url': 'https://github.com/x/bin'},
+        {
+            'name': 'bgutil-pot-linux-x86_64',
+            'browser_download_url': 'https://github.com/x/bin',
+            'digest': 'sha256:' + 'a' * 64,
+        },
     ]
-    name, url = yt._match_bgutil_rs_asset_name(assets)
+    name, url, sha256 = yt._match_bgutil_rs_asset_name(assets)
     assert name == 'bgutil-pot-linux-x86_64'
     assert url == 'https://github.com/x/bin'
+    assert sha256 == 'a' * 64
 
 
-def test_js_runtime_reuses_host_node_without_downloading(tmp_path, monkeypatch):
+def test_js_runtime_reuses_supported_host_node_and_skips_old_node(tmp_path, monkeypatch):
     tools_dir = tmp_path / 'youtube_tools'
     monkeypatch.setattr(yt, '_find_system_binary', lambda name: '/usr/bin/node' if name == 'node' else None)
     monkeypatch.setattr(yt, '_probe_binary_version', lambda path, args=None: 'v22.12.0')
@@ -300,7 +384,7 @@ def test_js_runtime_reuses_host_node_without_downloading(tmp_path, monkeypatch):
     def _fail_dl(*args, **kwargs):
         nonlocal download_called
         download_called = True
-        raise AssertionError('should not download deno when host node exists')
+        raise AssertionError('should not download deno when supported host node exists')
 
     monkeypatch.setattr(yt, '_download_file', _fail_dl)
 
@@ -312,16 +396,39 @@ def test_js_runtime_reuses_host_node_without_downloading(tmp_path, monkeypatch):
     assert info.downloaded is False
     assert download_called is False
 
+    # Old Node v18.19.0 is below yt-dlp-ejs minimum (20.0.0) -> skipped in node mode
+    monkeypatch.setattr(yt, '_probe_binary_version', lambda path, args=None: 'v18.19.0')
+    assert yt.ensure_js_runtime({'youtube_ejs_runtime': 'node'}, tools_dir=tools_dir) is None
 
-def test_js_runtime_downloads_deno_into_tools_dir_with_mirror(tmp_path, monkeypatch):
+
+def test_js_runtime_downloads_deno_with_sha256_and_backoff_on_failure(tmp_path, monkeypatch):
     tools_dir = tmp_path / 'youtube_tools'
     monkeypatch.setattr(yt, '_find_system_binary', lambda name: None)
     monkeypatch.setattr(yt, '_probe_binary_version', lambda path, args=None: 'deno 2.9.8')
     exe_name = 'deno.exe' if os.name == 'nt' else 'deno'
     deno_zip = _make_zip_bytes({exe_name: b'fake-deno-binary'})
+    deno_sha = hashlib.sha256(deno_zip).hexdigest()
+
+    # Failure enters backoff so subsequent check does NOT retry immediately
+    checksum_calls = {'n': 0}
+
+    def _fail_checksum(*args, **kwargs):
+        checksum_calls['n'] += 1
+        return None
+
+    monkeypatch.setattr(yt, '_fetch_sha256_checksum', _fail_checksum)
+    with pytest.raises(RuntimeError, match='SHA256'):
+        yt.ensure_js_runtime({'youtube_ejs_runtime': 'auto'}, tools_dir=tools_dir)
+    with pytest.raises(RuntimeError, match='冷却退避'):
+        yt.ensure_js_runtime({'youtube_ejs_runtime': 'auto'}, tools_dir=tools_dir)
+    assert checksum_calls['n'] == 1
+
+    # Changing mirror/proxy clears backoff and succeeds with SHA256 verification
     seen_urls = []
+    monkeypatch.setattr(yt, '_fetch_sha256_checksum', lambda *a, **kw: deno_sha)
 
     def _fake_download(url, dest, proxy=None, expected_sha256=None, timeout=120):
+        assert expected_sha256 == deno_sha
         seen_urls.append((url, proxy))
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(deno_zip)
@@ -353,7 +460,7 @@ def test_js_runtime_node_mode_never_auto_downloads(tmp_path, monkeypatch, caplog
     with caplog.at_level(logging.WARNING, logger='biliup'):
         info = yt.ensure_js_runtime({'youtube_ejs_runtime': 'node'}, tools_dir=tools_dir)
     assert info is None
-    assert '未在系统环境中检测到 node 或 bun' in caplog.text
+    assert '未在系统环境中检测到' in caplog.text
 
 
 def test_build_youtube_ydl_opts_none_disables_pot_and_logs_on_download(tmp_path, monkeypatch, caplog):
@@ -389,7 +496,9 @@ def test_build_youtube_ydl_opts_none_disables_pot_and_logs_on_download(tmp_path,
     assert opts_none_remote['remote_components'] == ['ejs:github']
 
 
-def test_pot_provider_bgutil_rs_lifecycle_port_change_and_timeout_cleanup(tmp_path, monkeypatch, caplog):
+def test_pot_provider_bgutil_rs_lifecycle_port_change_invalid_config_and_timeout_cleanup(
+    tmp_path, monkeypatch, caplog
+):
     tools_dir = tmp_path / 'youtube_tools'
     monkeypatch.setattr(yt, '_find_system_binary', lambda name: '/usr/local/bin/deno' if name == 'deno' else None)
     monkeypatch.setattr(yt, '_probe_binary_version', lambda path, args=None: 'deno 2.9.8')
@@ -407,6 +516,7 @@ def test_pot_provider_bgutil_rs_lifecycle_port_change_and_timeout_cleanup(tmp_pa
             return resp
 
     monkeypatch.setattr(yt, '_build_requests_session', lambda proxy=None: FakeSession())
+    monkeypatch.setattr(yt, '_fetch_sha256_checksum', lambda *a, **kw: None)
 
     def _fake_download(url, dest, proxy=None, expected_sha256=None, timeout=120):
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -433,7 +543,6 @@ def test_pot_provider_bgutil_rs_lifecycle_port_change_and_timeout_cleanup(tmp_pa
 
     monkeypatch.setattr(yt.subprocess, 'Popen', _fake_popen)
 
-    # Start on 0.0.0.0:4416 -> client URL maps to 127.0.0.1:4416
     ping_state = {'ready': False}
 
     def _fake_ping(url, timeout=2.0):
@@ -453,14 +562,14 @@ def test_pot_provider_bgutil_rs_lifecycle_port_change_and_timeout_cleanup(tmp_pa
             cfg={
                 'youtube_ejs_runtime': 'auto',
                 'youtube_pot_provider': 'bgutil-rs',
-                'youtube_pot_server_url': '0.0.0.0:4416',
+                'youtube_pot_server_url': '127.0.0.1:4416',
             },
             for_download=True,
             tools_dir=tools_dir,
         )
 
     assert opts['extractor_args'] == {'youtubepot-bgutilhttp': {'base_url': ['http://127.0.0.1:4416']}}
-    assert spawned_cmds[0][-4:] == ['--host', '0.0.0.0', '--port', '4416']
+    assert spawned_cmds[0][-4:] == ['--host', '127.0.0.1', '--port', '4416']
     assert '正在下载 PO Token 服务' in caplog.text
     assert '已启动 PO Token 服务 (bgutil-rs' in caplog.text
 
@@ -473,9 +582,12 @@ def test_pot_provider_bgutil_rs_lifecycle_port_change_and_timeout_cleanup(tmp_pa
     assert info2.available is True
     procs[0].terminate.assert_called_once()
 
-    # Switching to 'none' MUST terminate the running managed process
-    info_none = yt.ensure_pot_provider({'youtube_pot_provider': 'none'}, tools_dir=tools_dir)
-    assert info_none.provider == 'none'
+    # Invalid URL or unsupported provider MUST also terminate running managed process
+    info_bad = yt.ensure_pot_provider(
+        {'youtube_pot_provider': 'bgutil-rs', 'youtube_pot_server_url': 'http://127.0.0.1:99999'},
+        tools_dir=tools_dir,
+    )
+    assert info_bad.available is False
     procs[1].terminate.assert_called_once()
 
     # Startup timeout MUST terminate the hung process immediately
@@ -489,7 +601,7 @@ def test_pot_provider_bgutil_rs_lifecycle_port_change_and_timeout_cleanup(tmp_pa
     procs[2].terminate.assert_called_once()
 
 
-def test_pot_provider_bgutil_deno_ignores_non_deno_custom_path_and_aborts_on_install_failure(
+def test_pot_provider_bgutil_deno_no_master_fallback_sets_deno_dir_and_port(
     tmp_path, monkeypatch, caplog
 ):
     tools_dir = tmp_path / 'youtube_tools'
@@ -499,6 +611,28 @@ def test_pot_provider_bgutil_deno_ignores_non_deno_custom_path_and_aborts_on_ins
     monkeypatch.setattr(yt, '_probe_binary_version', lambda path, args=None: 'deno 2.9.8')
     monkeypatch.setattr(yt, '_ping_pot_server', lambda url, timeout=2.0: (False, ''))
     monkeypatch.setattr(yt, '_wait_for_pot_server', lambda url, proc, timeout=20.0: (True, '1.2.2'))
+
+    # Missing release tag must NOT fall back to unpinned master zip
+    class EmptyTagSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, **kwargs):
+            resp = MagicMock()
+            resp.raise_for_status.return_value = None
+            resp.json.return_value = {'tag_name': ''}
+            return resp
+
+    monkeypatch.setattr(yt, '_build_requests_session', lambda proxy=None: EmptyTagSession())
+    no_tag_info = yt.ensure_pot_provider(
+        {'youtube_pot_provider': 'bgutil-deno', 'youtube_pot_server_url': 'http://127.0.0.1:4417'},
+        tools_dir=tools_dir,
+    )
+    assert no_tag_info.available is False
+    assert 'master' in no_tag_info.error
 
     class FakeSession:
         def __enter__(self):
@@ -510,6 +644,7 @@ def test_pot_provider_bgutil_deno_ignores_non_deno_custom_path_and_aborts_on_ins
         def get(self, url, **kwargs):
             resp = MagicMock()
             resp.status_code = 200
+            resp.raise_for_status.return_value = None
             resp.json.return_value = {'tag_name': '1.2.2'}
             return resp
 
@@ -527,7 +662,7 @@ def test_pot_provider_bgutil_deno_ignores_non_deno_custom_path_and_aborts_on_ins
 
     monkeypatch.setattr(yt, '_download_file', _fake_download)
 
-    # First: deno install failure must NOT commit broken bgutil-deno dir
+    # deno install failure must NOT commit broken bgutil-deno dir
     fail_res = MagicMock()
     fail_res.returncode = 1
     fail_res.stdout = 'network failed'
@@ -545,11 +680,13 @@ def test_pot_provider_bgutil_deno_ignores_non_deno_custom_path_and_aborts_on_ins
     assert failed_info.available is False
     assert not (tools_dir / 'bgutil-deno').exists()
 
-    # Second: deno install succeeds; must invoke real deno (NOT fake_node!) with --allow-scripts=npm:canvas
+    # deno install succeeds; must use real deno, set DENO_DIR under tools_dir, and pass --port 4417
     install_calls = []
+    install_envs = []
 
     def _ok_run(cmd, **kwargs):
         install_calls.append(cmd)
+        install_envs.append(kwargs.get('env') or {})
         res = MagicMock()
         res.returncode = 0
         res.stdout = 'ok'
@@ -560,7 +697,14 @@ def test_pot_provider_bgutil_deno_ignores_non_deno_custom_path_and_aborts_on_ins
     fake_proc.pid = 54321
     fake_proc.poll.return_value = None
     spawned_cmds = []
-    monkeypatch.setattr(yt.subprocess, 'Popen', lambda cmd, **kwargs: (spawned_cmds.append(cmd), fake_proc)[1])
+    spawned_envs = []
+
+    def _capture_popen(cmd, **kwargs):
+        spawned_cmds.append(cmd)
+        spawned_envs.append(kwargs.get('env') or {})
+        return fake_proc
+
+    monkeypatch.setattr(yt.subprocess, 'Popen', _capture_popen)
 
     with caplog.at_level(logging.INFO, logger='biliup'):
         opts = yt.build_youtube_ydl_opts(
@@ -577,7 +721,9 @@ def test_pot_provider_bgutil_deno_ignores_non_deno_custom_path_and_aborts_on_ins
 
     assert opts['extractor_args'] == {'youtubepot-bgutilhttp': {'base_url': ['http://127.0.0.1:4417']}}
     assert install_calls[0][:3] == ['/usr/local/bin/deno', 'install', '--allow-scripts=npm:canvas']
-    assert spawned_cmds[0][:4] == ['/usr/local/bin/deno', 'run', '-A', 'src/main.ts']
+    assert str(tools_dir.resolve()) in install_envs[0].get('DENO_DIR', '')
+    assert spawned_cmds[0] == ['/usr/local/bin/deno', 'run', '-A', 'src/main.ts', '--port', '4417']
+    assert str((tools_dir / 'bgutil-deno' / 'deno_cache').resolve()) == spawned_envs[0].get('DENO_DIR')
     assert 'Brainicism/bgutil-ytdlp-pot-provider' in caplog.text
 
 
@@ -600,8 +746,8 @@ def test_pot_provider_external_connects_cleanly(tmp_path, monkeypatch):
     assert opts['extractor_args'] == {'youtubepot-bgutilhttp': {'base_url': ['http://192.168.1.50:4416']}}
 
 
-def test_ping_pot_server_disables_trust_env_on_loopback(monkeypatch):
-    seen = {}
+def test_ping_pot_server_disables_trust_env_for_both_loopback_and_external(monkeypatch):
+    seen = []
 
     class FakeSession:
         def __init__(self):
@@ -614,8 +760,7 @@ def test_ping_pot_server_disables_trust_env_on_loopback(monkeypatch):
             return False
 
         def get(self, url, timeout=2.0):
-            seen['url'] = url
-            seen['trust_env'] = self.trust_env
+            seen.append((url, self.trust_env))
             resp = MagicMock()
             resp.status_code = 200
             resp.json.return_value = {'version': '1.2.2'}
@@ -624,16 +769,21 @@ def test_ping_pot_server_disables_trust_env_on_loopback(monkeypatch):
     monkeypatch.setenv('ALL_PROXY', 'socks5h://127.0.0.1:10808')
     monkeypatch.setattr(yt.requests, 'Session', FakeSession)
 
-    ok, ver = yt._ping_pot_server('http://127.0.0.1:4416')
-    assert ok is True
-    assert ver == '1.2.2'
-    assert seen['trust_env'] is False
+    ok1, ver1 = yt._ping_pot_server('http://127.0.0.1:4416')
+    ok2, ver2 = yt._ping_pot_server('http://192.168.1.50:4416')
+    assert (ok1, ver1) == (True, '1.2.2')
+    assert (ok2, ver2) == (True, '1.2.2')
+    assert seen == [
+        ('http://127.0.0.1:4416/ping', False),
+        ('http://192.168.1.50:4416/ping', False),
+    ]
 
 
 def test_bgutil_rs_root_zip_extraction_no_same_file_error_and_hung_respawn(tmp_path, monkeypatch):
     tools_dir = tmp_path / 'youtube_tools'
     exe_name = 'bgutil-pot.exe' if os.name == 'nt' else 'bgutil-pot'
     zip_bytes = _make_zip_bytes({exe_name: b'root-level-bgutil-binary'})
+    zip_sha = hashlib.sha256(zip_bytes).hexdigest()
 
     class FakeSession:
         def __enter__(self):
@@ -648,13 +798,20 @@ def test_bgutil_rs_root_zip_extraction_no_same_file_error_and_hung_respawn(tmp_p
             asset_name = 'bgutil-pot-windows-x86_64.zip' if os.name == 'nt' else 'bgutil-pot-linux-x86_64.zip'
             resp.json.return_value = {
                 'tag_name': 'v0.2.0',
-                'assets': [{'name': asset_name, 'browser_download_url': f'https://github.com/x/{asset_name}'}],
+                'assets': [
+                    {
+                        'name': asset_name,
+                        'browser_download_url': f'https://github.com/x/{asset_name}',
+                        'digest': f'sha256:{zip_sha}',
+                    }
+                ],
             }
             return resp
 
     monkeypatch.setattr(yt, '_build_requests_session', lambda proxy=None: FakeSession())
 
     def _fake_download(url, dest, proxy=None, expected_sha256=None, timeout=120):
+        assert expected_sha256 == zip_sha
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(zip_bytes)
         return dest
@@ -696,7 +853,20 @@ def test_bgutil_rs_root_zip_extraction_no_same_file_error_and_hung_respawn(tmp_p
     procs[0].terminate.assert_called_once()
 
 
-def test_web_youtube_endpoints_validation_and_cleared_proxy(monkeypatch):
+def test_reload_restart_cleans_up_managed_processes(monkeypatch):
+    import biliup.common.reload as reload_mod
+
+    cleaned = []
+    monkeypatch.setattr(yt, '_cleanup_managed_processes', lambda: cleaned.append(True))
+    monkeypatch.setattr(reload_mod, '_cleanup_own_pidfile', lambda *a, **kw: None)
+    monkeypatch.setattr(reload_mod.subprocess, 'Popen', lambda *a, **kw: MagicMock())
+    monkeypatch.setattr(reload_mod.os, 'execv', lambda *a, **kw: None)
+
+    reload_mod._restart_process()
+    assert cleaned == [True]
+
+
+def test_web_youtube_endpoints_post_validation_502_on_upstream_valueerror_and_cleanup(monkeypatch):
     from aiohttp import web as aiohttp_web
     from aiohttp.test_utils import make_mocked_request
     import biliup.web as biliup_web
@@ -730,33 +900,38 @@ def test_web_youtube_endpoints_validation_and_cleared_proxy(monkeypatch):
             monkeypatch.setattr(yt, 'check_yt_dlp_update', _fake_check)
             monkeypatch.setattr(yt, 'update_yt_dlp', _fake_update)
 
-            # Invalid proxy scheme returns HTTP 400
-            req_bad = make_mocked_request('GET', '/v1/youtube/yt-dlp/check-update?proxy=ftp://127.0.0.1:21')
+            # GET with proxy query param rejected with 400 (credentials must not be in URL/access log)
+            req_get_proxy = make_mocked_request('GET', '/v1/youtube/yt-dlp/check-update?proxy=http://127.0.0.1:7890')
+            resp_get_proxy = await biliup_web.youtube_check_yt_dlp_update(req_get_proxy)
+            assert resp_get_proxy.status == 400
+
+            # POST with invalid proxy scheme returns HTTP 400
+            req_bad = make_mocked_request('POST', '/v1/youtube/yt-dlp/check-update')
+            req_bad.json = lambda: asyncio.sleep(0, result={'proxy': 'ftp://127.0.0.1:21'})
             resp_bad = await biliup_web.youtube_check_yt_dlp_update(req_bad)
             assert resp_bad.status == 400
 
-            # Explicit empty proxy overrides saved proxy!
-            req_cleared = make_mocked_request('GET', '/v1/youtube/yt-dlp/check-update?proxy=')
+            # POST with explicit empty proxy overrides saved proxy!
+            req_cleared = make_mocked_request('POST', '/v1/youtube/yt-dlp/check-update')
+            req_cleared.json = lambda: asyncio.sleep(0, result={'proxy': ''})
             resp_cleared = await biliup_web.youtube_check_yt_dlp_update(req_cleared)
             assert resp_cleared.status == 200
             assert seen_proxy['check'] == ''
 
             # Valid proxy on POST update
             req_update = make_mocked_request('POST', '/v1/youtube/yt-dlp/update')
-
-            async def _fake_json():
-                return {'proxy': 'socks5h://127.0.0.1:10808'}
-
-            req_update.json = _fake_json
+            req_update.json = lambda: asyncio.sleep(0, result={'proxy': 'socks5h://127.0.0.1:10808'})
             resp_update = await biliup_web.youtube_update_yt_dlp(req_update)
             assert resp_update.status == 200
             assert json.loads(resp_update.text)['updated'] is True
             assert seen_proxy['update'] == 'socks5h://127.0.0.1:10808'
 
-            # Invalid proxy port returns HTTP 400
-            req_bad_port = make_mocked_request('GET', '/v1/youtube/yt-dlp/check-update?proxy=http://127.0.0.1:99999')
-            resp_bad_port = await biliup_web.youtube_check_yt_dlp_update(req_bad_port)
-            assert resp_bad_port.status == 400
+            # Upstream ValueError (e.g. SHA256 mismatch) MUST return 502, NOT 400!
+            monkeypatch.setattr(yt, 'update_yt_dlp', lambda cfg=None: (_ for _ in ()).throw(ValueError('SHA256 校验失败')))
+            req_sha_err = make_mocked_request('POST', '/v1/youtube/yt-dlp/update')
+            req_sha_err.json = lambda: asyncio.sleep(0, result={})
+            resp_sha_err = await biliup_web.youtube_update_yt_dlp(req_sha_err)
+            assert resp_sha_err.status == 502
 
             # Exception paths return clean 500/502 JSON without NameError on logger
             monkeypatch.setattr(yt, 'get_youtube_tools_status', lambda cfg=None: (_ for _ in ()).throw(RuntimeError('boom')))
@@ -769,14 +944,7 @@ def test_web_youtube_endpoints_validation_and_cleared_proxy(monkeypatch):
             assert resp_err_check.status == 502
             assert 'error' in json.loads(resp_err_check.text)
 
-            monkeypatch.setattr(yt, 'update_yt_dlp', lambda cfg=None: (_ for _ in ()).throw(RuntimeError('dl err')))
-            req_err_upd = make_mocked_request('POST', '/v1/youtube/yt-dlp/update')
-            req_err_upd.json = lambda: asyncio.sleep(0, result={})
-            resp_err_upd = await biliup_web.youtube_update_yt_dlp(req_err_upd)
-            assert resp_err_upd.status == 502
-            assert 'error' in json.loads(resp_err_upd.text)
-
-            # Verify create_app().on_cleanup invokes _cleanup_managed_processes cleanly (no NameError on sys)
+            # Verify create_app().on_cleanup invokes _cleanup_managed_processes cleanly
             cleanup_called = []
             monkeypatch.setattr(yt, '_cleanup_managed_processes', lambda: cleanup_called.append(True))
             app = biliup_web.create_app()

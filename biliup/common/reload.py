@@ -155,6 +155,12 @@ def _restart_process():
             web_mod._shutdown_qr_pool()
         except Exception:
             logger.warning('关闭扫码进程池失败', exc_info=True)
+    yt_tools = sys.modules.get('biliup.common.youtube_tools')
+    if yt_tools is not None and hasattr(yt_tools, '_cleanup_managed_processes'):
+        try:
+            yt_tools._cleanup_managed_processes()
+        except Exception:
+            logger.warning('关闭 YouTube PO Token 托管服务失败', exc_info=True)
 
     _, has_start_subcmd = _normalize_restart_args(sys.argv[1:])
     cmd = _build_restart_cmd()

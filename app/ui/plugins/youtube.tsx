@@ -1,5 +1,5 @@
 'use client'
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { Button, Collapse, Form, Modal, Notification, Space, Tag, useFormApi } from '@douyinfe/semi-ui'
 import { fetcher, sendRequest } from '../../lib/api-streamer'
 
@@ -54,6 +54,7 @@ const YouTube: React.FC<Props> = props => {
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [updatingYtDlp, setUpdatingYtDlp] = useState(false)
+  const statusSeqRef = useRef(0)
 
   useEffect(() => {
     if (initValues) {
@@ -66,16 +67,17 @@ const YouTube: React.FC<Props> = props => {
   useEffect(() => {
     if (isOverride) return
     let active = true
+    const seq = ++statusSeqRef.current
     setStatusLoading(true)
     fetcher('/v1/youtube/tools/status')
       .then((res: YoutubeToolsStatus) => {
-        if (active) setToolsStatus(res)
+        if (active && seq === statusSeqRef.current) setToolsStatus(res)
       })
       .catch(() => {
         // 忽略首次加载失败，不阻塞设置表单渲染
       })
       .finally(() => {
-        if (active) setStatusLoading(false)
+        if (active && seq === statusSeqRef.current) setStatusLoading(false)
       })
     return () => {
       active = false
@@ -83,9 +85,12 @@ const YouTube: React.FC<Props> = props => {
   }, [isOverride])
 
   const refreshToolsStatus = async () => {
+    const seq = ++statusSeqRef.current
     try {
       const res: YoutubeToolsStatus = await fetcher('/v1/youtube/tools/status')
-      setToolsStatus(res)
+      if (seq === statusSeqRef.current) {
+        setToolsStatus(res)
+      }
     } catch {
       // ignore
     }
@@ -119,10 +124,14 @@ const YouTube: React.FC<Props> = props => {
     if (checkingUpdate || updatingYtDlp || confirmOpen) return
     setCheckingUpdate(true)
     const proxyValue = String(formApi.getValue('youtube_tool_proxy') || '').trim()
+    const seq = ++statusSeqRef.current
     try {
-      const query = `?proxy=${encodeURIComponent(proxyValue)}`
-      const res: YtDlpCheckResult = await fetcher(`/v1/youtube/yt-dlp/check-update${query}`)
-      setToolsStatus(prev => (prev ? { ...prev, ...res } : res))
+      const res: YtDlpCheckResult = await sendRequest('/v1/youtube/yt-dlp/check-update', {
+        arg: { proxy: proxyValue },
+      })
+      if (seq === statusSeqRef.current) {
+        setToolsStatus(prev => (prev ? { ...prev, ...res } : res))
+      }
       if (!res.has_update) {
         Notification.success({
           title: 'yt-dlp 已是最新',

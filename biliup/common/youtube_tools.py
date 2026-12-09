@@ -39,12 +39,15 @@ BGUTIL_RS_LATEST_DOWNLOAD_TEMPLATE = (
     'https://github.com/jim60105/bgutil-ytdlp-pot-provider-rs/releases/latest/download/{asset}'
 )
 BGUTIL_DENO_LATEST_API = 'https://api.github.com/repos/Brainicism/bgutil-ytdlp-pot-provider/releases/latest'
-BGUTIL_DENO_FALLBACK_ZIP = (
-    'https://github.com/Brainicism/bgutil-ytdlp-pot-provider/archive/refs/heads/master.zip'
-)
 
 _ALLOWED_PROXY_SCHEMES = frozenset({'http', 'https', 'socks4', 'socks4a', 'socks5', 'socks5h'})
-_LOOPBACK_HOSTS = frozenset({'127.0.0.1', 'localhost', '::1', '0.0.0.0'})
+_MANAGED_LOOPBACK_HOSTS = frozenset({'127.0.0.1', 'localhost', '::1'})
+_MIN_RUNTIME_VERSIONS: Dict[str, Tuple[int, ...]] = {
+    'deno': (2, 0, 0),
+    'node': (20, 0, 0),
+    'bun': (1, 0, 31),
+}
+_DENO_DOWNLOAD_BACKOFF_SECONDS = 300.0
 _EXCLUDED_BINARY_EXTENSIONS = (
     '.sha256', '.sha256sum', '.sig', '.asc', '.txt', '.md',
     '.so', '.dylib', '.dll', '.lib', '.a',
@@ -57,6 +60,9 @@ _yt_dlp_update_lock = threading.RLock()
 _active_yt_dlp_jobs = 0
 _active_jobs_lock = threading.Lock()
 _pending_yt_dlp_reload = False
+_pending_override_swap: Optional[Tuple[Path, Path]] = None
+_pending_obsolete_cleanup: Optional[Path] = None
+_deno_download_backoff: Optional[Tuple[float, Tuple[Optional[str], Optional[str]], str]] = None
 _managed_processes: Dict[str, Tuple[str, subprocess.Popen]] = {}
 _last_logged_signature: Optional[str] = None
 _active_override_path: Optional[str] = None
@@ -153,8 +159,8 @@ def _normalize_mirror_url(url: str, mirror_prefix: Optional[str]) -> str:
     if not url.startswith('https://github.com/'):
         return url
     parsed = urllib.parse.urlparse(prefix)
-    if parsed.scheme.lower() not in ('http', 'https') or not parsed.hostname:
-        raise ValueError(f'GitHub 镜像前缀必须以 http:// 或 https:// 开头: {prefix}')
+    if parsed.scheme.lower() != 'https' or not parsed.hostname:
+        raise ValueError(f'GitHub 镜像前缀必须使用安全的 https:// 协议: {prefix}')
     if not prefix.endswith('/'):
         prefix = prefix + '/'
     return f'{prefix}{url}'
@@ -253,12 +259,44 @@ def _atomic_replace_dir(staging_dir: Path, target_dir: Path) -> None:
         if moved_old and backup_dir.exists() and not target_dir.exists():
             try:
                 shutil.move(str(backup_dir), str(target_dir))
-            except Exception:
-                pass
+            except Exception as restore_err:
+                logger.error(
+                    f'[YouTube工具] 替换失败且回滚旧目录失败，已保留备份目录 {backup_dir} 以便手动恢复: {restore_err}'
+                )
         raise
     finally:
-        if backup_dir.exists():
+        # Only remove backup when target_dir is confirmed present; never delete the only remaining copy
+        if backup_dir.exists() and target_dir.exists():
             shutil.rmtree(backup_dir, ignore_errors=True)
+
+
+def _parse_sha256_text(text: str) -> Optional[str]:
+    match = re.search(r'\b([0-9a-fA-F]{64})\b', text or '')
+    return match.group(1).lower() if match else None
+
+
+def _fetch_sha256_checksum(
+    raw_checksum_url: str,
+    proxy: Optional[str] = None,
+    mirror: Optional[str] = None,
+) -> Optional[str]:
+    """Fetch SHA256 digest from upstream GitHub first (tamper-resistant), falling back to mirror if needed."""
+    candidate_urls = [raw_checksum_url]
+    if mirror:
+        mirrored = _normalize_mirror_url(raw_checksum_url, mirror)
+        if mirrored != raw_checksum_url:
+            candidate_urls.append(mirrored)
+    for url in candidate_urls:
+        try:
+            with _build_requests_session(proxy) as session:
+                resp = session.get(url, timeout=20, allow_redirects=True)
+                if resp.status_code == 200:
+                    digest = _parse_sha256_text(resp.text)
+                    if digest:
+                        return digest
+        except Exception:
+            continue
+    return None
 
 
 def _download_file(
@@ -451,29 +489,60 @@ def _evict_yt_dlp_modules_locked() -> None:
     importlib.invalidate_caches()
 
 
+def _apply_pending_override_ops_locked() -> bool:
+    """Must be called with _active_jobs_lock held while _active_yt_dlp_jobs == 0."""
+    global _pending_yt_dlp_reload, _pending_override_swap, _pending_obsolete_cleanup
+    did_work = False
+
+    if _pending_override_swap is not None:
+        staging_dir, override_dir = _pending_override_swap
+        _pending_override_swap = None
+        if staging_dir.exists():
+            _atomic_replace_dir(staging_dir, override_dir)
+            _set_override_sys_path(override_dir)
+            _evict_yt_dlp_modules_locked()
+            did_work = True
+
+    if _pending_obsolete_cleanup is not None:
+        obsolete_dir = _pending_obsolete_cleanup
+        _pending_obsolete_cleanup = None
+        _set_override_sys_path(None)
+        _evict_yt_dlp_modules_locked()
+        shutil.rmtree(obsolete_dir, ignore_errors=True)
+        did_work = True
+
+    if _pending_yt_dlp_reload:
+        _evict_yt_dlp_modules_locked()
+        _pending_yt_dlp_reload = False
+        did_work = True
+
+    return did_work
+
+
 def _reload_yt_dlp_modules_if_idle() -> bool:
     global _pending_yt_dlp_reload
     with _active_jobs_lock:
         if _active_yt_dlp_jobs > 0:
             _pending_yt_dlp_reload = True
             return False
+        _apply_pending_override_ops_locked()
         _evict_yt_dlp_modules_locked()
         _pending_yt_dlp_reload = False
         return True
 
 
 def _flush_pending_reload_if_idle() -> bool:
-    global _pending_yt_dlp_reload
     with _active_jobs_lock:
-        if not _pending_yt_dlp_reload or _active_yt_dlp_jobs > 0:
+        if _active_yt_dlp_jobs > 0:
             return False
-        _evict_yt_dlp_modules_locked()
-        _pending_yt_dlp_reload = False
-        return True
+        if not (_pending_yt_dlp_reload or _pending_override_swap or _pending_obsolete_cleanup):
+            return False
+        return _apply_pending_override_ops_locked()
 
 
 def activate_yt_dlp_override(tools_dir: Optional[Path] = None) -> Dict[str, Any]:
     """Compare builtin vs override yt-dlp version; always prefer newer and clean obsolete overrides."""
+    global _pending_obsolete_cleanup
     with _yt_dlp_update_lock:
         override_dir = _get_yt_dlp_override_dir(tools_dir)
         had_yt_dlp_loaded = 'yt_dlp' in sys.modules
@@ -486,7 +555,6 @@ def activate_yt_dlp_override(tools_dir: Optional[Path] = None) -> Dict[str, Any]
             override_ejs_ver = str(manifest.get('yt_dlp_ejs_version', ''))
             if _parse_version_tuple(override_ver) > _parse_version_tuple(builtin_ver):
                 changed = _set_override_sys_path(override_dir)
-                # If builtin yt_dlp was loaded during version probe or previously, reload cleanly if idle
                 if changed and (had_yt_dlp_loaded or 'yt_dlp' in sys.modules or 'yt_dlp_ejs' in sys.modules):
                     _reload_yt_dlp_modules_if_idle()
                 return {
@@ -497,18 +565,26 @@ def activate_yt_dlp_override(tools_dir: Optional[Path] = None) -> Dict[str, Any]
                     'builtin_ejs_version': builtin_ejs_ver,
                     'override_dir': str(override_dir),
                 }
-            # Builtin release is newer than or equal to local override -> switch back & clean up
-            changed = _set_override_sys_path(None)
-            if changed and ('yt_dlp' in sys.modules or 'yt_dlp_ejs' in sys.modules):
-                _reload_yt_dlp_modules_if_idle()
-            try:
-                shutil.rmtree(override_dir, ignore_errors=True)
-                logger.info(
-                    f'[YouTube工具] 检测到内置 yt-dlp ({builtin_ver}) 已高于或等于本地缓存版 '
-                    f'({override_ver})，已自动切回内置版本并清理旧缓存目录 {override_dir}'
-                )
-            except Exception as exc:
-                logger.warning(f'[YouTube工具] 清理旧版 yt-dlp 缓存目录失败: {exc}')
+            # Builtin release is newer than or equal to local override -> switch back & clean up safely when idle
+            with _active_jobs_lock:
+                if _active_yt_dlp_jobs > 0:
+                    _pending_obsolete_cleanup = override_dir
+                    logger.info(
+                        f'[YouTube工具] 检测到内置 yt-dlp ({builtin_ver}) 已高于或等于本地缓存版 '
+                        f'({override_ver})，将在活跃任务结束后切回内置版本并清理旧缓存 {override_dir}'
+                    )
+                else:
+                    changed = _set_override_sys_path(None)
+                    if changed and ('yt_dlp' in sys.modules or 'yt_dlp_ejs' in sys.modules):
+                        _evict_yt_dlp_modules_locked()
+                    try:
+                        shutil.rmtree(override_dir, ignore_errors=True)
+                        logger.info(
+                            f'[YouTube工具] 检测到内置 yt-dlp ({builtin_ver}) 已高于或等于本地缓存版 '
+                            f'({override_ver})，已自动切回内置版本并清理旧缓存目录 {override_dir}'
+                        )
+                    except Exception as exc:
+                        logger.warning(f'[YouTube工具] 清理旧版 yt-dlp 缓存目录失败: {exc}')
         else:
             changed = _set_override_sys_path(None)
             if changed and ('yt_dlp' in sys.modules or 'yt_dlp_ejs' in sys.modules):
@@ -525,6 +601,7 @@ def activate_yt_dlp_override(tools_dir: Optional[Path] = None) -> Dict[str, Any]
 
 
 def get_yt_dlp(tools_dir: Optional[Path] = None):
+    _flush_pending_reload_if_idle()
     activate_yt_dlp_override(tools_dir)
     _flush_pending_reload_if_idle()
     import yt_dlp
@@ -533,20 +610,18 @@ def get_yt_dlp(tools_dir: Optional[Path] = None):
 
 @contextlib.contextmanager
 def track_yt_dlp_job():
-    global _active_yt_dlp_jobs, _pending_yt_dlp_reload
+    global _active_yt_dlp_jobs
     with _active_jobs_lock:
-        if _pending_yt_dlp_reload and _active_yt_dlp_jobs == 0:
-            _evict_yt_dlp_modules_locked()
-            _pending_yt_dlp_reload = False
+        if _active_yt_dlp_jobs == 0 and (_pending_yt_dlp_reload or _pending_override_swap or _pending_obsolete_cleanup):
+            _apply_pending_override_ops_locked()
         _active_yt_dlp_jobs += 1
     try:
         yield
     finally:
         with _active_jobs_lock:
             _active_yt_dlp_jobs = max(0, _active_yt_dlp_jobs - 1)
-            if _pending_yt_dlp_reload and _active_yt_dlp_jobs == 0:
-                _evict_yt_dlp_modules_locked()
-                _pending_yt_dlp_reload = False
+            if _active_yt_dlp_jobs == 0 and (_pending_yt_dlp_reload or _pending_override_swap or _pending_obsolete_cleanup):
+                _apply_pending_override_ops_locked()
 
 
 def _extract_ejs_pin_from_requires(requires_dist: Optional[List[str]]) -> Optional[str]:
@@ -625,9 +700,14 @@ def update_yt_dlp(
             if _parse_version_tuple(latest_version) <= _parse_version_tuple(state['builtin_version']):
                 with _yt_dlp_update_lock:
                     if override_dir.exists():
-                        _set_override_sys_path(None)
-                        _reload_yt_dlp_modules_if_idle()
-                        shutil.rmtree(override_dir, ignore_errors=True)
+                        with _active_jobs_lock:
+                            if _active_yt_dlp_jobs > 0:
+                                global _pending_obsolete_cleanup
+                                _pending_obsolete_cleanup = override_dir
+                            else:
+                                _set_override_sys_path(None)
+                                _evict_yt_dlp_modules_locked()
+                                shutil.rmtree(override_dir, ignore_errors=True)
                 return {
                     'updated': False,
                     'reloaded': False,
@@ -636,6 +716,18 @@ def update_yt_dlp(
                     'latest_version': latest_version,
                     'source': 'builtin',
                     'message': f'内置 yt-dlp ({state["builtin_version"]}) 已是最新版本，无需重复下载。',
+                }
+
+            if _parse_version_tuple(latest_version) <= _parse_version_tuple(state['current_version']):
+                return {
+                    'updated': False,
+                    'reloaded': False,
+                    'current_version': state['current_version'],
+                    'current_ejs_version': state['current_ejs_version'],
+                    'latest_version': latest_version,
+                    'source': state['source'],
+                    'override_dir': str(override_dir),
+                    'message': f'当前本地更新版 yt-dlp ({state["current_version"]}) 已是最新版本，无需重复下载。',
                 }
 
             yt_dlp_whl_url, yt_dlp_sha256 = _select_pure_python_wheel(payload.get('urls') or [])
@@ -685,9 +777,20 @@ def update_yt_dlp(
                 },
             )
             with _yt_dlp_update_lock:
-                _atomic_replace_dir(staging_dir, override_dir)
-                activate_yt_dlp_override(tools_dir)
-                reloaded = _reload_yt_dlp_modules_if_idle()
+                with _active_jobs_lock:
+                    if _active_yt_dlp_jobs > 0:
+                        global _pending_override_swap, _pending_yt_dlp_reload
+                        if _pending_override_swap is not None and _pending_override_swap[0].exists():
+                            shutil.rmtree(_pending_override_swap[0], ignore_errors=True)
+                        _pending_override_swap = (staging_dir, override_dir)
+                        _pending_yt_dlp_reload = True
+                        reloaded = False
+                    else:
+                        _atomic_replace_dir(staging_dir, override_dir)
+                        _set_override_sys_path(override_dir)
+                        _evict_yt_dlp_modules_locked()
+                        _pending_yt_dlp_reload = False
+                        reloaded = True
         except Exception:
             shutil.rmtree(staging_dir, ignore_errors=True)
             raise
@@ -749,25 +852,40 @@ def _find_system_binary(name: str) -> Optional[str]:
     return None
 
 
+def _normalize_supported_arch() -> str:
+    machine = platform.machine().lower()
+    if machine in ('x86_64', 'amd64'):
+        return 'x86_64'
+    if machine in ('arm64', 'aarch64'):
+        return 'aarch64'
+    raise RuntimeError(f'暂不支持自动下载当前 CPU 架构 ({platform.system()}/{platform.machine()})，请手动安装并配置路径')
+
+
+def _is_runtime_version_supported(name: str, version_str: str) -> bool:
+    min_ver = _MIN_RUNTIME_VERSIONS.get(name)
+    if not min_ver or not version_str:
+        return True
+    parsed = _parse_version_tuple(version_str)
+    if parsed == (0,):
+        return True
+    padded = parsed + (0,) * max(0, len(min_ver) - len(parsed))
+    return padded[:len(min_ver)] >= min_ver
+
+
 def _get_deno_release_asset() -> str:
     sys_name = platform.system().lower()
-    machine = platform.machine().lower()
+    arch = _normalize_supported_arch()
     if sys_name == 'windows':
-        if machine in ('arm64', 'aarch64'):
-            return 'deno-aarch64-pc-windows-msvc.zip'
-        return 'deno-x86_64-pc-windows-msvc.zip'
+        return f'deno-{arch}-pc-windows-msvc.zip'
     if sys_name == 'darwin':
-        if machine in ('arm64', 'aarch64'):
-            return 'deno-aarch64-apple-darwin.zip'
-        return 'deno-x86_64-apple-darwin.zip'
+        return f'deno-{arch}-apple-darwin.zip'
     if sys_name == 'linux':
-        if machine in ('arm64', 'aarch64'):
-            return 'deno-aarch64-unknown-linux-gnu.zip'
-        return 'deno-x86_64-unknown-linux-gnu.zip'
-    raise RuntimeError(f'暂不支持自动下载当前平台 Deno: {sys_name}/{machine}')
+        return f'deno-{arch}-unknown-linux-gnu.zip'
+    raise RuntimeError(f'暂不支持自动下载当前平台 Deno: {sys_name}/{arch}')
 
 
 def _ensure_managed_deno(cfg: Optional[Dict[str, Any]] = None, tools_dir: Optional[Path] = None) -> RuntimeInfo:
+    global _deno_download_backoff
     deno_dir = get_tools_dir(tools_dir) / 'deno'
     exe_name = 'deno.exe' if platform.system() == 'Windows' else 'deno'
     deno_bin = deno_dir / exe_name
@@ -775,17 +893,34 @@ def _ensure_managed_deno(cfg: Optional[Dict[str, Any]] = None, tools_dir: Option
         ver = _probe_binary_version(str(deno_bin))
         return RuntimeInfo(name='deno', path=str(deno_bin.resolve()), version=ver, source='managed', downloaded=False)
 
+    proxy = _get_effective_proxy(cfg)
+    mirror = _get_effective_mirror(cfg)
+    cfg_key = (proxy, mirror)
+    if _deno_download_backoff is not None:
+        failed_at, failed_key, reason = _deno_download_backoff
+        if failed_key == cfg_key and (time.monotonic() - failed_at) < _DENO_DOWNLOAD_BACKOFF_SECONDS:
+            raise RuntimeError(f'上次自动下载 Deno 失败，冷却退避中（稍后重试）: {reason}')
+
     asset = _sanitize_filename(_get_deno_release_asset())
     raw_url = DENO_LATEST_DOWNLOAD_TEMPLATE.format(asset=asset)
-    download_url = _normalize_mirror_url(raw_url, _get_effective_mirror(cfg))
-    proxy = _get_effective_proxy(cfg)
+    download_url = _normalize_mirror_url(raw_url, mirror)
+    checksum_url = f'{raw_url}.sha256sum'
 
     deno_dir.parent.mkdir(parents=True, exist_ok=True)
     staging_dir = Path(tempfile.mkdtemp(prefix='.deno-staging-', dir=str(deno_dir.parent)))
     dl_dir = Path(tempfile.mkdtemp(prefix='.deno-dl-', dir=str(deno_dir.parent)))
     try:
         logger.info(f'[YouTube工具] 未检测到系统 deno，正在下载 Deno ({asset}) 至 {deno_dir} ...')
-        zip_path = _download_file(download_url, dl_dir / asset, proxy=proxy, timeout=180)
+        expected_sha256 = _fetch_sha256_checksum(checksum_url, proxy=proxy, mirror=mirror)
+        if not expected_sha256:
+            raise RuntimeError(f'无法获取 Deno 官方 SHA256 校验文件 ({asset}.sha256sum)，已中止下载以保证完整性')
+        zip_path = _download_file(
+            download_url,
+            dl_dir / asset,
+            proxy=proxy,
+            expected_sha256=expected_sha256,
+            timeout=180,
+        )
         _safe_extract_zip(zip_path, staging_dir)
         extracted_bin = staging_dir / exe_name
         if not extracted_bin.is_file():
@@ -799,19 +934,22 @@ def _ensure_managed_deno(cfg: Optional[Dict[str, Any]] = None, tools_dir: Option
             staging_dir / 'manifest.json',
             {
                 'asset': asset,
+                'sha256': expected_sha256,
                 'version': ver,
                 'downloaded_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
             },
         )
         _atomic_replace_dir(staging_dir, deno_dir)
-    except Exception:
+        _deno_download_backoff = None
+    except Exception as exc:
+        _deno_download_backoff = (time.monotonic(), cfg_key, str(exc))
         shutil.rmtree(staging_dir, ignore_errors=True)
         raise
     finally:
         shutil.rmtree(dl_dir, ignore_errors=True)
 
     ver = _probe_binary_version(str(deno_bin))
-    logger.info(f'[YouTube工具] 已下载 Deno 至 {deno_bin.resolve()} ({ver or "ok"})')
+    logger.info(f'[YouTube工具] 已下载并校验 Deno 至 {deno_bin.resolve()} ({ver or "ok"})')
     return RuntimeInfo(name='deno', path=str(deno_bin.resolve()), version=ver, source='managed', downloaded=True)
 
 
@@ -833,6 +971,10 @@ def ensure_js_runtime(
             )
         elif os.path.isfile(custom_path):
             ver = _probe_binary_version(custom_path)
+            if not _is_runtime_version_supported(kind, ver):
+                logger.warning(
+                    f'[YouTube工具] 自定义 {kind} 版本过低 ({ver})，yt-dlp-ejs 要求最低版本 {_MIN_RUNTIME_VERSIONS[kind]}，将尝试继续使用'
+                )
             return RuntimeInfo(name=kind, path=custom_path, version=ver, source='custom', downloaded=False)
         else:
             logger.warning(f'[YouTube工具] 自定义 JS 运行时路径不存在: {custom_path}，将回退到自动检测')
@@ -843,10 +985,15 @@ def ensure_js_runtime(
                 found = _find_system_binary(candidate)
                 if found:
                     ver = _probe_binary_version(found)
+                    if not _is_runtime_version_supported(candidate, ver):
+                        logger.warning(
+                            f'[YouTube工具] 检测到系统 {candidate} 版本过低 ({ver})，低于 yt-dlp-ejs 最低要求 {_MIN_RUNTIME_VERSIONS[candidate]}，跳过该运行时'
+                        )
+                        continue
                     return RuntimeInfo(name=candidate, path=found, version=ver, source='system', downloaded=False)
             logger.warning(
-                '[YouTube工具] 已选择 Node.js / Bun 模式，但未在系统环境中检测到 node 或 bun；'
-                '请先安装 Node.js/Bun、手动指定路径，或改用 auto/deno 自动下载单文件 Deno。'
+                '[YouTube工具] 已选择 Node.js / Bun 模式，但未在系统环境中检测到满足最低版本要求的 node (>=20) 或 bun (>=1.0.31)；'
+                '请升级 Node.js/Bun、手动指定路径，或改用 auto/deno 自动下载单文件 Deno。'
             )
             return None
 
@@ -855,6 +1002,11 @@ def ensure_js_runtime(
                 found = _find_system_binary(candidate)
                 if found:
                     ver = _probe_binary_version(found)
+                    if not _is_runtime_version_supported(candidate, ver):
+                        logger.info(
+                            f'[YouTube工具] 系统 {candidate} 版本过低 ({ver})，低于 yt-dlp-ejs 最低要求 {_MIN_RUNTIME_VERSIONS[candidate]}，继续检测下一个运行时'
+                        )
+                        continue
                     return RuntimeInfo(name=candidate, path=found, version=ver, source='system', downloaded=False)
             return _ensure_managed_deno(cfg, tools_dir)
 
@@ -862,7 +1014,11 @@ def ensure_js_runtime(
             found = _find_system_binary('deno')
             if found:
                 ver = _probe_binary_version(found)
-                return RuntimeInfo(name='deno', path=found, version=ver, source='system', downloaded=False)
+                if _is_runtime_version_supported('deno', ver):
+                    return RuntimeInfo(name='deno', path=found, version=ver, source='system', downloaded=False)
+                logger.info(
+                    f'[YouTube工具] 系统 deno 版本过低 ({ver})，低于最低要求 {_MIN_RUNTIME_VERSIONS["deno"]}，改用托管版 Deno'
+                )
             return _ensure_managed_deno(cfg, tools_dir)
 
         logger.warning(f'[YouTube工具] 未知的 youtube_ejs_runtime 配置: {mode}，跳过 JS 运行时注入')
@@ -910,13 +1066,10 @@ def _get_client_base_url(base_url: str) -> str:
 def _ping_pot_server(base_url: str, timeout: float = 2.0) -> Tuple[bool, str]:
     connect_url = _get_client_base_url(base_url)
     url = connect_url.rstrip('/') + '/ping'
-    host, _ = _parse_host_port(base_url)
-    is_loopback = host in _LOOPBACK_HOSTS
     try:
         with requests.Session() as session:
-            if is_loopback:
-                # Suppress HTTP_PROXY / HTTPS_PROXY / ALL_PROXY and OS system proxies on loopback
-                session.trust_env = False
+            # Always bypass environment proxies for PO Token health checks (consistent with bgutil plugin proxies={'all': None})
+            session.trust_env = False
             resp = session.get(url, timeout=timeout)
             if resp.status_code == 200:
                 try:
@@ -972,17 +1125,17 @@ def _cleanup_managed_processes() -> None:
 atexit.register(_cleanup_managed_processes)
 
 
-def _match_bgutil_rs_asset_name(assets: List[Dict[str, Any]]) -> Tuple[str, str]:
+def _match_bgutil_rs_asset_name(assets: List[Dict[str, Any]]) -> Tuple[str, str, Optional[str]]:
     sys_name = platform.system().lower()
-    machine = platform.machine().lower()
-    arch_tokens = ('aarch64', 'arm64') if machine in ('arm64', 'aarch64') else ('x86_64', 'amd64')
+    arch = _normalize_supported_arch()
+    arch_tokens = ('aarch64', 'arm64') if arch == 'aarch64' else ('x86_64', 'amd64')
     os_tokens = {
         'windows': ('windows', 'win'),
         'darwin': ('darwin', 'macos', 'apple'),
         'linux': ('linux',),
     }.get(sys_name, (sys_name,))
 
-    candidates: List[Tuple[int, str, str]] = []
+    candidates: List[Tuple[int, str, str, Optional[str]]] = []
     for asset in assets:
         name = str(asset.get('name') or '')
         lower = name.lower()
@@ -992,25 +1145,28 @@ def _match_bgutil_rs_asset_name(assets: List[Dict[str, Any]]) -> Tuple[str, str]
             if sys_name == 'windows' and not (lower.endswith('.exe') or lower.endswith('.zip')):
                 continue
             priority = 0 if lower.startswith('bgutil-pot-') else 1
-            candidates.append((priority, name, str(asset.get('browser_download_url') or '')))
+            digest_raw = str(asset.get('digest') or '')
+            sha256 = digest_raw.split(':', 1)[1].lower() if digest_raw.lower().startswith('sha256:') else None
+            candidates.append((priority, name, str(asset.get('browser_download_url') or ''), sha256))
 
     if candidates:
         candidates.sort(key=lambda item: item[0])
-        _, name, dl_url = candidates[0]
-        return _sanitize_filename(name), dl_url
+        _, name, dl_url, sha256 = candidates[0]
+        return _sanitize_filename(name), dl_url, sha256
 
-    raise RuntimeError(f'bgutil-rs 最新 Release 中未找到适配 {sys_name}/{machine} 的可执行文件')
+    raise RuntimeError(f'bgutil-rs 最新 Release 中未找到适配 {sys_name}/{arch} 的可执行文件')
 
 
 def _default_bgutil_rs_asset() -> str:
     sys_name = platform.system().lower()
-    machine = platform.machine().lower()
-    arch = 'aarch64' if machine in ('arm64', 'aarch64') else 'x86_64'
+    arch = _normalize_supported_arch()
     if sys_name == 'windows':
         return f'bgutil-pot-windows-{arch}.exe'
     if sys_name == 'darwin':
         return f'bgutil-pot-macos-{arch}'
-    return f'bgutil-pot-linux-{arch}'
+    if sys_name == 'linux':
+        return f'bgutil-pot-linux-{arch}'
+    raise RuntimeError(f'暂不支持自动下载当前平台 bgutil-rs: {sys_name}/{arch}')
 
 
 def _ensure_bgutil_rs_binary(
@@ -1028,6 +1184,8 @@ def _ensure_bgutil_rs_binary(
     asset_name = _sanitize_filename(_default_bgutil_rs_asset())
     raw_url = BGUTIL_RS_LATEST_DOWNLOAD_TEMPLATE.format(asset=asset_name)
     tag_name = 'latest'
+    expected_sha256: Optional[str] = None
+    checksum_asset_url: Optional[str] = None
 
     try:
         with _build_requests_session(proxy) as session:
@@ -1035,11 +1193,29 @@ def _ensure_bgutil_rs_binary(
             if api_resp.status_code == 200:
                 rel = api_resp.json()
                 tag_name = str(rel.get('tag_name') or 'latest')
-                asset_name, api_dl_url = _match_bgutil_rs_asset_name(rel.get('assets') or [])
+                assets = rel.get('assets') or []
+                asset_name, api_dl_url, api_sha256 = _match_bgutil_rs_asset_name(assets)
                 if api_dl_url:
                     raw_url = api_dl_url
+                expected_sha256 = api_sha256
+                for item in assets:
+                    item_name = str(item.get('name') or '')
+                    if item_name in (f'{asset_name}.sha256', f'{asset_name}.sha256sum'):
+                        checksum_asset_url = str(item.get('browser_download_url') or '')
+                        break
     except Exception as exc:
         logger.debug(f'[YouTube工具] 查询 bgutil-rs Release API 失败，回退默认文件名: {exc}')
+
+    if not expected_sha256:
+        expected_sha256 = _fetch_sha256_checksum(
+            checksum_asset_url or f'{raw_url}.sha256',
+            proxy=proxy,
+            mirror=mirror,
+        )
+    if mirror and not expected_sha256:
+        raise RuntimeError(
+            f'启用 GitHub 镜像时无法获取 {asset_name} 的上游 SHA256 校验摘要，为防镜像篡改已中止下载'
+        )
 
     asset_name = _sanitize_filename(asset_name)
     download_url = _normalize_mirror_url(raw_url, mirror)
@@ -1050,7 +1226,13 @@ def _ensure_bgutil_rs_binary(
         logger.info(
             f'[YouTube工具] 正在下载 PO Token 服务 (jim60105/bgutil-ytdlp-pot-provider-rs {tag_name}, {asset_name}) 至 {rs_dir} ...'
         )
-        dl_path = _download_file(download_url, dl_dir / asset_name, proxy=proxy, timeout=180)
+        dl_path = _download_file(
+            download_url,
+            dl_dir / asset_name,
+            proxy=proxy,
+            expected_sha256=expected_sha256,
+            timeout=180,
+        )
         target_bin = staging_dir / exe_name
         lower_name = asset_name.lower()
         if lower_name.endswith('.zip'):
@@ -1112,24 +1294,23 @@ def _ensure_bgutil_deno_server_dir(
 
     proxy = _get_effective_proxy(cfg)
     mirror = _get_effective_mirror(cfg)
-    tag_name = 'master'
-    raw_url = BGUTIL_DENO_FALLBACK_ZIP
-    try:
-        with _build_requests_session(proxy) as session:
-            api_resp = session.get(BGUTIL_DENO_LATEST_API, timeout=20)
-            if api_resp.status_code == 200:
-                rel = api_resp.json()
-                tag_name = str(rel.get('tag_name') or 'master')
-                encoded_tag = urllib.parse.quote(tag_name, safe='')
-                raw_url = f'https://github.com/Brainicism/bgutil-ytdlp-pot-provider/archive/refs/tags/{encoded_tag}.zip'
-    except Exception as exc:
-        logger.debug(f'[YouTube工具] 查询 Brainicism bgutil Release API 失败，回退 master 分支: {exc}')
+    with _build_requests_session(proxy) as session:
+        api_resp = session.get(BGUTIL_DENO_LATEST_API, timeout=20)
+        api_resp.raise_for_status()
+        rel = api_resp.json()
+    tag_name = str(rel.get('tag_name') or '').strip()
+    if not tag_name:
+        raise RuntimeError('无法从 GitHub Release 获取 Brainicism/bgutil-ytdlp-pot-provider 正式版本标签，拒绝回退至未固定版本的 master 分支')
+    encoded_tag = urllib.parse.quote(tag_name, safe='')
+    raw_url = f'https://github.com/Brainicism/bgutil-ytdlp-pot-provider/archive/refs/tags/{encoded_tag}.zip'
 
     download_url = _normalize_mirror_url(raw_url, mirror)
     base_dir.parent.mkdir(parents=True, exist_ok=True)
     staging_dir = Path(tempfile.mkdtemp(prefix='.bgutil-deno-staging-', dir=str(base_dir.parent)))
     dl_dir = Path(tempfile.mkdtemp(prefix='.bgutil-deno-dl-', dir=str(base_dir.parent)))
     extract_dir = dl_dir / 'extract'
+    deno_cache_dir = staging_dir / 'deno_cache'
+    deno_cache_dir.mkdir(parents=True, exist_ok=True)
     try:
         logger.info(
             f'[YouTube工具] 正在下载官方 PO Token 服务 (Brainicism/bgutil-ytdlp-pot-provider {tag_name}) 至 {base_dir} ...'
@@ -1141,8 +1322,9 @@ def _ensure_bgutil_deno_server_dir(
             raise RuntimeError('下载的 bgutil-ytdlp-pot-provider 压缩包中未找到 server/src/main.ts')
         shutil.copytree(server_candidates[0], staging_dir / 'server')
 
-        # Pre-install deno dependencies inside isolated server directory
+        # Pre-install deno dependencies inside isolated DENO_DIR under tools_dir
         env = os.environ.copy()
+        env['DENO_DIR'] = str(deno_cache_dir.resolve())
         if proxy:
             env['HTTP_PROXY'] = proxy
             env['HTTPS_PROXY'] = proxy
@@ -1208,6 +1390,8 @@ def ensure_pot_provider(
     try:
         base_url = _normalize_pot_server_url(cfg.get('youtube_pot_server_url'))
     except ValueError as exc:
+        with _tools_lock:
+            _stop_managed_processes()
         return PotServiceInfo(provider=provider, base_url=None, available=False, error=str(exc))
 
     client_url = _get_client_base_url(base_url)
@@ -1226,11 +1410,24 @@ def ensure_pot_provider(
         )
 
     if provider not in ('bgutil-rs', 'bgutil-deno'):
+        with _tools_lock:
+            _stop_managed_processes()
         return PotServiceInfo(
             provider=provider,
             base_url=None,
             available=False,
             error=f'未知的 youtube_pot_provider 配置: {provider}',
+        )
+
+    host, port = _parse_host_port(base_url)
+    if host not in _MANAGED_LOOPBACK_HOSTS:
+        with _tools_lock:
+            _stop_managed_processes()
+        return PotServiceInfo(
+            provider=provider,
+            base_url=None,
+            available=False,
+            error=f'本地托管 PO Token 服务仅允许绑定本机回环地址 (127.0.0.1 / localhost / ::1)，禁止绑定 {host}；如需连接远程服务请改选 external 模式',
         )
 
     with _tools_lock:
@@ -1256,10 +1453,10 @@ def ensure_pot_provider(
         if existing_entry is not None:
             _stop_managed_processes()
 
-        host, port = _parse_host_port(base_url)
         downloaded = False
         proc: Optional[subprocess.Popen] = None
         try:
+            env = os.environ.copy()
             if provider == 'bgutil-rs':
                 bin_path, downloaded = _ensure_bgutil_rs_binary(cfg, tools_dir)
                 cmd = [str(bin_path), 'server', '--host', host, '--port', str(port)]
@@ -1274,12 +1471,14 @@ def ensure_pot_provider(
                 if not deno_info:
                     raise RuntimeError('bgutil-deno 需要 Deno 运行时，但未能获取可用 Deno')
                 server_dir, downloaded = _ensure_bgutil_deno_server_dir(deno_info.path, cfg, tools_dir)
+                deno_cache_dir = server_dir.parent / 'deno_cache'
+                deno_cache_dir.mkdir(parents=True, exist_ok=True)
+                env['DENO_DIR'] = str(deno_cache_dir.resolve())
                 # Brainicism server CLI accepts --port (host defaults to local interface)
                 cmd = [deno_info.path, 'run', '-A', 'src/main.ts', '--port', str(port)]
                 cwd = str(server_dir)
                 log_path = server_dir.parent / 'server.log'
 
-            env = os.environ.copy()
             proxy = _get_effective_proxy(cfg)
             if proxy:
                 env['HTTP_PROXY'] = proxy

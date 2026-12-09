@@ -6,17 +6,16 @@ binaries = []
 hiddenimports = []
 tmp_ret = collect_all('biliup.plugins')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
-for _pkg in ('yt_dlp_ejs', 'yt_dlp_plugins'):
-    try:
-        _ret = collect_all(_pkg)
-        datas += _ret[0]; binaries += _ret[1]; hiddenimports += _ret[2]
-    except Exception as _exc:
-        print(f'[biliup.spec] WARNING: collect_all({_pkg!r}) failed: {_exc}')
-for _meta_pkg in ('yt-dlp', 'yt-dlp-ejs'):
-    try:
-        datas += copy_metadata(_meta_pkg)
-    except Exception as _exc:
-        print(f'[biliup.spec] WARNING: copy_metadata({_meta_pkg!r}) failed: {_exc}')
+# yt_dlp_ejs and yt-dlp metadata are required for YouTube JS challenge solving & version detection
+_ejs_ret = collect_all('yt_dlp_ejs')
+datas += _ejs_ret[0]; binaries += _ejs_ret[1]; hiddenimports += _ejs_ret[2]
+datas += copy_metadata('yt-dlp')
+datas += copy_metadata('yt-dlp-ejs')
+try:
+    _pot_ret = collect_all('yt_dlp_plugins')
+    datas += _pot_ret[0]; binaries += _pot_ret[1]; hiddenimports += _pot_ret[2]
+except Exception as _exc:
+    print(f'[biliup.spec] WARNING: collect_all(\'yt_dlp_plugins\') failed: {_exc}')
 # datas += copy_metadata('biliup')
 
 a = Analysis(
