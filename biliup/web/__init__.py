@@ -884,6 +884,12 @@ async def users(request):
             return web.json_response({"status": 500, 'error': f"有多个空间配置同时存在: {e}"}, status=500)
         db.commit()
         config.load_from_db(db)
+    yt_tools = sys.modules.get('biliup.common.youtube_tools')
+    if yt_tools is not None and hasattr(yt_tools, 'reconcile_pot_provider_on_config_change'):
+        try:
+            await asyncio.to_thread(yt_tools.reconcile_pot_provider_on_config_change, config.data)
+        except Exception:
+            logger.warning('保存配置后对账 YouTube PO Token 托管服务失败', exc_info=True)
     return web.json_response(resp)
 
 

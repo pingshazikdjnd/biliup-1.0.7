@@ -1,3 +1,4 @@
+import asyncio
 from threading import Event
 from ykdl.common import url_to_module
 
@@ -21,7 +22,7 @@ class YDownload(DownloadBase):
         super().__init__(fname, url, suffix)
         self.ydl_opts = {}
 
-    async def acheck_stream(self, is_check=False):
+    def _check_stream_sync(self):
         with track_yt_dlp_job():
             ydl_mod = _resolve_yt_dlp()
             try:
@@ -30,6 +31,9 @@ class YDownload(DownloadBase):
             except ydl_mod.utils.DownloadError:
                 logger.debug('%s未开播或读取下载信息失败' % self.fname)
                 return False
+
+    async def acheck_stream(self, is_check=False):
+        return await asyncio.to_thread(self._check_stream_sync)
 
     def get_sinfo(self, ydl_mod=None):
         info_list = []

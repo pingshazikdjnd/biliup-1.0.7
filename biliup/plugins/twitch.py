@@ -1,3 +1,4 @@
+import asyncio
 import io
 import random
 import re
@@ -37,7 +38,7 @@ class TwitchVideos(DownloadBase):
         self.is_download = True
         self.twitch_download_entry = None
 
-    async def acheck_stream(self, is_check=False):
+    def _check_stream_sync(self, is_check=False):
         while True:
             auth_token = TwitchUtils.get_auth_token()
             if auth_token:
@@ -71,6 +72,9 @@ class TwitchVideos(DownloadBase):
                         else:
                             logger.warning(f"{self.url}：获取错误", exc_info=True)
                     return False
+
+    async def acheck_stream(self, is_check=False):
+        return await asyncio.to_thread(self._check_stream_sync, is_check)
 
     def download_success_callback(self):
         with track_yt_dlp_job():

@@ -7,6 +7,7 @@ import os
 import stat
 import sys
 import tarfile
+import threading
 import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -32,11 +33,15 @@ def _reset_youtube_tools_state(tmp_path, monkeypatch):
     monkeypatch.setattr(yt, '_last_logged_signature', None)
     monkeypatch.setattr(yt, '_cached_builtin_yt_dlp_version', None)
     monkeypatch.setattr(yt, '_cached_builtin_ejs_version', None)
+    monkeypatch.setattr(yt, '_active_yt_dlp_jobs', 0)
     monkeypatch.setattr(yt, '_pending_yt_dlp_reload', False)
     monkeypatch.setattr(yt, '_pending_override_swap', None)
     monkeypatch.setattr(yt, '_pending_obsolete_cleanup', None)
+    monkeypatch.setattr(yt, '_pending_sys_path_target', yt._SYS_PATH_TARGET_UNSET)
     monkeypatch.setattr(yt, '_last_deferred_update_error', None)
     monkeypatch.setattr(yt, '_deno_download_backoff', None)
+    monkeypatch.setattr(yt, '_pot_init_backoff', None)
+    monkeypatch.setattr(yt, '_pot_config_epoch', 0)
     yt._binary_version_cache.clear()
     orig_sys_path = list(sys.path)
     orig_meta_path = list(sys.meta_path)
@@ -50,6 +55,8 @@ def _reset_youtube_tools_state(tmp_path, monkeypatch):
     orig_finder = yt._active_override_finder
     yield
     _REAL_CLEANUP_MANAGED_PROCESSES()
+    with yt._managed_procs_lock:
+        yt._pot_config_epoch = 0
     yt._set_override_sys_path(None)
     sys.path[:] = orig_sys_path
     sys.meta_path[:] = orig_meta_path
@@ -121,16 +128,16 @@ def test_atomic_replace_preserves_backup_when_restore_fails(tmp_path, monkeypatc
     staging = tmp_path / 'staging'
     staging.mkdir()
 
-    real_move = yt.shutil.move
+    real_rename = yt.os.rename
     calls = {'n': 0}
 
-    def _failing_move(src, dst):
+    def _failing_rename(src, dst):
         calls['n'] += 1
         if calls['n'] == 1:
-            return real_move(src, dst)
+            return real_rename(src, dst)
         raise OSError('disk full')
 
-    monkeypatch.setattr(yt.shutil, 'move', _failing_move)
+    monkeypatch.setattr(yt.os, 'rename', _failing_rename)
     with pytest.raises(OSError, match='disk full'):
         yt._atomic_replace_dir(staging, target)
     assert not target.exists()
@@ -466,6 +473,20 @@ def test_js_runtime_downloads_deno_with_sha256_and_backoff_on_failure(tmp_path, 
     deno_zip = _make_zip_bytes({exe_name: b'fake-deno-binary'})
     deno_sha = hashlib.sha256(deno_zip).hexdigest()
 
+    class FakeSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, **kwargs):
+            resp = MagicMock()
+            resp.status_code = 404
+            return resp
+
+    monkeypatch.setattr(yt, '_build_requests_session', lambda proxy=None: FakeSession())
+
     # Failure enters backoff so subsequent check does NOT retry immediately
     checksum_calls = {'n': 0}
 
@@ -561,6 +582,7 @@ def test_pot_provider_bgutil_rs_lifecycle_port_change_invalid_config_and_timeout
     monkeypatch.setattr(yt.platform, 'machine', lambda: 'x86_64')
     monkeypatch.setattr(yt, '_find_system_binary', lambda name: '/usr/local/bin/deno' if name == 'deno' else None)
     monkeypatch.setattr(yt, '_probe_binary_version', lambda path, args=None: 'deno 2.9.8')
+    monkeypatch.setattr(yt, '_get_bgutil_plugin_version', lambda: '0.1.5')
 
     class FakeSession:
         def __enter__(self):
@@ -669,7 +691,7 @@ def test_pot_provider_bgutil_deno_no_master_fallback_sets_deno_dir_and_port(
     monkeypatch.setattr(yt, '_find_system_binary', lambda name: '/usr/local/bin/deno' if name == 'deno' else None)
     monkeypatch.setattr(yt, '_probe_binary_version', lambda path, args=None: 'deno 2.9.8')
     monkeypatch.setattr(yt, '_ping_pot_server', lambda url, timeout=2.0: (False, ''))
-    monkeypatch.setattr(yt, '_wait_for_pot_server', lambda url, proc, timeout=20.0: (True, '1.2.2'))
+    monkeypatch.setattr(yt, '_wait_for_pot_server', lambda url, proc, timeout=20.0: (True, '2.0.2'))
 
     # Missing release tag must NOT fall back to unpinned master zip
     class EmptyTagSession:
@@ -743,6 +765,8 @@ def test_pot_provider_bgutil_deno_no_master_fallback_sets_deno_dir_and_port(
     assert not (tools_dir / 'bgutil-deno').exists()
     # Must bypass unverified mirror for bgutil-deno tag source zip (no upstream SHA256)
     assert downloaded_urls[-1] == 'https://github.com/Brainicism/bgutil-ytdlp-pot-provider/archive/refs/tags/2.0.2.zip'
+    # Clear init backoff before verifying recovery on the same config in this test
+    yt._pot_init_backoff = None
 
     # Pre-2.0 cached server lacking --host option declaration (even if mentioned in comments) must be replaced
     stale_entry = tools_dir / 'bgutil-deno' / 'server' / 'src' / 'main.ts'
@@ -802,7 +826,7 @@ def test_pot_provider_external_connects_cleanly(tmp_path, monkeypatch):
     tools_dir = tmp_path / 'youtube_tools'
     monkeypatch.setattr(yt, '_find_system_binary', lambda name: '/usr/local/bin/deno' if name == 'deno' else None)
     monkeypatch.setattr(yt, '_probe_binary_version', lambda path, args=None: 'deno 2.9.8')
-    monkeypatch.setattr(yt, '_ping_pot_server', lambda url, timeout=2.0: (True, '1.2.2'))
+    monkeypatch.setattr(yt, '_ping_pot_server', lambda url, timeout=2.0: (True, '2.0.2'))
 
     opts = yt.build_youtube_ydl_opts(
         {},
@@ -903,6 +927,7 @@ def test_bgutil_rs_root_zip_extraction_no_same_file_error_and_hung_respawn(tmp_p
         return dest
 
     monkeypatch.setattr(yt, '_download_file', _fake_download)
+    monkeypatch.setattr(yt, '_probe_binary_version', lambda path, args=None: 'bgutil-pot 0.2.0')
 
     bin_path, downloaded = yt._ensure_bgutil_rs_binary({}, tools_dir=tools_dir)
     assert downloaded is True
@@ -920,6 +945,7 @@ def test_bgutil_rs_root_zip_extraction_no_same_file_error_and_hung_respawn(tmp_p
         return p
 
     monkeypatch.setattr(yt.subprocess, 'Popen', _fake_popen)
+    monkeypatch.setattr(yt, '_get_bgutil_plugin_version', lambda: '0.2.0')
     monkeypatch.setattr(yt, '_ping_pot_server', lambda url, timeout=2.0: (False, ''))
     monkeypatch.setattr(yt, '_wait_for_pot_server', lambda url, proc, timeout=20.0: (True, '0.2.0'))
 
@@ -947,6 +973,7 @@ def test_managed_pot_provider_normalizes_implicit_port_for_checks_and_client(tmp
     rs_bin.write_text('bin', encoding='utf-8')
 
     monkeypatch.setattr(yt, '_ensure_bgutil_rs_binary', lambda cfg, td=None: (rs_bin, False))
+    monkeypatch.setattr(yt, '_get_bgutil_plugin_version', lambda: '0.2.0')
 
     ping_urls = []
     wait_urls = []
@@ -987,7 +1014,8 @@ def test_managed_pot_provider_normalizes_implicit_port_for_checks_and_client(tmp
 
     # External URL without port preserves its standard HTTPS/HTTP port instead of forcing :4416
     ext_ping_urls = []
-    monkeypatch.setattr(yt, '_ping_pot_server', lambda url, timeout=2.0: (ext_ping_urls.append(url) or True, '1.0.0'))
+    monkeypatch.setattr(yt, '_get_bgutil_plugin_version', lambda: '2.0.2')
+    monkeypatch.setattr(yt, '_ping_pot_server', lambda url, timeout=2.0: (ext_ping_urls.append(url) or True, '2.0.0'))
     info_ext = yt.ensure_pot_provider(
         {'youtube_pot_provider': 'external', 'youtube_pot_server_url': 'https://pot.example.com'},
         tools_dir=tools_dir,
@@ -1025,7 +1053,11 @@ def test_deferred_swap_failure_preserves_job_outcome_and_persisted_update_recove
     yt._write_manifest(failing_staging / 'manifest.json', {'yt_dlp_version': '2026.12.25', 'yt_dlp_ejs_version': '0.9.2'})
     yt._write_pending_update_marker(override_dir, failing_staging, '2026.12.25', '0.9.2')
 
-    monkeypatch.setattr(yt, '_atomic_replace_dir', lambda src, dst: (_ for _ in ()).throw(OSError('locked')))
+    monkeypatch.setattr(
+        yt,
+        '_atomic_replace_dir',
+        lambda src, dst, defer_cleanup=False: (_ for _ in ()).throw(OSError('locked')),
+    )
     job_result = None
     with yt.track_yt_dlp_job():
         yt._pending_override_swap = (failing_staging, override_dir)
@@ -1132,6 +1164,7 @@ def test_pot_child_registered_before_readiness_wait_and_autoreload_respects_acti
     rs_bin.parent.mkdir(parents=True)
     rs_bin.write_text('bin', encoding='utf-8')
     monkeypatch.setattr(yt, '_ensure_bgutil_rs_binary', lambda cfg, td=None: (rs_bin, False))
+    monkeypatch.setattr(yt, '_get_bgutil_plugin_version', lambda: '0.2.0')
     monkeypatch.setattr(yt, '_ping_pot_server', lambda url, timeout=2.0: (False, ''))
 
     spawned_proc = MagicMock()
@@ -1159,6 +1192,13 @@ def test_pot_child_registered_before_readiness_wait_and_autoreload_respects_acti
     assert 'bgutil-rs' not in yt._managed_processes
 
     # AutoReload._work_free() must treat active track_yt_dlp_job() as busy and become free once it exits
+    import biliup.app as app_mod
+
+    monkeypatch.setattr(app_mod, 'pending_download_urls', set())
+    monkeypatch.setitem(app_mod.context, 'url_upload_count', {})
+    monkeypatch.setitem(app_mod.context, 'upload_filename', [])
+    monkeypatch.setitem(app_mod.context, 'PluginInfo', None)
+
     empty_cwd = tmp_path / 'empty_cwd'
     empty_cwd.mkdir()
     monkeypatch.chdir(empty_cwd)
@@ -1285,3 +1325,1593 @@ def test_web_youtube_endpoints_post_validation_502_on_upstream_valueerror_and_cl
                 config.data['youtube_tool_proxy'] = orig_proxy
 
     asyncio.run(_run())
+
+
+def test_concurrent_activate_during_deferred_replace_window_preserves_override_and_single_finder(
+    tmp_path, monkeypatch
+):
+    tools_dir = tmp_path / 'youtube_tools'
+    override_dir = tools_dir / 'yt-dlp'
+    (override_dir / 'yt_dlp').mkdir(parents=True)
+    (override_dir / 'yt_dlp' / '__init__.py').write_text('__version__ = "2026.12.10"\n', encoding='utf-8')
+    yt._write_manifest(override_dir / 'manifest.json', {'yt_dlp_version': '2026.12.10', 'yt_dlp_ejs_version': '0.9.0'})
+
+    staging_dir = tools_dir / '.yt-dlp-staging-next'
+    (staging_dir / 'yt_dlp').mkdir(parents=True)
+    (staging_dir / 'yt_dlp' / '__init__.py').write_text('__version__ = "2026.12.25"\n', encoding='utf-8')
+    yt._write_manifest(staging_dir / 'manifest.json', {'yt_dlp_version': '2026.12.25', 'yt_dlp_ejs_version': '0.9.2'})
+
+    monkeypatch.setattr(yt, 'get_builtin_yt_dlp_version', lambda tools_dir=None: '2026.12.06')
+    monkeypatch.setattr(yt, 'get_builtin_ejs_version', lambda tools_dir=None: '0.9.0')
+
+    yt.activate_yt_dlp_override(tools_dir)
+
+    real_replace = yt._atomic_replace_dir
+    in_window = threading.Event()
+    finish_replace = threading.Event()
+    concurrent_results = []
+
+    def _paused_replace(src, dst, defer_cleanup=False):
+        # Signal right when target_dir is temporarily absent between backup move and staging move
+        backup = dst.parent / f'.{dst.name}.bak-window-test'
+        if dst.exists():
+            yt.shutil.move(str(dst), str(backup))
+        in_window.set()
+        finish_replace.wait(timeout=3.0)
+        if backup.exists() and not dst.exists():
+            yt.shutil.move(str(backup), str(dst))
+        return real_replace(src, dst, defer_cleanup=defer_cleanup)
+
+    monkeypatch.setattr(yt, '_atomic_replace_dir', _paused_replace)
+
+    def _run_job():
+        with yt.track_yt_dlp_job():
+            yt._pending_override_swap = (staging_dir, override_dir)
+
+    def _concurrent_activate():
+        assert in_window.wait(timeout=3.0)
+        concurrent_results.append(yt.activate_yt_dlp_override(tools_dir))
+
+    t_job = threading.Thread(target=_run_job)
+    t_act = threading.Thread(target=_concurrent_activate)
+    t_job.start()
+    assert in_window.wait(timeout=3.0)
+    t_act.start()
+    # Give concurrent activate time to reach _active_jobs_lock before releasing replace
+    threading.Event().wait(0.05)
+    finish_replace.set()
+    t_job.join(timeout=5.0)
+    t_act.join(timeout=5.0)
+
+    assert not t_job.is_alive()
+    assert not t_act.is_alive()
+    assert len(concurrent_results) == 1
+    assert concurrent_results[0]['source'] == 'override'
+    assert concurrent_results[0]['current_version'] == '2026.12.25'
+    assert yt._active_override_path == str(override_dir.resolve())
+    finders = [f for f in sys.meta_path if isinstance(f, yt._YtDlpOverrideFinder)]
+    assert len(finders) == 1
+    assert sys.path.count(str(override_dir.resolve())) == 1
+
+
+def test_activate_yt_dlp_override_defers_sys_path_and_eviction_while_job_active(tmp_path, monkeypatch):
+    import types
+
+    tools_dir = tmp_path / 'youtube_tools'
+    override_dir = tools_dir / 'yt-dlp'
+    (override_dir / 'yt_dlp').mkdir(parents=True)
+    (override_dir / 'yt_dlp' / '__init__.py').write_text('__version__ = "2026.12.20"\n', encoding='utf-8')
+    yt._write_manifest(override_dir / 'manifest.json', {'yt_dlp_version': '2026.12.20', 'yt_dlp_ejs_version': '0.9.1'})
+
+    monkeypatch.setattr(yt, 'get_builtin_yt_dlp_version', lambda tools_dir=None: '2026.12.06')
+    monkeypatch.setattr(yt, 'get_builtin_ejs_version', lambda tools_dir=None: '0.9.0')
+
+    fake_yt = types.ModuleType('yt_dlp')
+    fake_yt_sub = types.ModuleType('yt_dlp.utils')
+    monkeypatch.setitem(sys.modules, 'yt_dlp', fake_yt)
+    monkeypatch.setitem(sys.modules, 'yt_dlp.utils', fake_yt_sub)
+
+    # Active job: switching from builtin -> override must NOT mutate sys.meta_path/sys.path/sys.modules mid-job
+    with yt.track_yt_dlp_job():
+        state = yt.activate_yt_dlp_override(tools_dir)
+        assert state['source'] == 'override'
+        assert yt._active_override_path is None
+        assert str(override_dir.resolve()) not in sys.path
+        assert not any(isinstance(f, yt._YtDlpOverrideFinder) for f in sys.meta_path)
+        assert 'yt_dlp' in sys.modules
+        assert 'yt_dlp.utils' in sys.modules
+        assert yt._pending_sys_path_target == override_dir
+        assert yt._pending_yt_dlp_reload is True
+
+    # Exiting job atomically applies sys.path/sys.meta_path switch and evicts modules
+    assert yt._pending_sys_path_target is yt._SYS_PATH_TARGET_UNSET
+    assert yt._pending_yt_dlp_reload is False
+    assert yt._active_override_path == str(override_dir.resolve())
+    assert sys.path[0] == str(override_dir.resolve())
+    assert len([f for f in sys.meta_path if isinstance(f, yt._YtDlpOverrideFinder)]) == 1
+    assert 'yt_dlp' not in sys.modules
+    assert 'yt_dlp.utils' not in sys.modules
+
+    # Reverse direction: removing override manifest during active job defers switch-back until idle
+    monkeypatch.setitem(sys.modules, 'yt_dlp', fake_yt)
+    (override_dir / 'manifest.json').unlink()
+    with yt.track_yt_dlp_job():
+        state_back = yt.activate_yt_dlp_override(tools_dir)
+        assert state_back['source'] == 'builtin'
+        assert yt._active_override_path == str(override_dir.resolve())
+        assert sys.path[0] == str(override_dir.resolve())
+        assert any(isinstance(f, yt._YtDlpOverrideFinder) for f in sys.meta_path)
+        assert 'yt_dlp' in sys.modules
+        assert yt._pending_sys_path_target is None
+
+    assert yt._active_override_path is None
+    assert str(override_dir.resolve()) not in sys.path
+    assert not any(isinstance(f, yt._YtDlpOverrideFinder) for f in sys.meta_path)
+    assert 'yt_dlp' not in sys.modules
+
+
+def test_obsolete_override_cleanup_preserves_higher_pending_swap_and_marker(tmp_path, monkeypatch):
+    tools_dir = tmp_path / 'youtube_tools'
+    override_dir = tools_dir / 'yt-dlp'
+    (override_dir / 'yt_dlp').mkdir(parents=True)
+    (override_dir / 'yt_dlp' / '__init__.py').write_text('__version__ = "2026.12.10"\n', encoding='utf-8')
+    yt._write_manifest(override_dir / 'manifest.json', {'yt_dlp_version': '2026.12.10', 'yt_dlp_ejs_version': '0.9.0'})
+
+    monkeypatch.setattr(yt, 'get_builtin_yt_dlp_version', lambda tools_dir=None: '2026.12.20')
+    monkeypatch.setattr(yt, 'get_builtin_ejs_version', lambda tools_dir=None: '0.9.1')
+
+    yt_whl = _make_zip_bytes({'yt_dlp/__init__.py': b'__version__ = "2026.12.25"\n'})
+    ejs_whl = _make_zip_bytes({'yt_dlp_ejs/__init__.py': b'__version__ = "0.9.2"\n'})
+    pypi_latest = {'ver': '2026.12.25'}
+
+    class FakeResp:
+        def __init__(self, json_data=None, content=b''):
+            self._json = json_data
+            self._content = content
+            self.status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._json
+
+        def iter_content(self, chunk_size=65536):
+            yield self._content
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class FakeSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, **kwargs):
+            if url == yt.PYPI_YT_DLP_URL:
+                return FakeResp(
+                    json_data={
+                        'info': {
+                            'version': pypi_latest['ver'],
+                            'requires_dist': ['yt-dlp-ejs==0.9.2'],
+                        },
+                        'urls': [{
+                            'packagetype': 'bdist_wheel',
+                            'filename': f'yt_dlp-{pypi_latest["ver"]}-py3-none-any.whl',
+                            'url': 'https://files.pythonhosted.org/yt_dlp.whl',
+                            'digests': {'sha256': hashlib.sha256(yt_whl).hexdigest()},
+                        }],
+                    }
+                )
+            if 'yt-dlp-ejs/' in url:
+                return FakeResp(
+                    json_data={
+                        'info': {'version': '0.9.2'},
+                        'urls': [{
+                            'packagetype': 'bdist_wheel',
+                            'filename': 'yt_dlp_ejs-0.9.2-py3-none-any.whl',
+                            'url': 'https://files.pythonhosted.org/yt_dlp_ejs.whl',
+                            'digests': {'sha256': hashlib.sha256(ejs_whl).hexdigest()},
+                        }],
+                    }
+                )
+            if url.endswith('yt_dlp.whl'):
+                return FakeResp(content=yt_whl)
+            if url.endswith('yt_dlp_ejs.whl'):
+                return FakeResp(content=ejs_whl)
+            raise AssertionError(f'unexpected url: {url}')
+
+    monkeypatch.setattr(yt, '_build_requests_session', lambda proxy=None: FakeSession())
+
+    marker_path = yt._get_pending_update_marker_path(override_dir)
+    with yt.track_yt_dlp_job():
+        upd = yt.update_yt_dlp({}, tools_dir=tools_dir)
+        assert upd['updated'] is True
+        assert upd['reloaded'] is False
+        assert yt._pending_override_swap is not None
+        staged_dir = yt._pending_override_swap[0]
+        assert staged_dir.exists()
+        assert marker_path.is_file()
+
+        # Status / activate checks while job is active must NOT wipe staged update or marker
+        status = yt.get_youtube_tools_status({}, tools_dir=tools_dir)
+        assert status['source'] == 'builtin'
+        assert yt._pending_override_swap == (staged_dir, override_dir)
+        assert yt._pending_obsolete_cleanup is None
+        assert staged_dir.exists()
+        assert marker_path.is_file()
+
+        act = yt.activate_yt_dlp_override(tools_dir)
+        assert act['source'] == 'builtin'
+        assert yt._pending_override_swap == (staged_dir, override_dir)
+        assert yt._pending_obsolete_cleanup is None
+        assert staged_dir.exists()
+        assert marker_path.is_file()
+
+        # No-update branch in update_yt_dlp must also preserve higher pending swap
+        pypi_latest['ver'] = '2026.12.20'
+        upd_noop = yt.update_yt_dlp({}, tools_dir=tools_dir)
+        assert upd_noop['updated'] is False
+        assert yt._pending_override_swap == (staged_dir, override_dir)
+        assert yt._pending_obsolete_cleanup is None
+        assert staged_dir.exists()
+        assert marker_path.is_file()
+
+    # After active job exits, staged 2026.12.25 replaces old 2026.12.10 cleanly
+    assert yt._pending_override_swap is None
+    assert not marker_path.exists()
+    assert yt.get_override_yt_dlp_info(tools_dir)['yt_dlp_version'] == '2026.12.25'
+    final_state = yt.activate_yt_dlp_override(tools_dir)
+    assert final_state['source'] == 'override'
+    assert final_state['current_version'] == '2026.12.25'
+
+
+def test_builtin_version_not_polluted_by_active_override_and_recovery_warms_ejs(tmp_path, monkeypatch):
+    tools_dir = tmp_path / 'youtube_tools'
+    override_dir = tools_dir / 'yt-dlp'
+    (override_dir / 'yt_dlp').mkdir(parents=True)
+    (override_dir / 'yt_dlp' / '__init__.py').write_text('__version__ = "99.0.0"\n', encoding='utf-8')
+    (override_dir / 'yt_dlp' / 'version.py').write_text('__version__ = "99.0.0"\n', encoding='utf-8')
+    (override_dir / 'yt_dlp_ejs').mkdir(parents=True)
+    (override_dir / 'yt_dlp_ejs' / '__init__.py').write_text('__version__ = "9.9.9"\n', encoding='utf-8')
+    yt._write_manifest(override_dir / 'manifest.json', {'yt_dlp_version': '99.0.0', 'yt_dlp_ejs_version': '9.9.9'})
+
+    # When override is active and metadata lookup returns empty, fallback import must NOT cache override version
+    monkeypatch.setattr(yt.importlib.metadata, 'distributions', lambda path=None: [])
+    with yt._active_jobs_lock:
+        yt._set_override_sys_path(override_dir)
+    assert yt.get_builtin_yt_dlp_version(tools_dir) == '0'
+    assert yt.get_builtin_ejs_version(tools_dir) == ''
+    assert yt._cached_builtin_yt_dlp_version is None
+    assert yt._cached_builtin_ejs_version is None
+
+    # Persisted recovery pre-warms builtin ejs version before enabling override finder
+    with yt._active_jobs_lock:
+        yt._set_override_sys_path(None)
+    yt.shutil.rmtree(override_dir, ignore_errors=True)
+    persisted_staging = tools_dir / '.yt-dlp-staging-ejs-warm'
+    (persisted_staging / 'yt_dlp').mkdir(parents=True)
+    (persisted_staging / 'yt_dlp' / '__init__.py').write_text('__version__ = "2026.12.28"\n', encoding='utf-8')
+    (persisted_staging / 'yt_dlp_ejs').mkdir(parents=True)
+    (persisted_staging / 'yt_dlp_ejs' / '__init__.py').write_text('__version__ = "9.9.9"\n', encoding='utf-8')
+    yt._write_manifest(persisted_staging / 'manifest.json', {'yt_dlp_version': '2026.12.28', 'yt_dlp_ejs_version': '9.9.9'})
+    yt._write_pending_update_marker(override_dir, persisted_staging, '2026.12.28', '9.9.9')
+
+    ejs_probe_calls = []
+    monkeypatch.setattr(
+        yt,
+        'get_builtin_ejs_version',
+        lambda td=None: (ejs_probe_calls.append(yt._active_override_finder), '0.9.0')[1],
+    )
+    monkeypatch.setattr(yt, 'get_builtin_yt_dlp_version', lambda td=None: '2026.12.06')
+    state = yt.activate_yt_dlp_override(tools_dir)
+    assert state['source'] == 'override'
+    assert ejs_probe_calls[0] is None
+
+
+def test_mirror_refuses_checksum_fallback_and_aborts_deno_and_bgutil_rs_download(tmp_path, monkeypatch):
+    tools_dir = tmp_path / 'youtube_tools'
+    monkeypatch.setattr(yt.platform, 'system', lambda: 'Linux')
+    monkeypatch.setattr(yt.platform, 'machine', lambda: 'x86_64')
+    monkeypatch.setattr(yt, '_find_system_binary', lambda name: None)
+
+    requested_urls = []
+
+    class FailingSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, **kwargs):
+            requested_urls.append(url)
+            raise ConnectionError('upstream unreachable')
+
+    download_called = []
+    monkeypatch.setattr(yt, '_build_requests_session', lambda proxy=None: FailingSession())
+    monkeypatch.setattr(yt, '_download_file', lambda *a, **kw: download_called.append(a))
+
+    mirror_cfg = {'youtube_github_mirror': 'https://gh-proxy.com'}
+    with pytest.raises(RuntimeError, match='SHA256'):
+        yt._ensure_managed_deno(mirror_cfg, tools_dir=tools_dir)
+    with pytest.raises(RuntimeError, match='SHA256'):
+        yt._ensure_bgutil_rs_binary(mirror_cfg, tools_dir=tools_dir)
+
+    assert requested_urls
+    assert all('gh-proxy.com' not in u for u in requested_urls)
+    assert download_called == []
+
+    # Deno API asset.digest provides official SHA256 even when .sha256sum is not queried
+    deno_zip = _make_zip_bytes({'deno': b'fake-deno-bin'})
+    deno_sha = hashlib.sha256(deno_zip).hexdigest()
+
+    class ApiDigestSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, **kwargs):
+            resp = MagicMock()
+            if url == yt.DENO_LATEST_API:
+                resp.status_code = 200
+                resp.json.return_value = {
+                    'assets': [{
+                        'name': 'deno-x86_64-unknown-linux-gnu.zip',
+                        'browser_download_url': 'https://github.com/denoland/deno/releases/download/v2.9.9/deno-x86_64-unknown-linux-gnu.zip',
+                        'digest': f'sha256:{deno_sha}',
+                    }]
+                }
+            else:
+                resp.status_code = 404
+            return resp
+
+    yt._deno_download_backoff = None
+    dl_records = []
+
+    def _fake_dl(url, dest, proxy=None, expected_sha256=None, timeout=120):
+        dl_records.append((url, expected_sha256))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(deno_zip)
+        return dest
+
+    monkeypatch.setattr(yt, '_build_requests_session', lambda proxy=None: ApiDigestSession())
+    monkeypatch.setattr(yt, '_download_file', _fake_dl)
+    monkeypatch.setattr(yt, '_probe_binary_version', lambda path, args=None: 'deno 2.9.9')
+
+    rt = yt._ensure_managed_deno(mirror_cfg, tools_dir=tools_dir)
+    assert rt.downloaded is True
+    assert dl_records[0][0].startswith('https://gh-proxy.com/https://github.com/denoland/deno/')
+    assert dl_records[0][1] == deno_sha
+
+
+def test_windows_amd64_bgutil_rs_asset_matching_exe_selection_and_cache_probe(tmp_path, monkeypatch):
+    tools_dir = tmp_path / 'youtube_tools'
+    monkeypatch.setattr(yt.platform, 'system', lambda: 'Windows')
+    monkeypatch.setattr(yt.platform, 'machine', lambda: 'AMD64')
+
+    assets = [
+        {
+            'name': 'bgutil-pot-x86_64-apple-darwin.zip',
+            'browser_download_url': 'https://github.com/x/darwin.zip',
+            'digest': 'sha256:' + '1' * 64,
+        },
+        {
+            'name': 'bgutil-pot-x86_64-unknown-linux-gnu.tar.gz',
+            'browser_download_url': 'https://github.com/x/linux.tar.gz',
+            'digest': 'sha256:' + '2' * 64,
+        },
+        {
+            'name': 'bgutil-pot-x86_64-pc-windows-msvc.zip',
+            'browser_download_url': 'https://github.com/x/win.zip',
+            'digest': 'sha256:' + '3' * 64,
+        },
+    ]
+    picked_name, picked_url, picked_sha = yt._match_bgutil_rs_asset_name(assets)
+    assert picked_name == 'bgutil-pot-x86_64-pc-windows-msvc.zip'
+    assert picked_url == 'https://github.com/x/win.zip'
+    assert picked_sha == '3' * 64
+
+    # Corrupt/empty cached binary must trigger re-download, and zip extraction prefers .exe over .pdb
+    cached_bin = tools_dir / 'bgutil-rs' / 'bgutil-pot.exe'
+    cached_bin.parent.mkdir(parents=True)
+    cached_bin.write_bytes(b'')
+
+    win_zip = _make_zip_bytes({
+        'bgutil-pot.pdb': b'debug-symbols',
+        'bgutil-pot.exe': b'real-win-exe',
+    })
+    win_sha = hashlib.sha256(win_zip).hexdigest()
+
+    class WinSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, **kwargs):
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = {
+                'tag_name': 'v0.3.0',
+                'assets': [{
+                    'name': 'bgutil-pot-x86_64-pc-windows-msvc.zip',
+                    'browser_download_url': 'https://github.com/x/bgutil-pot-x86_64-pc-windows-msvc.zip',
+                    'digest': f'sha256:{win_sha}',
+                }],
+            }
+            return resp
+
+    monkeypatch.setattr(yt, '_build_requests_session', lambda proxy=None: WinSession())
+    monkeypatch.setattr(
+        yt,
+        '_download_file',
+        lambda url, dest, proxy=None, expected_sha256=None, timeout=120: (
+            dest.parent.mkdir(parents=True, exist_ok=True),
+            dest.write_bytes(win_zip),
+            dest,
+        )[2],
+    )
+    monkeypatch.setattr(yt, '_probe_binary_version', lambda path, args=None: 'bgutil-pot 0.3.0')
+
+    bin_path, downloaded = yt._ensure_bgutil_rs_binary({}, tools_dir=tools_dir)
+    assert downloaded is True
+    assert bin_path.read_bytes() == b'real-win-exe'
+
+
+def test_windows_subprocesses_force_utf8_replace_and_create_no_window(tmp_path, monkeypatch):
+    tools_dir = tmp_path / 'youtube_tools'
+    monkeypatch.setattr(yt.platform, 'system', lambda: 'Windows')
+    monkeypatch.setattr(yt.subprocess, 'CREATE_NO_WINDOW', 0x08000000, raising=False)
+
+    run_calls = []
+
+    def _capture_run(cmd, **kwargs):
+        run_calls.append((cmd, kwargs))
+        res = MagicMock()
+        res.returncode = 0
+        res.stdout = 'deno 2.9.8\n'
+        return res
+
+    monkeypatch.setattr(yt.subprocess, 'run', _capture_run)
+
+    ver = yt._probe_binary_version('deno.exe', args=['--version'])
+    assert ver == 'deno 2.9.8'
+    assert run_calls[0][1]['encoding'] == 'utf-8'
+    assert run_calls[0][1]['errors'] == 'replace'
+    assert run_calls[0][1]['creationflags'] == 0x08000000
+
+    class FakeSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, **kwargs):
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.raise_for_status.return_value = None
+            resp.json.return_value = {'tag_name': '2.0.2'}
+            return resp
+
+    repo_zip = _make_zip_bytes({
+        'bgutil-ytdlp-pot-provider-2.0.2/server/src/main.ts': b'program.option("-H, --host <HOST>");\n',
+        'bgutil-ytdlp-pot-provider-2.0.2/server/deno.json': b'{}\n',
+    })
+    monkeypatch.setattr(yt, '_build_requests_session', lambda proxy=None: FakeSession())
+    monkeypatch.setattr(
+        yt,
+        '_download_file',
+        lambda url, dest, proxy=None, expected_sha256=None, timeout=120: (
+            dest.parent.mkdir(parents=True, exist_ok=True),
+            dest.write_bytes(repo_zip),
+            dest,
+        )[2],
+    )
+
+    server_dir, created = yt._ensure_bgutil_deno_server_dir('deno.exe', cfg={}, tools_dir=tools_dir)
+    assert created is True
+    assert (server_dir / 'src' / 'main.ts').is_file()
+    assert len(run_calls) >= 2
+    install_kwargs = run_calls[-1][1]
+    assert install_kwargs['encoding'] == 'utf-8'
+    assert install_kwargs['errors'] == 'replace'
+    assert install_kwargs['creationflags'] == 0x08000000
+
+
+def test_pot_provider_backoff_proxy_change_restarts_and_sets_upper_lower_proxy_env(tmp_path, monkeypatch):
+    tools_dir = tmp_path / 'youtube_tools'
+    rs_bin = tools_dir / 'bgutil-rs' / 'bgutil-pot'
+    rs_bin.parent.mkdir(parents=True)
+    rs_bin.write_bytes(b'bin')
+
+    rs_calls = {'n': 0}
+
+    def _fake_rs(cfg=None, td=None):
+        rs_calls['n'] += 1
+        if rs_calls['n'] == 1:
+            raise RuntimeError('github timeout')
+        return rs_bin, False
+
+    monkeypatch.setattr(yt, '_ensure_bgutil_rs_binary', _fake_rs)
+    monkeypatch.setattr(yt, '_get_bgutil_plugin_version', lambda: '0.3.0')
+    monkeypatch.setenv('http_proxy', 'http://stale-host-proxy:1111')
+    monkeypatch.setenv('https_proxy', 'http://stale-host-proxy:1111')
+    monkeypatch.setenv('all_proxy', 'http://stale-host-proxy:1111')
+
+    # 1) Initial failure enters backoff; second call with same config does not re-attempt
+    info_fail1 = yt.ensure_pot_provider(
+        {'youtube_pot_provider': 'bgutil-rs', 'youtube_pot_server_url': 'http://127.0.0.1:4416'},
+        tools_dir=tools_dir,
+    )
+    assert info_fail1.available is False
+    assert rs_calls['n'] == 1
+
+    info_fail2 = yt.ensure_pot_provider(
+        {'youtube_pot_provider': 'bgutil-rs', 'youtube_pot_server_url': 'http://127.0.0.1:4416'},
+        tools_dir=tools_dir,
+    )
+    assert info_fail2.available is False
+    assert '冷却退避' in info_fail2.error
+    assert rs_calls['n'] == 1
+
+    # 2) Changing youtube_tool_proxy immediately bypasses backoff and injects both upper/lower env vars
+    spawned_envs = []
+    procs = []
+
+    def _fake_popen(cmd, **kwargs):
+        spawned_envs.append(dict(kwargs.get('env') or {}))
+        p = MagicMock()
+        p.pid = 70000 + len(procs)
+        p.poll.return_value = None
+        procs.append(p)
+        return p
+
+    monkeypatch.setattr(yt.subprocess, 'Popen', _fake_popen)
+    monkeypatch.setattr(yt, '_ping_pot_server', lambda url, timeout=2.0: (bool(procs), '0.3.0' if procs else ''))
+    monkeypatch.setattr(yt, '_wait_for_pot_server', lambda url, proc, timeout=20.0: (True, '0.3.0'))
+
+    info_proxy1 = yt.ensure_pot_provider(
+        {
+            'youtube_pot_provider': 'bgutil-rs',
+            'youtube_pot_server_url': 'http://127.0.0.1:4416',
+            'youtube_tool_proxy': 'http://127.0.0.1:7890',
+        },
+        tools_dir=tools_dir,
+    )
+    assert info_proxy1.available is True
+    assert info_proxy1.started is True
+    assert rs_calls['n'] == 2
+    for key in ('HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy'):
+        assert spawned_envs[0][key] == 'http://127.0.0.1:7890'
+
+    # 3) Changing proxy again stops old managed process and respawns with updated upper/lower proxy vars
+    info_proxy2 = yt.ensure_pot_provider(
+        {
+            'youtube_pot_provider': 'bgutil-rs',
+            'youtube_pot_server_url': 'http://127.0.0.1:4416',
+            'youtube_tool_proxy': 'socks5h://127.0.0.1:10808',
+        },
+        tools_dir=tools_dir,
+    )
+    assert info_proxy2.available is True
+    assert info_proxy2.started is True
+    procs[0].terminate.assert_called_once()
+    for key in ('HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy'):
+        assert spawned_envs[1][key] == 'socks5h://127.0.0.1:10808'
+
+    # 4) Changing deno_path for bgutil-deno stops old managed process and respawns with new deno binary
+    yt._cleanup_managed_processes()
+    monkeypatch.setattr(yt, '_get_bgutil_plugin_version', lambda: '2.0.2')
+    deno1 = tmp_path / 'deno-1'
+    deno2 = tmp_path / 'deno-2'
+    deno1.write_bytes(b'd1')
+    deno2.write_bytes(b'd2')
+    server_dir = tools_dir / 'bgutil-deno' / 'server'
+    (server_dir / 'src').mkdir(parents=True, exist_ok=True)
+    (server_dir / 'src' / 'main.ts').write_text('program.option("--host <HOST>");\n', encoding='utf-8')
+    monkeypatch.setattr(yt, '_probe_binary_version', lambda path, args=None: 'deno 2.9.8')
+    deno_cmds = []
+    deno_procs = []
+
+    def _fake_deno_popen(cmd, **kwargs):
+        deno_cmds.append(cmd)
+        p = MagicMock()
+        p.pid = 71000 + len(deno_procs)
+        p.poll.return_value = None
+        deno_procs.append(p)
+        return p
+
+    monkeypatch.setattr(yt.subprocess, 'Popen', _fake_deno_popen)
+    monkeypatch.setattr(yt, '_ping_pot_server', lambda url, timeout=2.0: (bool(deno_procs), '2.0.2' if deno_procs else ''))
+    monkeypatch.setattr(yt, '_wait_for_pot_server', lambda url, proc, timeout=20.0: (True, '2.0.2'))
+
+    d_info1 = yt.ensure_pot_provider(
+        {
+            'youtube_pot_provider': 'bgutil-deno',
+            'youtube_pot_server_url': 'http://127.0.0.1:4416',
+            'youtube_js_runtime_path': str(deno1),
+        },
+        tools_dir=tools_dir,
+    )
+    assert d_info1.available is True
+    assert deno_cmds[0][0] == str(deno1.resolve())
+
+    d_info2 = yt.ensure_pot_provider(
+        {
+            'youtube_pot_provider': 'bgutil-deno',
+            'youtube_pot_server_url': 'http://127.0.0.1:4416',
+            'youtube_js_runtime_path': str(deno2),
+        },
+        tools_dir=tools_dir,
+    )
+    assert d_info2.available is True
+    assert d_info2.started is True
+    deno_procs[0].terminate.assert_called_once()
+    assert deno_cmds[1][0] == str(deno2.resolve())
+
+
+def test_ensure_managed_deno_stops_bgutil_deno_before_replacing_existing_dir(tmp_path, monkeypatch):
+    tools_dir = tmp_path / 'youtube_tools'
+    monkeypatch.setattr(yt.platform, 'system', lambda: 'Linux')
+    monkeypatch.setattr(yt.platform, 'machine', lambda: 'x86_64')
+    monkeypatch.setattr(yt, '_find_system_binary', lambda name: None)
+
+    deno_dir = tools_dir / 'deno'
+    deno_dir.mkdir(parents=True)
+    old_deno = deno_dir / 'deno'
+    old_deno.write_bytes(b'old-deno')
+
+    deno_zip = _make_zip_bytes({'deno': b'new-deno-binary'})
+    deno_sha = hashlib.sha256(deno_zip).hexdigest()
+
+    class ApiSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, **kwargs):
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = {
+                'assets': [{
+                    'name': 'deno-x86_64-unknown-linux-gnu.zip',
+                    'browser_download_url': 'https://github.com/denoland/deno/releases/download/v2.9.9/deno-x86_64-unknown-linux-gnu.zip',
+                    'digest': f'sha256:{deno_sha}',
+                }]
+            }
+            return resp
+
+    monkeypatch.setattr(yt, '_build_requests_session', lambda proxy=None: ApiSession())
+    monkeypatch.setattr(
+        yt,
+        '_download_file',
+        lambda url, dest, proxy=None, expected_sha256=None, timeout=120: (
+            dest.parent.mkdir(parents=True, exist_ok=True),
+            dest.write_bytes(deno_zip),
+            dest,
+        )[2],
+    )
+    monkeypatch.setattr(
+        yt,
+        '_probe_binary_version',
+        lambda path, args=None: 'deno 1.0.0' if 'old-deno' in Path(path).read_bytes().decode('utf-8', 'ignore') else 'deno 2.9.9',
+    )
+
+    events = []
+    bg_deno_proc = MagicMock()
+    bg_deno_proc.poll.return_value = None
+    bg_deno_proc.terminate.side_effect = lambda: events.append('stop-bgutil-deno')
+    bg_rs_proc = MagicMock()
+    bg_rs_proc.poll.return_value = None
+
+    with yt._managed_procs_lock:
+        yt._managed_processes['bgutil-deno'] = (('http://127.0.0.1:4416', '', str(old_deno)), bg_deno_proc)
+        yt._managed_processes['bgutil-rs'] = (('http://127.0.0.1:4417', '', ''), bg_rs_proc)
+
+    real_replace = yt._atomic_replace_dir
+
+    def _spy_replace(src, dst):
+        assert 'bgutil-deno' not in yt._managed_processes
+        events.append('atomic-replace')
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(yt, '_atomic_replace_dir', _spy_replace)
+
+    rt = yt._ensure_managed_deno({}, tools_dir=tools_dir)
+    assert rt.downloaded is True
+    assert events == ['stop-bgutil-deno', 'atomic-replace']
+    assert 'bgutil-deno' not in yt._managed_processes
+    bg_deno_proc.terminate.assert_called_once()
+    bg_rs_proc.terminate.assert_not_called()
+    assert Path(rt.path).read_bytes() == b'new-deno-binary'
+
+    # Back-to-back _atomic_replace_dir failures in the same millisecond generate distinct backup names
+    monkeypatch.setattr(yt.time, 'time', lambda: 1700000000.0)
+    monkeypatch.setattr(yt, '_atomic_replace_dir', real_replace)
+    real_rename = yt.os.rename
+    t1 = tmp_path / 't1'
+    s1 = tmp_path / 's1'
+    t1.mkdir()
+    s1.mkdir()
+    (t1 / 'v.txt').write_text('v1', encoding='utf-8')
+    monkeypatch.setattr(
+        yt.os,
+        'rename',
+        lambda src, dst: real_rename(src, dst) if Path(src) == t1 else (_ for _ in ()).throw(OSError('fail')),
+    )
+    with pytest.raises(OSError, match='fail'):
+        yt._atomic_replace_dir(s1, t1)
+    t1.mkdir()
+    (t1 / 'v.txt').write_text('v2', encoding='utf-8')
+    with pytest.raises(OSError, match='fail'):
+        yt._atomic_replace_dir(s1, t1)
+    backups = sorted(tmp_path.glob('.t1.bak-1700000000000-*'))
+    assert len(backups) == 2
+    assert backups[0].name != backups[1].name
+    assert {b.joinpath('v.txt').read_text(encoding='utf-8') for b in backups} == {'v1', 'v2'}
+
+
+def test_bgutil_major_version_mismatch_and_bgutil_rs_incompatibility_rejected(tmp_path, monkeypatch):
+    import importlib.metadata as importlib_metadata
+    import types
+
+    tools_dir = tmp_path / 'youtube_tools'
+
+    # 1) _get_bgutil_plugin_version prefers importlib.metadata and falls back to plugin module attributes
+    assert yt._extract_major_version(yt._get_bgutil_plugin_version()) == 2
+    monkeypatch.setattr(
+        importlib_metadata,
+        'version',
+        lambda pkg: (_ for _ in ()).throw(importlib_metadata.PackageNotFoundError(pkg)),
+    )
+    fake_plugin_mod = types.SimpleNamespace(__version__='2.4.0')
+    monkeypatch.setitem(sys.modules, 'yt_dlp_plugins.extractor.getpot_bgutil', fake_plugin_mod)
+    assert yt._get_bgutil_plugin_version() == '2.4.0'
+
+    # 2) external server returning incompatible major version (1.2.2 vs 2.4.0) MUST NOT be available
+    monkeypatch.setattr(yt, '_ping_pot_server', lambda url, timeout=2.0: (True, '1.2.2'))
+    ext_bad = yt.ensure_pot_provider(
+        {'youtube_pot_provider': 'external', 'youtube_pot_server_url': 'http://127.0.0.1:4416'},
+        tools_dir=tools_dir,
+    )
+    assert ext_bad.available is False
+    assert ext_bad.version == '1.2.2'
+    assert '不匹配' in ext_bad.error
+
+    # 3) bgutil-deno server returning incompatible major version stops spawned proc and rejects available=True
+    deno_bin = tmp_path / 'deno'
+    deno_bin.write_bytes(b'd')
+    server_dir = tools_dir / 'bgutil-deno' / 'server'
+    (server_dir / 'src').mkdir(parents=True, exist_ok=True)
+    (server_dir / 'src' / 'main.ts').write_text('program.option("--host <HOST>");\n', encoding='utf-8')
+    monkeypatch.setattr(yt, '_probe_binary_version', lambda path, args=None: 'deno 2.9.8')
+    spawned = []
+
+    def _fake_popen(cmd, **kwargs):
+        p = MagicMock()
+        p.pid = 72000 + len(spawned)
+        p.poll.return_value = None
+        spawned.append(p)
+        return p
+
+    monkeypatch.setattr(yt.subprocess, 'Popen', _fake_popen)
+    monkeypatch.setattr(yt, '_ping_pot_server', lambda url, timeout=2.0: (False, ''))
+    monkeypatch.setattr(yt, '_wait_for_pot_server', lambda url, proc, timeout=20.0: (True, '1.2.2'))
+
+    deno_bad = yt.ensure_pot_provider(
+        {
+            'youtube_pot_provider': 'bgutil-deno',
+            'youtube_pot_server_url': 'http://127.0.0.1:4416',
+            'youtube_js_runtime_path': str(deno_bin),
+        },
+        tools_dir=tools_dir,
+    )
+    assert deno_bad.available is False
+    assert '不匹配' in deno_bad.error
+    assert 'bgutil-deno' not in yt._managed_processes
+    spawned[0].terminate.assert_called_once()
+
+    # 4) Built-in Brainicism 2.x plugin intercepts bgutil-rs without downloading or spawning
+    dl_called = []
+    monkeypatch.setattr(yt, '_ensure_bgutil_rs_binary', lambda cfg, td=None: dl_called.append(True))
+    stale_proc = MagicMock()
+    stale_proc.poll.return_value = None
+    with yt._managed_procs_lock:
+        yt._managed_processes['bgutil-deno'] = (('http://127.0.0.1:4416', '', str(deno_bin)), stale_proc)
+
+    rs_blocked = yt.ensure_pot_provider(
+        {'youtube_pot_provider': 'bgutil-rs', 'youtube_pot_server_url': 'http://127.0.0.1:4416'},
+        tools_dir=tools_dir,
+    )
+    assert rs_blocked.available is False
+    assert '不兼容' in rs_blocked.error
+    assert dl_called == []
+    stale_proc.terminate.assert_called_once()
+
+    opts = yt.build_youtube_ydl_opts(
+        {},
+        cfg={
+            'youtube_ejs_runtime': 'none',
+            'youtube_pot_provider': 'bgutil-rs',
+        },
+        for_download=False,
+        tools_dir=tools_dir,
+    )
+    assert opts['extractor_args'] == {'youtube': {'fetch_pot': ['never']}}
+
+
+def test_bgutil_rs_reuse_skips_binary_check_and_hits_version_cache(tmp_path, monkeypatch):
+    tools_dir = tmp_path / 'youtube_tools'
+    monkeypatch.setattr(yt.platform, 'system', lambda: 'Linux')
+    monkeypatch.setattr(yt.platform, 'machine', lambda: 'x86_64')
+    monkeypatch.setattr(yt, '_get_bgutil_plugin_version', lambda: '0.8.1')
+
+    rs_bin = tools_dir / 'bgutil-rs' / 'bgutil-pot'
+    rs_bin.parent.mkdir(parents=True, exist_ok=True)
+    rs_bin.write_bytes(b'bgutil-rs-v081')
+
+    run_calls = []
+
+    def _spy_run(cmd, **kwargs):
+        run_calls.append((cmd, kwargs))
+        res = MagicMock()
+        res.returncode = 0
+        res.stdout = 'bgutil-pot 0.8.1\n'
+        return res
+
+    monkeypatch.setattr(yt.subprocess, 'run', _spy_run)
+
+    # Calling _ensure_bgutil_rs_binary repeatedly probes subprocess only once thanks to _binary_version_cache
+    p1, dl1 = yt._ensure_bgutil_rs_binary({}, tools_dir=tools_dir)
+    p2, dl2 = yt._ensure_bgutil_rs_binary({}, tools_dir=tools_dir)
+    assert (dl1, dl2) == (False, False)
+    assert p1 == p2 == rs_bin.resolve()
+    assert len(run_calls) == 1
+
+    # Reusing alive managed bgutil-rs proc goes directly to /ping without even entering _ensure_bgutil_rs_binary
+    monkeypatch.setattr(
+        yt,
+        '_ensure_bgutil_rs_binary',
+        lambda cfg=None, td=None: (_ for _ in ()).throw(AssertionError('should not call _ensure_bgutil_rs_binary on live reuse')),
+    )
+    live_proc = MagicMock()
+    live_proc.pid = 73001
+    live_proc.poll.return_value = None
+    with yt._managed_procs_lock:
+        yt._managed_processes['bgutil-rs'] = (('http://127.0.0.1:4416', '', str(rs_bin.resolve())), live_proc)
+    monkeypatch.setattr(yt, '_ping_pot_server', lambda url, timeout=2.0: (True, '0.8.1'))
+
+    for _ in range(3):
+        reused = yt.ensure_pot_provider(
+            {'youtube_pot_provider': 'bgutil-rs', 'youtube_pot_server_url': 'http://127.0.0.1:4416'},
+            tools_dir=tools_dir,
+        )
+        assert reused.available is True
+        assert reused.reused is True
+        assert reused.pid == 73001
+    assert len(run_calls) <= 1
+
+
+def test_ensure_bgutil_rs_binary_stops_bgutil_rs_before_atomic_replace(tmp_path, monkeypatch):
+    tools_dir = tmp_path / 'youtube_tools'
+    monkeypatch.setattr(yt.platform, 'system', lambda: 'Linux')
+    monkeypatch.setattr(yt.platform, 'machine', lambda: 'x86_64')
+
+    rs_dir = tools_dir / 'bgutil-rs'
+    rs_dir.mkdir(parents=True)
+    old_rs = rs_dir / 'bgutil-pot'
+    old_rs.write_bytes(b'')  # force re-download on invalid cached binary
+
+    rs_zip = _make_zip_bytes({'bgutil-pot': b'new-bgutil-rs'})
+    rs_sha = hashlib.sha256(rs_zip).hexdigest()
+
+    class ApiSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, **kwargs):
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = {
+                'tag_name': 'v0.8.1',
+                'assets': [{
+                    'name': 'bgutil-pot-linux-x86_64.zip',
+                    'browser_download_url': 'https://github.com/x/bgutil-pot-linux-x86_64.zip',
+                    'digest': f'sha256:{rs_sha}',
+                }],
+            }
+            return resp
+
+    monkeypatch.setattr(yt, '_build_requests_session', lambda proxy=None: ApiSession())
+    monkeypatch.setattr(
+        yt,
+        '_download_file',
+        lambda url, dest, proxy=None, expected_sha256=None, timeout=120: (
+            dest.parent.mkdir(parents=True, exist_ok=True),
+            dest.write_bytes(rs_zip),
+            dest,
+        )[2],
+    )
+    monkeypatch.setattr(yt, '_probe_binary_version', lambda path, args=None: 'bgutil-pot 0.8.1')
+
+    events = []
+    rs_proc = MagicMock()
+    rs_proc.poll.return_value = None
+    rs_proc.terminate.side_effect = lambda: events.append('stop-bgutil-rs')
+    deno_proc = MagicMock()
+    deno_proc.poll.return_value = None
+
+    with yt._managed_procs_lock:
+        yt._managed_processes['bgutil-rs'] = (('http://127.0.0.1:4416', '', str(old_rs)), rs_proc)
+        yt._managed_processes['bgutil-deno'] = (('http://127.0.0.1:4417', '', '/usr/bin/deno'), deno_proc)
+
+    real_replace = yt._atomic_replace_dir
+
+    def _spy_replace(src, dst, defer_cleanup=False):
+        assert 'bgutil-rs' not in yt._managed_processes
+        events.append('atomic-replace')
+        return real_replace(src, dst, defer_cleanup=defer_cleanup)
+
+    monkeypatch.setattr(yt, '_atomic_replace_dir', _spy_replace)
+
+    bin_path, downloaded = yt._ensure_bgutil_rs_binary({}, tools_dir=tools_dir)
+    assert downloaded is True
+    assert events == ['stop-bgutil-rs', 'atomic-replace']
+    assert 'bgutil-rs' not in yt._managed_processes
+    rs_proc.terminate.assert_called_once()
+    deno_proc.terminate.assert_not_called()
+    assert bin_path.read_bytes() == b'new-bgutil-rs'
+
+
+def test_get_youtube_tools_status_marks_runtime_support_and_min_version(tmp_path, monkeypatch):
+    tools_dir = tmp_path / 'youtube_tools'
+    monkeypatch.setattr(yt, 'get_builtin_yt_dlp_version', lambda tools_dir=None: '2026.12.06')
+    monkeypatch.setattr(yt, 'get_builtin_ejs_version', lambda tools_dir=None: '0.9.0')
+
+    bins = {
+        'deno': '/usr/local/bin/deno',
+        'node': '/usr/bin/node',
+        'bun': None,
+    }
+    vers = {
+        '/usr/local/bin/deno': 'deno 2.9.8',
+        '/usr/bin/node': 'v20.19.0',
+    }
+    monkeypatch.setattr(yt, '_find_system_binary', lambda name: bins.get(name))
+    monkeypatch.setattr(yt, '_probe_binary_version', lambda path, args=None: vers.get(path, ''))
+
+    status = yt.get_youtube_tools_status({}, tools_dir=tools_dir)
+    runtimes = status['detected_system_runtimes']
+    assert runtimes['deno']['supported'] is True
+    assert runtimes['deno']['min_version'] == yt._format_min_version('deno')
+    assert runtimes['node']['supported'] is False
+    assert runtimes['node']['min_version'] == yt._format_min_version('node')
+
+
+def test_bgutil_deno_backoff_bypasses_when_custom_runtime_path_changes(tmp_path, monkeypatch):
+    tools_dir = tmp_path / 'youtube_tools'
+    monkeypatch.setattr(yt, '_get_bgutil_plugin_version', lambda: '2.0.2')
+
+    bad_deno = tmp_path / 'deno-bad'
+    good_deno = tmp_path / 'deno-good'
+    bad_deno.write_bytes(b'bad')
+    good_deno.write_bytes(b'good')
+
+    monkeypatch.setattr(
+        yt,
+        '_probe_binary_version',
+        lambda path, args=None: 'deno 2.9.8' if Path(path).resolve() == good_deno.resolve() else 'deno 1.0.0',
+    )
+    server_dir = tools_dir / 'bgutil-deno' / 'server'
+    (server_dir / 'src').mkdir(parents=True, exist_ok=True)
+    (server_dir / 'src' / 'main.ts').write_text('program.option("--host <HOST>");\n', encoding='utf-8')
+
+    def _fail_ensure_server(deno_path, cfg=None, td=None):
+        if Path(deno_path).resolve() == bad_deno.resolve():
+            raise RuntimeError('deno-bad failed')
+        return server_dir.resolve(), False
+
+    monkeypatch.setattr(yt, '_ensure_bgutil_deno_server_dir', _fail_ensure_server)
+    monkeypatch.setattr(yt, '_ping_pot_server', lambda url, timeout=2.0: (False, ''))
+    monkeypatch.setattr(yt, '_wait_for_pot_server', lambda url, proc, timeout=20.0: (True, '2.0.2'))
+
+    spawned_cmds = []
+
+    def _fake_popen(cmd, **kwargs):
+        spawned_cmds.append(cmd)
+        p = MagicMock()
+        p.pid = 74000 + len(spawned_cmds)
+        p.poll.return_value = None
+        return p
+
+    monkeypatch.setattr(yt.subprocess, 'Popen', _fake_popen)
+
+    # First call with deno-bad fails -> enters backoff; identical retry hits backoff
+    info1 = yt.ensure_pot_provider(
+        {
+            'youtube_pot_provider': 'bgutil-deno',
+            'youtube_pot_server_url': 'http://127.0.0.1:4416',
+            'youtube_js_runtime_path': str(bad_deno),
+        },
+        tools_dir=tools_dir,
+    )
+    assert info1.available is False
+
+    info2 = yt.ensure_pot_provider(
+        {
+            'youtube_pot_provider': 'bgutil-deno',
+            'youtube_pot_server_url': 'http://127.0.0.1:4416',
+            'youtube_js_runtime_path': str(bad_deno),
+        },
+        tools_dir=tools_dir,
+    )
+    assert info2.available is False
+    assert '冷却退避' in info2.error
+
+    # Updating youtube_js_runtime_path to deno-good bypasses 300s backoff immediately
+    info3 = yt.ensure_pot_provider(
+        {
+            'youtube_pot_provider': 'bgutil-deno',
+            'youtube_pot_server_url': 'http://127.0.0.1:4416',
+            'youtube_js_runtime_path': str(good_deno),
+        },
+        tools_dir=tools_dir,
+    )
+    assert info3.available is True
+    assert info3.started is True
+    assert spawned_cmds[0][0] == str(good_deno.resolve())
+
+
+def test_deferred_swap_and_obsolete_rmtree_run_outside_active_jobs_lock(tmp_path, monkeypatch):
+    tools_dir = tmp_path / 'youtube_tools'
+    override_dir = tools_dir / 'yt-dlp'
+    (override_dir / 'yt_dlp').mkdir(parents=True)
+    (override_dir / 'yt_dlp' / '__init__.py').write_text('__version__ = "2026.12.10"\n', encoding='utf-8')
+    yt._write_manifest(override_dir / 'manifest.json', {'yt_dlp_version': '2026.12.10', 'yt_dlp_ejs_version': '0.9.0'})
+
+    monkeypatch.setattr(yt, 'get_builtin_yt_dlp_version', lambda tools_dir=None: '2026.12.06')
+    monkeypatch.setattr(yt, 'get_builtin_ejs_version', lambda tools_dir=None: '0.9.0')
+
+    real_rmtree = yt.shutil.rmtree
+    rmtree_lock_states = []
+
+    def _spy_rmtree(path, *args, **kwargs):
+        rmtree_lock_states.append((str(path), yt._active_jobs_lock.locked()))
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(yt.shutil, 'rmtree', _spy_rmtree)
+
+    # 1) Deferred override swap removes old backup directory ONLY after _active_jobs_lock is released
+    staging = tools_dir / '.yt-dlp-staging-swap'
+    (staging / 'yt_dlp').mkdir(parents=True)
+    (staging / 'yt_dlp' / '__init__.py').write_text('__version__ = "2026.12.28"\n', encoding='utf-8')
+    yt._write_manifest(staging / 'manifest.json', {'yt_dlp_version': '2026.12.28', 'yt_dlp_ejs_version': '0.9.3'})
+
+    with yt.track_yt_dlp_job():
+        yt._pending_override_swap = (staging, override_dir)
+    assert '2026.12.28' in (override_dir / 'yt_dlp' / '__init__.py').read_text(encoding='utf-8')
+    assert rmtree_lock_states
+    assert all(locked is False for _, locked in rmtree_lock_states)
+    assert not list(tools_dir.glob('.yt-dlp.bak-*'))
+
+    # 2) Deferred obsolete cleanup renames under lock and executes shutil.rmtree outside _active_jobs_lock
+    rmtree_lock_states.clear()
+    monkeypatch.setattr(yt, 'get_builtin_yt_dlp_version', lambda tools_dir=None: '2026.12.28')
+    monkeypatch.setattr(yt, 'get_builtin_ejs_version', lambda tools_dir=None: '0.9.3')
+    with yt.track_yt_dlp_job():
+        state = yt.activate_yt_dlp_override(tools_dir)
+        assert state['source'] == 'builtin'
+        assert yt._pending_obsolete_cleanup == override_dir
+    assert not override_dir.exists()
+    assert rmtree_lock_states
+    assert all(locked is False for _, locked in rmtree_lock_states)
+    assert not list(tools_dir.glob('.yt-dlp.obsolete-*'))
+
+
+def test_reconcile_pot_provider_and_web_configuration_put_stop_managed_procs(tmp_path, monkeypatch):
+    exe_name = 'deno.exe' if yt.platform.system() == 'Windows' else 'deno'
+    managed_deno = (tmp_path / 'youtube_tools' / 'deno' / exe_name).resolve()
+
+    proc = MagicMock()
+    proc.pid = 75001
+    proc.poll.return_value = None
+
+    with yt._managed_procs_lock:
+        yt._managed_processes['bgutil-deno'] = (
+            ('http://127.0.0.1:4416', 'http://127.0.0.1:7890', str(managed_deno)),
+            proc,
+        )
+
+    download_called = []
+    monkeypatch.setattr(yt, '_download_file', lambda *a, **kw: download_called.append(True))
+    monkeypatch.setattr(yt, '_ensure_managed_deno', lambda *a, **kw: download_called.append(True))
+
+    # Matching (provider, base_url, proxy, runtime) leaves process untouched
+    yt.reconcile_pot_provider_on_config_change({
+        'youtube_pot_provider': 'bgutil-deno',
+        'youtube_pot_server_url': 'http://127.0.0.1:4416',
+        'youtube_tool_proxy': 'http://127.0.0.1:7890',
+    })
+    proc.terminate.assert_not_called()
+    assert 'bgutil-deno' in yt._managed_processes
+
+    # Switching to 'none' immediately stops managed process without triggering downloads
+    yt.reconcile_pot_provider_on_config_change({'youtube_pot_provider': 'none'})
+    proc.terminate.assert_called_once()
+    assert yt._managed_processes == {}
+    assert download_called == []
+
+    # Switching proxy on running process also stops it immediately
+    proc2 = MagicMock()
+    proc2.pid = 75002
+    proc2.poll.return_value = None
+    with yt._managed_procs_lock:
+        yt._managed_processes['bgutil-deno'] = (
+            ('http://127.0.0.1:4416', 'http://127.0.0.1:7890', '/usr/bin/deno'),
+            proc2,
+        )
+    yt.reconcile_pot_provider_on_config_change({
+        'youtube_pot_provider': 'bgutil-deno',
+        'youtube_pot_server_url': 'http://127.0.0.1:4416',
+        'youtube_tool_proxy': 'socks5h://127.0.0.1:10808',
+    })
+    proc2.terminate.assert_called_once()
+    assert yt._managed_processes == {}
+
+    # PUT /v1/configuration reconciles running PO Token processes after config.load_from_db
+    import biliup.web as biliup_web
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from biliup.database.models import BaseModel
+
+    db_file = tmp_path / 'config_test.sqlite3'
+    engine = create_engine(f'sqlite:///{db_file}', connect_args={'check_same_thread': False})
+    BaseModel.metadata.create_all(engine)
+    TestSession = sessionmaker(bind=engine, autoflush=True, autocommit=False)
+    monkeypatch.setattr(biliup_web, 'SessionLocal', TestSession)
+    monkeypatch.setattr(biliup_web.config, 'data', dict(biliup_web.config.data))
+
+    proc3 = MagicMock()
+    proc3.pid = 75003
+    proc3.poll.return_value = None
+    with yt._managed_procs_lock:
+        yt._managed_processes['bgutil-deno'] = (('http://127.0.0.1:4416', '', '/usr/bin/deno'), proc3)
+
+    async def _run_put_test():
+        app = web.Application()
+        app.add_routes(biliup_web.routes)
+        async with TestClient(TestServer(app)) as cli:
+            resp = await cli.put('/v1/configuration', json={'youtube_pot_provider': 'none'})
+            assert resp.status == 200
+
+    asyncio.run(_run_put_test())
+    engine.dispose()
+    proc3.terminate.assert_called_once()
+    assert yt._managed_processes == {}
+
+
+def test_plugins_to_thread_no_preexec_fn_and_main_sigterm_cleanup(tmp_path, monkeypatch):
+    import types
+    import biliup.__main__ as main_mod
+    import biliup.app as app_mod
+    import biliup.plugins.general as general_mod
+    import biliup.plugins.twitch as twitch_mod
+    import biliup.web as web_mod
+
+    # 1) YDownload and TwitchVideos run sync yt-dlp inside worker threads via asyncio.to_thread
+    main_tid = threading.get_ident()
+    seen_tids = []
+
+    class FakeDownloadError(Exception):
+        pass
+
+    class FakeYdl:
+        def __init__(self, opts=None):
+            self.opts = opts or {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False, process=True):
+            seen_tids.append(threading.get_ident())
+            if 'twitch' in url:
+                if 'unauthorized' in url and len(seen_tids) == 2:
+                    raise RuntimeError('401 Unauthorized')
+                if not process:
+                    return {'entries': [{'url': 'https://twitch.tv/videos/1'}]}
+                return {'title': 'vod', 'url': 'https://cdn.example/vod.m3u8', 'thumbnails': [{'url': 'https://thumb'}]}
+            return {'formats': [{'format_id': 'best'}]}
+
+        def in_download_archive(self, entry):
+            return False
+
+    fake_ydl_mod = types.SimpleNamespace(
+        __name__='yt_dlp',
+        YoutubeDL=FakeYdl,
+        utils=types.SimpleNamespace(DownloadError=FakeDownloadError),
+    )
+    monkeypatch.setattr(general_mod, '_resolve_yt_dlp', lambda: fake_ydl_mod)
+    monkeypatch.setattr(twitch_mod, '_resolve_yt_dlp', lambda: fake_ydl_mod)
+    monkeypatch.setattr(twitch_mod.TwitchUtils, 'get_auth_token', lambda: None)
+
+    y_dl = general_mod.YDownload('y', 'https://example.com/v')
+    assert asyncio.run(y_dl.acheck_stream(True)) is True
+    tv = twitch_mod.TwitchVideos('t', 'https://twitch.tv/user/videos/unauthorized')
+    assert asyncio.run(tv.acheck_stream(False)) is True
+    assert tv.room_title == 'vod'
+    assert len(seen_tids) >= 3
+    assert all(tid != main_tid for tid in seen_tids)
+
+    # 2) ensure_pot_provider on Linux never passes unsafe preexec_fn to subprocess.Popen
+    assert not hasattr(yt, '_linux_pdeathsig_preexec')
+    monkeypatch.setattr(yt.platform, 'system', lambda: 'Linux')
+    tools_dir = tmp_path / 'tools_linux'
+    server_dir = tools_dir / 'bgutil-deno' / 'server'
+    server_dir.mkdir(parents=True)
+    deno_bin = tools_dir / 'deno' / 'deno'
+    deno_bin.parent.mkdir(parents=True)
+    deno_bin.write_text('deno', encoding='utf-8')
+    monkeypatch.setattr(yt, '_get_bgutil_plugin_version', lambda: '2.0.2')
+    monkeypatch.setattr(
+        yt,
+        '_resolve_deno_for_bgutil',
+        lambda cfg, td=None: yt.RuntimeInfo(name='deno', path=str(deno_bin), version='2.5.0', source='managed'),
+    )
+    monkeypatch.setattr(yt, '_ensure_bgutil_deno_server_dir', lambda deno_path, cfg, td=None: (server_dir, False))
+    monkeypatch.setattr(yt, '_ping_pot_server', lambda url, timeout=2.0: (False, ''))
+    monkeypatch.setattr(yt, '_wait_for_pot_server', lambda url, proc, timeout=20.0: (True, '2.0.2'))
+
+    seen_popen_kwargs = []
+    fake_pot_proc = MagicMock()
+    fake_pot_proc.pid = 76001
+    fake_pot_proc.poll.return_value = None
+
+    def _fake_popen(cmd, **kwargs):
+        seen_popen_kwargs.append(dict(kwargs))
+        return fake_pot_proc
+
+    monkeypatch.setattr(yt.subprocess, 'Popen', _fake_popen)
+    pot_info = yt.ensure_pot_provider({'youtube_pot_provider': 'bgutil-deno'}, tools_dir=tools_dir)
+    assert pot_info.available is True
+    assert len(seen_popen_kwargs) == 1
+    assert 'preexec_fn' not in seen_popen_kwargs[0]
+    yt._stop_managed_processes()
+
+    # 3) Non-daemon main() registers SIGTERM handler and invokes runner.cleanup() + _cleanup_managed_processes()
+    cleaned_pot = []
+    runner_cleaned = []
+    monkeypatch.setattr(app_mod, 'event_manager', MagicMock())
+    monkeypatch.setattr(yt, 'activate_yt_dlp_override', lambda: None)
+    monkeypatch.setattr(yt, '_cleanup_managed_processes', lambda: cleaned_pot.append(True))
+    monkeypatch.setattr(main_mod.shutil, 'rmtree', lambda *a, **kw: None)
+    monkeypatch.setattr('biliup.engine.download.recover_stale_mesio_tmp', lambda: None)
+
+    fake_runner = MagicMock()
+
+    async def _fake_runner_cleanup():
+        runner_cleaned.append(True)
+
+    fake_runner.cleanup = _fake_runner_cleanup
+
+    async def _fake_service(args):
+        return fake_runner
+
+    monkeypatch.setattr(web_mod, 'service', _fake_service)
+
+    class DummyDetector:
+        def __init__(self, *args, **kwargs):
+            self.task = None
+
+        async def astart(self):
+            self.task = asyncio.create_task(asyncio.sleep(10))
+            await self.task
+
+        def stop(self):
+            if self.task is not None:
+                self.task.cancel()
+
+    monkeypatch.setattr(main_mod, 'AutoReload', DummyDetector)
+
+    async def _run_main_with_sigterm():
+        loop = asyncio.get_running_loop()
+        registered_handlers = {}
+        monkeypatch.setattr(loop, 'add_signal_handler', lambda sig, cb: registered_handlers.setdefault(sig, cb))
+        monkeypatch.setattr(loop, 'remove_signal_handler', lambda sig: registered_handlers.pop(sig, None))
+        fake_args = types.SimpleNamespace(no_http=False)
+        task = asyncio.create_task(main_mod.main(fake_args))
+        await asyncio.sleep(0.05)
+        sigterm = getattr(main_mod.signal, 'SIGTERM', None)
+        assert sigterm in registered_handlers
+        registered_handlers[sigterm]()
+        await task
+
+    asyncio.run(_run_main_with_sigterm())
+    assert runner_cleaned == [True]
+    assert cleaned_pot == [True]
+
+
+def test_atomic_replace_dir_and_stage_dir_fail_fast_without_shutil_fallback(tmp_path, monkeypatch):
+    real_rename = yt.os.rename
+
+    # 1) First os.rename raises PermissionError -> fails immediately without shutil.copytree/rmtree; target intact, no backup
+    target1 = tmp_path / 'target1'
+    target1.mkdir()
+    (target1 / 'keep.txt').write_text('original-1', encoding='utf-8')
+    staging1 = tmp_path / 'staging1'
+    staging1.mkdir()
+    (staging1 / 'new.txt').write_text('new-1', encoding='utf-8')
+
+    copytree_calls = []
+    rmtree_calls = []
+    monkeypatch.setattr(yt.shutil, 'copytree', lambda *a, **kw: copytree_calls.append(a))
+    monkeypatch.setattr(yt.shutil, 'rmtree', lambda *a, **kw: rmtree_calls.append(a))
+    monkeypatch.setattr(yt.os, 'rename', lambda src, dst: (_ for _ in ()).throw(PermissionError('locked file')))
+
+    with pytest.raises(PermissionError, match='locked file'):
+        yt._atomic_replace_dir(staging1, target1)
+    assert copytree_calls == []
+    assert rmtree_calls == []
+    assert (target1 / 'keep.txt').read_text(encoding='utf-8') == 'original-1'
+    assert not list(tmp_path.glob('.target1.bak-*'))
+
+    # 2) Second rename (staging -> target) and rollback rename (backup -> target) both fail:
+    # backup_dir must stay preserved for BOTH defer_cleanup=False and defer_cleanup=True
+    for idx, defer_cleanup in enumerate((False, True)):
+        tgt = tmp_path / f'target_double_fail_{idx}'
+        tgt.mkdir()
+        (tgt / 'old.txt').write_text(f'old-{idx}', encoding='utf-8')
+        stg = tmp_path / f'staging_double_fail_{idx}'
+        stg.mkdir()
+        (stg / 'new.txt').write_text(f'new-{idx}', encoding='utf-8')
+
+        rename_count = {'n': 0}
+
+        def _double_fail_rename(src, dst, _cnt=rename_count):
+            _cnt['n'] += 1
+            if _cnt['n'] == 1:
+                return real_rename(src, dst)
+            if _cnt['n'] == 2:
+                raise PermissionError('swap failed')
+            raise PermissionError('rollback failed')
+
+        monkeypatch.setattr(yt.os, 'rename', _double_fail_rename)
+        with pytest.raises(PermissionError, match='swap failed'):
+            yt._atomic_replace_dir(stg, tgt, defer_cleanup=defer_cleanup)
+        monkeypatch.setattr(yt.os, 'rename', real_rename)
+
+        backups = list(tmp_path.glob(f'.target_double_fail_{idx}.bak-*'))
+        assert len(backups) == 1
+        assert (backups[0] / 'old.txt').read_text(encoding='utf-8') == f'old-{idx}'
+        assert rmtree_calls == []
+        assert copytree_calls == []
+
+    # 3) _stage_dir_for_removal raises PermissionError immediately without shutil.copytree/rmtree
+    target_stage = tmp_path / 'obsolete_dir'
+    target_stage.mkdir()
+    (target_stage / 'stay.txt').write_text('stay', encoding='utf-8')
+    monkeypatch.setattr(yt.os, 'rename', lambda src, dst: (_ for _ in ()).throw(PermissionError('busy')))
+    with pytest.raises(PermissionError, match='busy'):
+        yt._stage_dir_for_removal(target_stage, 'obsolete')
+    assert copytree_calls == []
+    assert rmtree_calls == []
+    assert (target_stage / 'stay.txt').read_text(encoding='utf-8') == 'stay'
+    assert not list(tmp_path.glob('.obsolete_dir.obsolete-*'))
+
+
+def test_reconcile_pot_provider_detects_custom_deno_changes_and_clear(tmp_path, monkeypatch):
+    tools_dir = tmp_path / 'youtube_tools'
+    custom_a = tmp_path / 'custom_a' / ('deno.exe' if yt.platform.system() == 'Windows' else 'deno')
+    custom_b = tmp_path / 'custom_b' / ('deno.exe' if yt.platform.system() == 'Windows' else 'deno')
+    sys_deno = tmp_path / 'sys_bin' / ('deno.exe' if yt.platform.system() == 'Windows' else 'deno')
+    for p in (custom_a, custom_b, sys_deno):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('deno', encoding='utf-8')
+
+    monkeypatch.setattr(yt, '_find_system_binary', lambda name: str(sys_deno) if name == 'deno' else None)
+    monkeypatch.setattr(yt, '_download_file', lambda *a, **kw: (_ for _ in ()).throw(AssertionError('no download')))
+    monkeypatch.setattr(yt.subprocess, 'Popen', lambda *a, **kw: (_ for _ in ()).throw(AssertionError('no spawn')))
+    monkeypatch.setattr(yt.subprocess, 'run', lambda *a, **kw: (_ for _ in ()).throw(AssertionError('no probe')))
+
+    # Case 1: Custom deno A unchanged -> keep running
+    proc1 = MagicMock()
+    proc1.pid = 77001
+    proc1.poll.return_value = None
+    with yt._managed_procs_lock:
+        yt._managed_processes['bgutil-deno'] = (('http://127.0.0.1:4416', '', str(custom_a.resolve())), proc1)
+
+    yt.reconcile_pot_provider_on_config_change(
+        {'youtube_pot_provider': 'bgutil-deno', 'youtube_js_runtime_path': str(custom_a)},
+        tools_dir=tools_dir,
+    )
+    proc1.terminate.assert_not_called()
+    assert 'bgutil-deno' in yt._managed_processes
+
+    # Case 2: Switching custom deno A -> custom deno B immediately stops proc1
+    yt.reconcile_pot_provider_on_config_change(
+        {'youtube_pot_provider': 'bgutil-deno', 'youtube_js_runtime_path': str(custom_b)},
+        tools_dir=tools_dir,
+    )
+    proc1.terminate.assert_called_once()
+    assert yt._managed_processes == {}
+
+    # Case 3: Clearing custom deno path stops old custom-deno process
+    proc2 = MagicMock()
+    proc2.pid = 77002
+    proc2.poll.return_value = None
+    with yt._managed_procs_lock:
+        yt._managed_processes['bgutil-deno'] = (('http://127.0.0.1:4416', '', str(custom_a.resolve())), proc2)
+
+    yt.reconcile_pot_provider_on_config_change(
+        {'youtube_pot_provider': 'bgutil-deno', 'youtube_js_runtime_path': ''},
+        tools_dir=tools_dir,
+    )
+    proc2.terminate.assert_called_once()
+    assert yt._managed_processes == {}
+
+    # Case 4: Setting custom deno when system deno was running also stops system-deno process
+    proc3 = MagicMock()
+    proc3.pid = 77003
+    proc3.poll.return_value = None
+    with yt._managed_procs_lock:
+        yt._managed_processes['bgutil-deno'] = (('http://127.0.0.1:4416', '', str(sys_deno.resolve())), proc3)
+
+    yt.reconcile_pot_provider_on_config_change(
+        {'youtube_pot_provider': 'bgutil-deno', 'youtube_js_runtime_path': str(custom_a)},
+        tools_dir=tools_dir,
+    )
+    proc3.terminate.assert_called_once()
+    assert yt._managed_processes == {}
+
+
+def test_ensure_pot_provider_aborts_on_concurrent_reconcile_without_backoff(tmp_path, monkeypatch):
+    tools_dir = tmp_path / 'youtube_tools'
+    server_dir = tools_dir / 'bgutil-deno' / 'server'
+    server_dir.mkdir(parents=True)
+    deno_bin = tools_dir / 'deno' / ('deno.exe' if yt.platform.system() == 'Windows' else 'deno')
+    deno_bin.parent.mkdir(parents=True)
+    deno_bin.write_text('deno', encoding='utf-8')
+
+    monkeypatch.setattr(yt, '_get_bgutil_plugin_version', lambda: '2.0.2')
+    monkeypatch.setattr(
+        yt,
+        '_resolve_deno_for_bgutil',
+        lambda cfg, td=None: yt.RuntimeInfo(name='deno', path=str(deno_bin.resolve()), version='2.5.0', source='managed'),
+    )
+    monkeypatch.setattr(yt, '_ping_pot_server', lambda url, timeout=2.0: (False, ''))
+
+    # Scenario 1: Reconcile fires during download/install while _managed_processes is still empty
+    in_download = threading.Event()
+    resume_download = threading.Event()
+    popen_calls = []
+
+    def _slow_server_dir(deno_path, cfg, td=None):
+        in_download.set()
+        assert resume_download.wait(timeout=3.0)
+        return server_dir, True
+
+    monkeypatch.setattr(yt, '_ensure_bgutil_deno_server_dir', _slow_server_dir)
+    monkeypatch.setattr(
+        yt.subprocess,
+        'Popen',
+        lambda cmd, **kw: popen_calls.append(cmd) or MagicMock(),
+    )
+
+    results = []
+
+    def _run_ensure():
+        results.append(
+            yt.ensure_pot_provider(
+                {'youtube_pot_provider': 'bgutil-deno', 'youtube_pot_server_url': 'http://127.0.0.1:4416'},
+                tools_dir=tools_dir,
+            )
+        )
+
+    th = threading.Thread(target=_run_ensure)
+    th.start()
+    assert in_download.wait(timeout=3.0)
+    assert yt._managed_processes == {}
+    yt.reconcile_pot_provider_on_config_change({'youtube_pot_provider': 'none'}, tools_dir=tools_dir)
+    resume_download.set()
+    th.join(timeout=3.0)
+
+    assert len(results) == 1
+    assert results[0].available is False
+    assert popen_calls == []
+    assert yt._managed_processes == {}
+    assert yt._pot_init_backoff is None
+
+    # Scenario 2: Reconcile fires during _wait_for_pot_server readiness wait -> terminates proc & leaves no backoff
+    monkeypatch.setattr(yt, '_ensure_bgutil_deno_server_dir', lambda deno_path, cfg, td=None: (server_dir, False))
+    wait_proc = MagicMock()
+    wait_proc.pid = 78001
+    wait_proc.poll.return_value = None
+    in_wait = threading.Event()
+    resume_wait = threading.Event()
+
+    def _blocking_wait(url, proc, timeout=20.0):
+        in_wait.set()
+        assert resume_wait.wait(timeout=3.0)
+        return False, ''
+
+    monkeypatch.setattr(yt.subprocess, 'Popen', lambda cmd, **kw: wait_proc)
+    monkeypatch.setattr(yt, '_wait_for_pot_server', _blocking_wait)
+
+    wait_results = []
+    th2 = threading.Thread(
+        target=lambda: wait_results.append(
+            yt.ensure_pot_provider(
+                {'youtube_pot_provider': 'bgutil-deno', 'youtube_pot_server_url': 'http://127.0.0.1:4416'},
+                tools_dir=tools_dir,
+            )
+        )
+    )
+    th2.start()
+    assert in_wait.wait(timeout=3.0)
+    yt.reconcile_pot_provider_on_config_change({'youtube_pot_provider': 'none'}, tools_dir=tools_dir)
+    resume_wait.set()
+    th2.join(timeout=3.0)
+
+    assert len(wait_results) == 1
+    assert wait_results[0].available is False
+    wait_proc.terminate.assert_called()
+    assert yt._managed_processes == {}
+    assert yt._pot_init_backoff is None
+
+    # Scenario 3: Reconcile fires right inside subprocess.Popen before _managed_processes registration
+    post_popen_proc = MagicMock()
+    post_popen_proc.pid = 78002
+    post_popen_proc.poll.return_value = None
+
+    def _popen_raced(cmd, **kw):
+        yt.reconcile_pot_provider_on_config_change({'youtube_pot_provider': 'none'}, tools_dir=tools_dir)
+        return post_popen_proc
+
+    monkeypatch.setattr(yt.subprocess, 'Popen', _popen_raced)
+    raced_info = yt.ensure_pot_provider(
+        {'youtube_pot_provider': 'bgutil-deno', 'youtube_pot_server_url': 'http://127.0.0.1:4416'},
+        tools_dir=tools_dir,
+    )
+    assert raced_info.available is False
+    post_popen_proc.terminate.assert_called_once()
+    assert yt._managed_processes == {}
+    assert yt._pot_init_backoff is None
+
+    # Scenario 4: Reconcile fires during wait even if _wait_for_pot_server returned ready=True concurrently
+    wait_ready_proc = MagicMock()
+    wait_ready_proc.pid = 78003
+    wait_ready_proc.poll.return_value = None
+    monkeypatch.setattr(yt.subprocess, 'Popen', lambda cmd, **kw: wait_ready_proc)
+
+    def _wait_ready_raced(url, proc, timeout=20.0):
+        yt.reconcile_pot_provider_on_config_change({'youtube_pot_provider': 'none'}, tools_dir=tools_dir)
+        return True, '2.0.2'
+
+    monkeypatch.setattr(yt, '_wait_for_pot_server', _wait_ready_raced)
+    wait_ready_info = yt.ensure_pot_provider(
+        {'youtube_pot_provider': 'bgutil-deno', 'youtube_pot_server_url': 'http://127.0.0.1:4416'},
+        tools_dir=tools_dir,
+    )
+    assert wait_ready_info.available is False
+    wait_ready_proc.terminate.assert_called()
+    assert yt._managed_processes == {}
+    assert yt._pot_init_backoff is None

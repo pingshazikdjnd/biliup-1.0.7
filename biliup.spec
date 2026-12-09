@@ -11,11 +11,9 @@ _ejs_ret = collect_all('yt_dlp_ejs')
 datas += _ejs_ret[0]; binaries += _ejs_ret[1]; hiddenimports += _ejs_ret[2]
 datas += copy_metadata('yt-dlp')
 datas += copy_metadata('yt-dlp-ejs')
-try:
-    _pot_ret = collect_all('yt_dlp_plugins')
-    datas += _pot_ret[0]; binaries += _pot_ret[1]; hiddenimports += _pot_ret[2]
-except Exception as _exc:
-    print(f'[biliup.spec] WARNING: collect_all(\'yt_dlp_plugins\') failed: {_exc}')
+datas += copy_metadata('bgutil-ytdlp-pot-provider')
+_pot_ret = collect_all('yt_dlp_plugins')
+datas += _pot_ret[0]; binaries += _pot_ret[1]; hiddenimports += _pot_ret[2]
 # datas += copy_metadata('biliup')
 
 a = Analysis(

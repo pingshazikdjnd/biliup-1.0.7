@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import uuid
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +34,7 @@ DEFAULT_POT_SERVER_URL = 'http://127.0.0.1:4416'
 PYPI_YT_DLP_URL = 'https://pypi.org/pypi/yt-dlp/json'
 PYPI_EJS_URL_TEMPLATE = 'https://pypi.org/pypi/yt-dlp-ejs/{version}/json'
 PYPI_EJS_LATEST_URL = 'https://pypi.org/pypi/yt-dlp-ejs/json'
+DENO_LATEST_API = 'https://api.github.com/repos/denoland/deno/releases/latest'
 DENO_LATEST_DOWNLOAD_TEMPLATE = 'https://github.com/denoland/deno/releases/latest/download/{asset}'
 BGUTIL_RS_LATEST_API = 'https://api.github.com/repos/jim60105/bgutil-ytdlp-pot-provider-rs/releases/latest'
 BGUTIL_RS_LATEST_DOWNLOAD_TEMPLATE = (
@@ -49,31 +51,40 @@ _MIN_RUNTIME_VERSIONS: Dict[str, Tuple[int, ...]] = {
     'quickjs': (2023, 12, 9),
 }
 _DENO_DOWNLOAD_BACKOFF_SECONDS = 300.0
+_POT_INIT_BACKOFF_SECONDS = 300.0
 _EXCLUDED_BINARY_EXTENSIONS = (
     '.sha256', '.sha256sum', '.sig', '.asc', '.txt', '.md',
     '.so', '.dylib', '.dll', '.lib', '.a',
     '.deb', '.rpm', '.pkg', '.msi', '.apk',
 )
 
-_tools_lock = threading.RLock()
+# Global lock orders:
+# - yt-dlp override: _yt_dlp_download_lock -> _yt_dlp_update_lock -> _active_jobs_lock
+# - JS/POT runtime:  _pot_provider_lock -> _js_runtime_lock -> _managed_procs_lock
+_pot_provider_lock = threading.RLock()
+_js_runtime_lock = threading.RLock()
 _yt_dlp_download_lock = threading.Lock()
 _yt_dlp_update_lock = threading.RLock()
 _active_yt_dlp_jobs = 0
 _active_jobs_lock = threading.Lock()
 _managed_procs_lock = threading.Lock()
+_pot_config_epoch = 0
+_SYS_PATH_TARGET_UNSET = object()
 _pending_yt_dlp_reload = False
 _pending_override_swap: Optional[Tuple[Path, Path]] = None
 _pending_obsolete_cleanup: Optional[Path] = None
+_pending_sys_path_target: Any = _SYS_PATH_TARGET_UNSET
 _last_deferred_update_error: Optional[str] = None
 _PENDING_UPDATE_MARKER = 'pending_yt_dlp_update.json'
 _deno_download_backoff: Optional[Tuple[float, Tuple[Optional[str], Optional[str]], str]] = None
-_managed_processes: Dict[str, Tuple[str, subprocess.Popen]] = {}
+_pot_init_backoff: Optional[Tuple[float, Tuple[str, str, Optional[str], Optional[str], str], str]] = None
+_managed_processes: Dict[str, Tuple[Tuple[str, str, str], subprocess.Popen]] = {}
 _last_logged_signature: Optional[str] = None
 _active_override_path: Optional[str] = None
 _active_override_finder: Optional['_YtDlpOverrideFinder'] = None
 _cached_builtin_yt_dlp_version: Optional[str] = None
 _cached_builtin_ejs_version: Optional[str] = None
-_binary_version_cache: Dict[Tuple[str, int], str] = {}
+_binary_version_cache: Dict[Tuple[str, int, Tuple[str, ...]], str] = {}
 
 
 class _YtDlpOverrideFinder(importlib.abc.MetaPathFinder):
@@ -252,28 +263,57 @@ def _safe_extract_tar(tar_path: Path, target_dir: Path) -> None:
             tf.extractall(target_dir, members=members)
 
 
-def _atomic_replace_dir(staging_dir: Path, target_dir: Path) -> None:
+def _atomic_replace_dir(
+    staging_dir: Path,
+    target_dir: Path,
+    defer_cleanup: bool = False,
+) -> Optional[Path]:
     target_dir.parent.mkdir(parents=True, exist_ok=True)
-    backup_dir = target_dir.parent / f'.{target_dir.name}.bak-{int(time.time() * 1000)}'
+    backup_dir = target_dir.parent / f'.{target_dir.name}.bak-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}'
     moved_old = False
+    deferred_backup: Optional[Path] = None
     try:
         if target_dir.exists():
-            shutil.move(str(target_dir), str(backup_dir))
+            os.rename(str(target_dir), str(backup_dir))
             moved_old = True
-        shutil.move(str(staging_dir), str(target_dir))
+        os.rename(str(staging_dir), str(target_dir))
     except Exception:
         if moved_old and backup_dir.exists() and not target_dir.exists():
             try:
-                shutil.move(str(backup_dir), str(target_dir))
+                os.rename(str(backup_dir), str(target_dir))
             except Exception as restore_err:
                 logger.error(
                     f'[YouTube工具] 替换失败且回滚旧目录失败，已保留备份目录 {backup_dir} 以便手动恢复: {restore_err}'
                 )
         raise
-    finally:
-        # Only remove backup when target_dir is confirmed present; never delete the only remaining copy
-        if backup_dir.exists() and target_dir.exists():
-            shutil.rmtree(backup_dir, ignore_errors=True)
+    else:
+        # Only remove or defer backup on successful swap when backup and target both exist
+        if moved_old and backup_dir.exists() and target_dir.exists():
+            if defer_cleanup:
+                deferred_backup = backup_dir
+            else:
+                shutil.rmtree(backup_dir, ignore_errors=True)
+    return deferred_backup
+
+
+def _stage_dir_for_removal(path: Path, tag: str = 'trash') -> Optional[Path]:
+    """Rename a directory out of its active path so recursive deletion can happen outside locks."""
+    if not path.exists():
+        return None
+    trash_dir = path.parent / f'.{path.name}.{tag}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}'
+    os.rename(str(path), str(trash_dir))
+    return trash_dir
+
+
+def _cleanup_paths(paths: List[Path]) -> None:
+    for path in paths:
+        if path is None:
+            continue
+        try:
+            if path.exists():
+                shutil.rmtree(path, ignore_errors=True)
+        except Exception:
+            pass
 
 
 def _parse_sha256_text(text: str) -> Optional[str]:
@@ -286,22 +326,17 @@ def _fetch_sha256_checksum(
     proxy: Optional[str] = None,
     mirror: Optional[str] = None,
 ) -> Optional[str]:
-    """Fetch SHA256 digest from upstream GitHub first (tamper-resistant), falling back to mirror if needed."""
-    candidate_urls = [raw_checksum_url]
-    if mirror:
-        mirrored = _normalize_mirror_url(raw_checksum_url, mirror)
-        if mirrored != raw_checksum_url:
-            candidate_urls.append(mirrored)
-    for url in candidate_urls:
-        try:
-            with _build_requests_session(proxy) as session:
-                resp = session.get(url, timeout=20, allow_redirects=True)
-                if resp.status_code == 200:
-                    digest = _parse_sha256_text(resp.text)
-                    if digest:
-                        return digest
-        except Exception:
-            continue
+    """Fetch SHA256 digest strictly from official upstream URL (never via third-party mirrors)."""
+    _ = mirror
+    try:
+        with _build_requests_session(proxy) as session:
+            resp = session.get(raw_checksum_url, timeout=20, allow_redirects=True)
+            if resp.status_code == 200:
+                digest = _parse_sha256_text(resp.text)
+                if digest:
+                    return digest
+    except Exception:
+        pass
     return None
 
 
@@ -337,24 +372,37 @@ def _make_executable(path: Path) -> None:
         path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
+def _windows_creationflags() -> int:
+    return getattr(subprocess, 'CREATE_NO_WINDOW', 0) if platform.system() == 'Windows' else 0
+
+
+def _apply_proxy_env(env: Dict[str, str], proxy: Optional[str]) -> None:
+    if proxy:
+        for var in ('HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy'):
+            env[var] = proxy
+
+
 def _probe_binary_version(binary_path: str, args: Optional[List[str]] = None) -> str:
-    cache_key: Optional[Tuple[str, int]] = None
-    if args is None:
-        try:
-            cache_key = (binary_path, os.stat(binary_path).st_mtime_ns)
-            if cache_key in _binary_version_cache:
-                return _binary_version_cache[cache_key]
-        except OSError:
-            pass
-    cmd = [binary_path] + (args or ['--version'])
+    arg_tuple = tuple(args or ('--version',))
+    cache_key: Optional[Tuple[str, int, Tuple[str, ...]]] = None
+    try:
+        cache_key = (binary_path, os.stat(binary_path).st_mtime_ns, arg_tuple)
+        if cache_key in _binary_version_cache:
+            return _binary_version_cache[cache_key]
+    except OSError:
+        pass
+    cmd = [binary_path] + list(arg_tuple)
     try:
         completed = subprocess.run(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding='utf-8',
+            errors='replace',
             timeout=10,
             check=False,
+            creationflags=_windows_creationflags(),
         )
         if completed.returncode == 0:
             first_line = (completed.stdout or '').strip().splitlines()
@@ -405,22 +453,51 @@ def _get_yt_dlp_override_dir(tools_dir: Optional[Path] = None) -> Path:
     return get_tools_dir(tools_dir) / 'yt-dlp'
 
 
+def _get_builtin_search_paths(tools_dir: Optional[Path] = None) -> Tuple[str, List[str]]:
+    override_norm = os.path.normcase(str(_get_yt_dlp_override_dir(tools_dir).resolve()))
+    active_norm = os.path.normcase(_active_override_path) if _active_override_path else None
+    search_paths = [
+        p for p in sys.path
+        if os.path.normcase(os.path.abspath(p or '.')) != override_norm
+        and (active_norm is None or os.path.normcase(os.path.abspath(p or '.')) != active_norm)
+    ]
+    return override_norm, search_paths
+
+
+def _is_override_active_or_loaded(mod_name: str, override_norm: str) -> bool:
+    if (
+        _active_override_finder is not None
+        or _active_override_path is not None
+        or any(isinstance(f, _YtDlpOverrideFinder) for f in sys.meta_path)
+    ):
+        return True
+    mod = sys.modules.get(mod_name)
+    if mod is not None:
+        mod_file = getattr(mod, '__file__', None) or ''
+        if mod_file:
+            mod_norm = os.path.normcase(os.path.abspath(mod_file))
+            if mod_norm == override_norm or mod_norm.startswith(override_norm + os.sep):
+                return True
+    return False
+
+
 def get_builtin_yt_dlp_version(tools_dir: Optional[Path] = None) -> str:
     global _cached_builtin_yt_dlp_version
     if _cached_builtin_yt_dlp_version is not None:
         return _cached_builtin_yt_dlp_version
-    override_resolved = str(_get_yt_dlp_override_dir(tools_dir).resolve())
-    search_paths = [
-        p for p in sys.path
-        if os.path.abspath(p or '.') != override_resolved and p != _active_override_path
-    ]
+    override_norm, search_paths = _get_builtin_search_paths(tools_dir)
     for dist in importlib.metadata.distributions(path=search_paths):
         name = (dist.metadata.get('Name') or '').lower()
         if name == 'yt-dlp':
             _cached_builtin_yt_dlp_version = dist.version
             return _cached_builtin_yt_dlp_version
+    if _is_override_active_or_loaded('yt_dlp', override_norm):
+        return '0'
     try:
         import yt_dlp.version as yv
+        yv_file = getattr(yv, '__file__', None) or ''
+        if yv_file and os.path.normcase(os.path.abspath(yv_file)).startswith(override_norm + os.sep):
+            return '0'
         _cached_builtin_yt_dlp_version = getattr(yv, '__version__', '0')
         return _cached_builtin_yt_dlp_version
     except Exception:
@@ -431,18 +508,19 @@ def get_builtin_ejs_version(tools_dir: Optional[Path] = None) -> str:
     global _cached_builtin_ejs_version
     if _cached_builtin_ejs_version is not None:
         return _cached_builtin_ejs_version
-    override_resolved = str(_get_yt_dlp_override_dir(tools_dir).resolve())
-    search_paths = [
-        p for p in sys.path
-        if os.path.abspath(p or '.') != override_resolved and p != _active_override_path
-    ]
+    override_norm, search_paths = _get_builtin_search_paths(tools_dir)
     for dist in importlib.metadata.distributions(path=search_paths):
         name = (dist.metadata.get('Name') or '').lower()
         if name == 'yt-dlp-ejs':
             _cached_builtin_ejs_version = dist.version
             return _cached_builtin_ejs_version
+    if _is_override_active_or_loaded('yt_dlp_ejs', override_norm):
+        return ''
     try:
         import yt_dlp_ejs
+        ejs_file = getattr(yt_dlp_ejs, '__file__', None) or ''
+        if ejs_file and os.path.normcase(os.path.abspath(ejs_file)).startswith(override_norm + os.sep):
+            return ''
         _cached_builtin_ejs_version = getattr(yt_dlp_ejs, '__version__', getattr(yt_dlp_ejs, 'version', ''))
         return _cached_builtin_ejs_version
     except Exception:
@@ -465,9 +543,30 @@ def _set_override_sys_path(override_dir: Optional[Path]) -> bool:
     new_resolved = str(override_dir.resolve()) if override_dir is not None else None
     changed = new_resolved != _active_override_path
 
-    if _active_override_finder is not None:
-        sys.meta_path[:] = [f for f in sys.meta_path if f is not _active_override_finder]
-        _active_override_finder = None
+    has_stray_finder = any(
+        isinstance(f, _YtDlpOverrideFinder) and f is not _active_override_finder
+        for f in sys.meta_path
+    )
+    if (
+        not changed
+        and not has_stray_finder
+        and (
+            (new_resolved is None and _active_override_finder is None)
+            or (
+                new_resolved is not None
+                and _active_override_finder is not None
+                and _active_override_finder in sys.meta_path
+                and sys.path[:1] == [new_resolved]
+            )
+        )
+    ):
+        return False
+
+    sys.meta_path[:] = [
+        f for f in sys.meta_path
+        if f is not _active_override_finder and not isinstance(f, _YtDlpOverrideFinder)
+    ]
+    _active_override_finder = None
     if _active_override_path:
         sys.path[:] = [p for p in sys.path if p != _active_override_path]
         _active_override_path = None
@@ -551,11 +650,96 @@ def _read_valid_staged_override(override_dir: Path, staging_dir: Path) -> Option
     return manifest
 
 
-def _recover_persisted_pending_update_locked(tools_dir: Optional[Path] = None) -> None:
+def _has_pending_override_ops_locked() -> bool:
+    return bool(
+        _pending_yt_dlp_reload
+        or _pending_override_swap is not None
+        or _pending_obsolete_cleanup is not None
+        or _pending_sys_path_target is not _SYS_PATH_TARGET_UNSET
+    )
+
+
+def _has_higher_pending_swap_locked(override_dir: Path, builtin_ver: str) -> bool:
+    if _pending_override_swap is None:
+        return False
+    staging_dir, target_dir = _pending_override_swap
+    try:
+        same_target = target_dir.resolve() == override_dir.resolve()
+    except OSError:
+        same_target = target_dir == override_dir
+    if not same_target:
+        return False
+    pending_manifest = _read_valid_staged_override(override_dir, staging_dir)
+    if not pending_manifest:
+        return False
+    staged_ver = str(pending_manifest.get('yt_dlp_version') or '0')
+    return _parse_version_tuple(staged_ver) > _parse_version_tuple(builtin_ver)
+
+
+def _cleanup_or_defer_obsolete_override_locked(
+    override_dir: Path,
+    builtin_ver: str,
+    override_ver: Optional[str],
+    had_yt_dlp_loaded: bool,
+    deferred_deletes: Optional[List[Path]] = None,
+) -> None:
+    """Clean or defer obsolete override_dir while protecting higher-version staged swaps; requires _active_jobs_lock."""
+    global _pending_override_swap, _pending_obsolete_cleanup, _pending_sys_path_target, _pending_yt_dlp_reload
+    deletes = deferred_deletes if deferred_deletes is not None else []
+    if _has_higher_pending_swap_locked(override_dir, builtin_ver):
+        _pending_sys_path_target = _SYS_PATH_TARGET_UNSET
+        logger.debug(
+            f'[YouTube工具] 检测到待生效的新版 yt-dlp 暂存更新，保留 {override_dir} 等待任务结束后直接替换'
+        )
+        return
+
+    if _active_yt_dlp_jobs > 0:
+        if _pending_override_swap is not None:
+            deletes.append(_pending_override_swap[0])
+        _pending_override_swap = None
+        _clear_pending_update_marker(override_dir)
+        _pending_obsolete_cleanup = override_dir
+        _pending_sys_path_target = _SYS_PATH_TARGET_UNSET
+        _pending_yt_dlp_reload = True
+        if override_ver is not None:
+            logger.info(
+                f'[YouTube工具] 检测到内置 yt-dlp ({builtin_ver}) 已高于或等于本地缓存版 '
+                f'({override_ver})，将在活跃任务结束后切回内置版本并清理旧缓存 {override_dir}'
+            )
+    else:
+        if _pending_override_swap is not None:
+            deletes.append(_pending_override_swap[0])
+        _pending_override_swap = None
+        _pending_obsolete_cleanup = None
+        _pending_sys_path_target = _SYS_PATH_TARGET_UNSET
+        _clear_pending_update_marker(override_dir)
+        changed = _set_override_sys_path(None)
+        has_loaded_mods = had_yt_dlp_loaded or 'yt_dlp' in sys.modules or 'yt_dlp_ejs' in sys.modules
+        if (changed and has_loaded_mods) or _pending_yt_dlp_reload:
+            _evict_yt_dlp_modules_locked()
+        _pending_yt_dlp_reload = False
+        try:
+            trashed = _stage_dir_for_removal(override_dir, 'obsolete')
+            if trashed is not None:
+                deletes.append(trashed)
+            if override_ver is not None:
+                logger.info(
+                    f'[YouTube工具] 检测到内置 yt-dlp ({builtin_ver}) 已高于或等于本地缓存版 '
+                    f'({override_ver})，已自动切回内置版本并清理旧缓存目录 {override_dir}'
+                )
+        except Exception as exc:
+            logger.warning(f'[YouTube工具] 清理旧版 yt-dlp 缓存目录失败: {exc}')
+
+
+def _recover_persisted_pending_update_locked(
+    tools_dir: Optional[Path] = None,
+    deferred_deletes: Optional[List[Path]] = None,
+) -> None:
     """Promote a persisted staged yt-dlp update after restart when idle; requires _yt_dlp_update_lock & _active_jobs_lock."""
     global _last_deferred_update_error
     if _active_yt_dlp_jobs > 0 or _pending_override_swap is not None:
         return
+    deletes = deferred_deletes if deferred_deletes is not None else []
     override_dir = _get_yt_dlp_override_dir(tools_dir)
     marker_path = _get_pending_update_marker_path(override_dir)
     if not marker_path.is_file():
@@ -568,12 +752,13 @@ def _recover_persisted_pending_update_locked(tools_dir: Optional[Path] = None) -
     staging_dir = override_dir.parent / staging_name
     staged_manifest = _read_valid_staged_override(override_dir, staging_dir)
     if not staged_manifest:
-        shutil.rmtree(staging_dir, ignore_errors=True)
+        deletes.append(staging_dir)
         _clear_pending_update_marker(override_dir)
         return
 
     staged_ver = str(staged_manifest.get('yt_dlp_version') or '0')
     builtin_ver = get_builtin_yt_dlp_version(tools_dir)
+    get_builtin_ejs_version(tools_dir)
     installed_manifest = get_override_yt_dlp_info(tools_dir)
     installed_ver = str((installed_manifest or {}).get('yt_dlp_version') or '0')
     current_max_ver = (
@@ -583,7 +768,9 @@ def _recover_persisted_pending_update_locked(tools_dir: Optional[Path] = None) -
     )
     if _parse_version_tuple(staged_ver) > _parse_version_tuple(current_max_ver):
         try:
-            _atomic_replace_dir(staging_dir, override_dir)
+            backup_dir = _atomic_replace_dir(staging_dir, override_dir, defer_cleanup=True)
+            if backup_dir is not None:
+                deletes.append(backup_dir)
             _set_override_sys_path(override_dir)
             _evict_yt_dlp_modules_locked()
             _last_deferred_update_error = None
@@ -593,26 +780,32 @@ def _recover_persisted_pending_update_locked(tools_dir: Optional[Path] = None) -
         except Exception as exc:
             _last_deferred_update_error = str(exc)
             logger.exception(f'[YouTube工具] 启动恢复暂存 yt-dlp 更新失败，已保留原版本: {exc}')
-            shutil.rmtree(staging_dir, ignore_errors=True)
+            deletes.append(staging_dir)
     else:
-        shutil.rmtree(staging_dir, ignore_errors=True)
+        deletes.append(staging_dir)
     _clear_pending_update_marker(override_dir)
 
 
-def _apply_pending_override_ops_locked() -> bool:
+def _apply_pending_override_ops_locked(deferred_deletes: Optional[List[Path]] = None) -> bool:
     """Must be called with _active_jobs_lock held while _active_yt_dlp_jobs == 0. Never raises into caller jobs."""
-    global _pending_yt_dlp_reload, _pending_override_swap, _pending_obsolete_cleanup, _last_deferred_update_error
+    global _pending_yt_dlp_reload, _pending_override_swap, _pending_obsolete_cleanup
+    global _pending_sys_path_target, _last_deferred_update_error
     did_work = False
+    deletes = deferred_deletes if deferred_deletes is not None else []
 
     if _pending_override_swap is not None:
         staging_dir, override_dir = _pending_override_swap
         _pending_override_swap = None
         _pending_obsolete_cleanup = None
+        _pending_sys_path_target = _SYS_PATH_TARGET_UNSET
         if staging_dir.exists():
             try:
-                _atomic_replace_dir(staging_dir, override_dir)
+                backup_dir = _atomic_replace_dir(staging_dir, override_dir, defer_cleanup=True)
+                if backup_dir is not None:
+                    deletes.append(backup_dir)
                 _set_override_sys_path(override_dir)
                 _evict_yt_dlp_modules_locked()
+                _pending_yt_dlp_reload = False
                 _last_deferred_update_error = None
                 did_work = True
             except Exception as exc:
@@ -620,19 +813,31 @@ def _apply_pending_override_ops_locked() -> bool:
                 logger.exception(
                     f'[YouTube工具] 延迟应用 yt-dlp 更新失败，已保留原版本并清理暂存目录: {exc}'
                 )
-                shutil.rmtree(staging_dir, ignore_errors=True)
+                deletes.append(staging_dir)
         _clear_pending_update_marker(override_dir)
     elif _pending_obsolete_cleanup is not None:
         obsolete_dir = _pending_obsolete_cleanup
         _pending_obsolete_cleanup = None
+        _pending_sys_path_target = _SYS_PATH_TARGET_UNSET
         try:
             _set_override_sys_path(None)
             _evict_yt_dlp_modules_locked()
-            shutil.rmtree(obsolete_dir, ignore_errors=True)
+            _pending_yt_dlp_reload = False
+            trashed = _stage_dir_for_removal(obsolete_dir, 'obsolete')
+            if trashed is not None:
+                deletes.append(trashed)
             _clear_pending_update_marker(obsolete_dir)
             did_work = True
         except Exception as exc:
             logger.warning(f'[YouTube工具] 延迟清理旧版 yt-dlp 缓存失败: {exc}')
+    elif _pending_sys_path_target is not _SYS_PATH_TARGET_UNSET:
+        target = _pending_sys_path_target
+        _pending_sys_path_target = _SYS_PATH_TARGET_UNSET
+        changed = _set_override_sys_path(target)
+        if changed or _pending_yt_dlp_reload:
+            _evict_yt_dlp_modules_locked()
+        _pending_yt_dlp_reload = False
+        did_work = True
 
     if _pending_yt_dlp_reload:
         _evict_yt_dlp_modules_locked()
@@ -649,89 +854,111 @@ def has_active_yt_dlp_jobs() -> bool:
 
 def _reload_yt_dlp_modules_if_idle() -> bool:
     global _pending_yt_dlp_reload
-    with _active_jobs_lock:
-        if _active_yt_dlp_jobs > 0:
-            _pending_yt_dlp_reload = True
-            return False
-        _apply_pending_override_ops_locked()
-        _evict_yt_dlp_modules_locked()
-        _pending_yt_dlp_reload = False
-        return True
+    deferred_deletes: List[Path] = []
+    try:
+        with _active_jobs_lock:
+            if _active_yt_dlp_jobs > 0:
+                _pending_yt_dlp_reload = True
+                return False
+            _apply_pending_override_ops_locked(deferred_deletes)
+            _evict_yt_dlp_modules_locked()
+            _pending_yt_dlp_reload = False
+            return True
+    finally:
+        _cleanup_paths(deferred_deletes)
 
 
 def _flush_pending_reload_if_idle() -> bool:
-    with _active_jobs_lock:
-        if _active_yt_dlp_jobs > 0:
-            return False
-        if not (_pending_yt_dlp_reload or _pending_override_swap or _pending_obsolete_cleanup):
-            return False
-        return _apply_pending_override_ops_locked()
+    deferred_deletes: List[Path] = []
+    try:
+        with _active_jobs_lock:
+            if _active_yt_dlp_jobs > 0 or not _has_pending_override_ops_locked():
+                return False
+            return _apply_pending_override_ops_locked(deferred_deletes)
+    finally:
+        _cleanup_paths(deferred_deletes)
 
 
 def activate_yt_dlp_override(tools_dir: Optional[Path] = None) -> Dict[str, Any]:
     """Compare builtin vs override yt-dlp version; always prefer newer and clean obsolete overrides."""
-    global _pending_obsolete_cleanup, _pending_override_swap
+    global _pending_obsolete_cleanup, _pending_sys_path_target, _pending_yt_dlp_reload
     with _yt_dlp_update_lock:
-        with _active_jobs_lock:
-            _recover_persisted_pending_update_locked(tools_dir)
-        override_dir = _get_yt_dlp_override_dir(tools_dir)
-        had_yt_dlp_loaded = 'yt_dlp' in sys.modules
-        builtin_ver = get_builtin_yt_dlp_version(tools_dir)
-        builtin_ejs_ver = get_builtin_ejs_version(tools_dir)
-        manifest = get_override_yt_dlp_info(tools_dir)
+        deferred_deletes: List[Path] = []
+        try:
+            with _active_jobs_lock:
+                if _active_yt_dlp_jobs == 0 and _has_pending_override_ops_locked():
+                    _apply_pending_override_ops_locked(deferred_deletes)
+                _recover_persisted_pending_update_locked(tools_dir, deferred_deletes)
+                override_dir = _get_yt_dlp_override_dir(tools_dir)
+                had_yt_dlp_loaded = 'yt_dlp' in sys.modules or 'yt_dlp_ejs' in sys.modules
+                builtin_ver = get_builtin_yt_dlp_version(tools_dir)
+                builtin_ejs_ver = get_builtin_ejs_version(tools_dir)
+                manifest = get_override_yt_dlp_info(tools_dir)
 
-        if manifest:
-            override_ver = str(manifest.get('yt_dlp_version', '0'))
-            override_ejs_ver = str(manifest.get('yt_dlp_ejs_version', ''))
-            if _parse_version_tuple(override_ver) > _parse_version_tuple(builtin_ver):
-                changed = _set_override_sys_path(override_dir)
-                if changed and (had_yt_dlp_loaded or 'yt_dlp' in sys.modules or 'yt_dlp_ejs' in sys.modules):
-                    _reload_yt_dlp_modules_if_idle()
+                if manifest:
+                    override_ver = str(manifest.get('yt_dlp_version', '0'))
+                    override_ejs_ver = str(manifest.get('yt_dlp_ejs_version', ''))
+                    if _parse_version_tuple(override_ver) > _parse_version_tuple(builtin_ver):
+                        _pending_obsolete_cleanup = None
+                        target_resolved = str(override_dir.resolve())
+                        if _active_yt_dlp_jobs > 0:
+                            if target_resolved != _active_override_path:
+                                _pending_sys_path_target = override_dir
+                                _pending_yt_dlp_reload = True
+                            elif _pending_sys_path_target is not _SYS_PATH_TARGET_UNSET:
+                                _pending_sys_path_target = _SYS_PATH_TARGET_UNSET
+                        else:
+                            _pending_sys_path_target = _SYS_PATH_TARGET_UNSET
+                            changed = _set_override_sys_path(override_dir)
+                            has_loaded_mods = (
+                                had_yt_dlp_loaded or 'yt_dlp' in sys.modules or 'yt_dlp_ejs' in sys.modules
+                            )
+                            if (changed and has_loaded_mods) or _pending_yt_dlp_reload:
+                                _evict_yt_dlp_modules_locked()
+                            _pending_yt_dlp_reload = False
+                        return {
+                            'source': 'override',
+                            'current_version': override_ver,
+                            'current_ejs_version': override_ejs_ver,
+                            'builtin_version': builtin_ver,
+                            'builtin_ejs_version': builtin_ejs_ver,
+                            'override_dir': str(override_dir),
+                        }
+                    # Builtin release is newer than or equal to local override -> switch back & clean up safely when idle
+                    _cleanup_or_defer_obsolete_override_locked(
+                        override_dir,
+                        builtin_ver,
+                        override_ver,
+                        had_yt_dlp_loaded,
+                        deferred_deletes,
+                    )
+                else:
+                    if _active_yt_dlp_jobs > 0:
+                        if _active_override_path is not None:
+                            _pending_sys_path_target = None
+                            _pending_yt_dlp_reload = True
+                        elif _pending_sys_path_target is not _SYS_PATH_TARGET_UNSET:
+                            _pending_sys_path_target = _SYS_PATH_TARGET_UNSET
+                    else:
+                        _pending_sys_path_target = _SYS_PATH_TARGET_UNSET
+                        changed = _set_override_sys_path(None)
+                        has_loaded_mods = (
+                            had_yt_dlp_loaded or 'yt_dlp' in sys.modules or 'yt_dlp_ejs' in sys.modules
+                        )
+                        if (changed and has_loaded_mods) or _pending_yt_dlp_reload:
+                            _evict_yt_dlp_modules_locked()
+                        _pending_yt_dlp_reload = False
+
                 return {
-                    'source': 'override',
-                    'current_version': override_ver,
-                    'current_ejs_version': override_ejs_ver,
+                    'source': 'builtin',
+                    'current_version': builtin_ver,
+                    'current_ejs_version': builtin_ejs_ver,
                     'builtin_version': builtin_ver,
                     'builtin_ejs_version': builtin_ejs_ver,
                     'override_dir': str(override_dir),
                 }
-            # Builtin release is newer than or equal to local override -> switch back & clean up safely when idle
-            with _active_jobs_lock:
-                if _active_yt_dlp_jobs > 0:
-                    if _pending_override_swap is not None and _pending_override_swap[0].exists():
-                        shutil.rmtree(_pending_override_swap[0], ignore_errors=True)
-                    _pending_override_swap = None
-                    _clear_pending_update_marker(override_dir)
-                    _pending_obsolete_cleanup = override_dir
-                    logger.info(
-                        f'[YouTube工具] 检测到内置 yt-dlp ({builtin_ver}) 已高于或等于本地缓存版 '
-                        f'({override_ver})，将在活跃任务结束后切回内置版本并清理旧缓存 {override_dir}'
-                    )
-                else:
-                    changed = _set_override_sys_path(None)
-                    if changed and ('yt_dlp' in sys.modules or 'yt_dlp_ejs' in sys.modules):
-                        _evict_yt_dlp_modules_locked()
-                    try:
-                        shutil.rmtree(override_dir, ignore_errors=True)
-                        logger.info(
-                            f'[YouTube工具] 检测到内置 yt-dlp ({builtin_ver}) 已高于或等于本地缓存版 '
-                            f'({override_ver})，已自动切回内置版本并清理旧缓存目录 {override_dir}'
-                        )
-                    except Exception as exc:
-                        logger.warning(f'[YouTube工具] 清理旧版 yt-dlp 缓存目录失败: {exc}')
-        else:
-            changed = _set_override_sys_path(None)
-            if changed and ('yt_dlp' in sys.modules or 'yt_dlp_ejs' in sys.modules):
-                _reload_yt_dlp_modules_if_idle()
-
-        return {
-            'source': 'builtin',
-            'current_version': builtin_ver,
-            'current_ejs_version': builtin_ejs_ver,
-            'builtin_version': builtin_ver,
-            'builtin_ejs_version': builtin_ejs_ver,
-            'override_dir': str(override_dir),
-        }
+        finally:
+            _cleanup_paths(deferred_deletes)
 
 
 def get_yt_dlp(tools_dir: Optional[Path] = None):
@@ -745,17 +972,23 @@ def get_yt_dlp(tools_dir: Optional[Path] = None):
 @contextlib.contextmanager
 def track_yt_dlp_job():
     global _active_yt_dlp_jobs
+    entry_deletes: List[Path] = []
     with _active_jobs_lock:
-        if _active_yt_dlp_jobs == 0 and (_pending_yt_dlp_reload or _pending_override_swap or _pending_obsolete_cleanup):
-            _apply_pending_override_ops_locked()
+        if _active_yt_dlp_jobs == 0 and _has_pending_override_ops_locked():
+            _apply_pending_override_ops_locked(entry_deletes)
         _active_yt_dlp_jobs += 1
     try:
+        _cleanup_paths(entry_deletes)
         yield
     finally:
-        with _active_jobs_lock:
-            _active_yt_dlp_jobs = max(0, _active_yt_dlp_jobs - 1)
-            if _active_yt_dlp_jobs == 0 and (_pending_yt_dlp_reload or _pending_override_swap or _pending_obsolete_cleanup):
-                _apply_pending_override_ops_locked()
+        exit_deletes: List[Path] = []
+        try:
+            with _active_jobs_lock:
+                _active_yt_dlp_jobs = max(0, _active_yt_dlp_jobs - 1)
+                if _active_yt_dlp_jobs == 0 and _has_pending_override_ops_locked():
+                    _apply_pending_override_ops_locked(exit_deletes)
+        finally:
+            _cleanup_paths(exit_deletes)
 
 
 def _extract_ejs_pin_from_requires(requires_dist: Optional[List[str]]) -> Optional[str]:
@@ -816,7 +1049,8 @@ def update_yt_dlp(
     cfg: Optional[Dict[str, Any]] = None,
     tools_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    global _pending_override_swap, _pending_yt_dlp_reload, _pending_obsolete_cleanup, _last_deferred_update_error
+    global _pending_override_swap, _pending_yt_dlp_reload, _pending_obsolete_cleanup
+    global _pending_sys_path_target, _last_deferred_update_error
     with _yt_dlp_download_lock:
         proxy = _get_effective_proxy(cfg)
         override_dir = _get_yt_dlp_override_dir(tools_dir)
@@ -835,17 +1069,26 @@ def update_yt_dlp(
             if _parse_version_tuple(latest_version) <= _parse_version_tuple(state['current_version']):
                 # Keep newer local override intact even if PyPI yanked/reverted a release
                 if state['source'] == 'builtin' and override_dir.exists():
+                    deferred_deletes: List[Path] = []
                     with _yt_dlp_update_lock:
-                        with _active_jobs_lock:
-                            if _active_yt_dlp_jobs > 0:
-                                if _pending_override_swap is not None and _pending_override_swap[0].exists():
-                                    shutil.rmtree(_pending_override_swap[0], ignore_errors=True)
-                                _pending_override_swap = None
-                                _pending_obsolete_cleanup = override_dir
-                            else:
-                                _set_override_sys_path(None)
-                                _evict_yt_dlp_modules_locked()
-                                shutil.rmtree(override_dir, ignore_errors=True)
+                        try:
+                            with _active_jobs_lock:
+                                builtin_ver = get_builtin_yt_dlp_version(tools_dir)
+                                current_manifest = get_override_yt_dlp_info(tools_dir)
+                                current_override_ver = str((current_manifest or {}).get('yt_dlp_version') or '0')
+                                if not (
+                                    current_manifest
+                                    and _parse_version_tuple(current_override_ver) > _parse_version_tuple(builtin_ver)
+                                ):
+                                    _cleanup_or_defer_obsolete_override_locked(
+                                        override_dir,
+                                        builtin_ver,
+                                        None,
+                                        'yt_dlp' in sys.modules or 'yt_dlp_ejs' in sys.modules,
+                                        deferred_deletes,
+                                    )
+                        finally:
+                            _cleanup_paths(deferred_deletes)
                 label = '内置' if state['source'] == 'builtin' else '当前本地更新版'
                 return {
                     'updated': False,
@@ -905,61 +1148,68 @@ def update_yt_dlp(
                 },
             )
             with _yt_dlp_update_lock:
-                with _active_jobs_lock:
-                    # Recheck against current builtin, installed override, and any pending staged version to prevent downgrades
-                    eff_ver = get_builtin_yt_dlp_version(tools_dir)
-                    eff_ejs = get_builtin_ejs_version(tools_dir)
-                    eff_source = 'builtin'
-                    installed_manifest = get_override_yt_dlp_info(tools_dir)
-                    if installed_manifest:
-                        inst_ver = str(installed_manifest.get('yt_dlp_version') or '0')
-                        if _parse_version_tuple(inst_ver) > _parse_version_tuple(eff_ver):
-                            eff_ver = inst_ver
-                            eff_ejs = str(installed_manifest.get('yt_dlp_ejs_version') or '')
-                            eff_source = 'override'
-                    if _pending_override_swap is not None and _pending_override_swap[1] == override_dir:
-                        pending_manifest = _read_valid_staged_override(override_dir, _pending_override_swap[0])
-                        if pending_manifest:
-                            pend_ver = str(pending_manifest.get('yt_dlp_version') or '0')
-                            if _parse_version_tuple(pend_ver) > _parse_version_tuple(eff_ver):
-                                eff_ver = pend_ver
-                                eff_ejs = str(pending_manifest.get('yt_dlp_ejs_version') or '')
+                deferred_deletes: List[Path] = []
+                try:
+                    with _active_jobs_lock:
+                        # Recheck against current builtin, installed override, and any pending staged version to prevent downgrades
+                        eff_ver = get_builtin_yt_dlp_version(tools_dir)
+                        eff_ejs = get_builtin_ejs_version(tools_dir)
+                        eff_source = 'builtin'
+                        installed_manifest = get_override_yt_dlp_info(tools_dir)
+                        if installed_manifest:
+                            inst_ver = str(installed_manifest.get('yt_dlp_version') or '0')
+                            if _parse_version_tuple(inst_ver) > _parse_version_tuple(eff_ver):
+                                eff_ver = inst_ver
+                                eff_ejs = str(installed_manifest.get('yt_dlp_ejs_version') or '')
                                 eff_source = 'override'
+                        if _pending_override_swap is not None and _pending_override_swap[1] == override_dir:
+                            pending_manifest = _read_valid_staged_override(override_dir, _pending_override_swap[0])
+                            if pending_manifest:
+                                pend_ver = str(pending_manifest.get('yt_dlp_version') or '0')
+                                if _parse_version_tuple(pend_ver) > _parse_version_tuple(eff_ver):
+                                    eff_ver = pend_ver
+                                    eff_ejs = str(pending_manifest.get('yt_dlp_ejs_version') or '')
+                                    eff_source = 'override'
 
-                    if _parse_version_tuple(latest_version) <= _parse_version_tuple(eff_ver):
-                        shutil.rmtree(staging_dir, ignore_errors=True)
-                        label = '内置' if eff_source == 'builtin' else '当前本地更新版'
-                        return {
-                            'updated': False,
-                            'reloaded': False,
-                            'current_version': eff_ver,
-                            'current_ejs_version': eff_ejs,
-                            'latest_version': latest_version,
-                            'source': eff_source,
-                            'override_dir': str(override_dir),
-                            'message': f'{label} yt-dlp ({eff_ver}) 已是最新或更高版本，无需重复下载。',
-                        }
+                        if _parse_version_tuple(latest_version) <= _parse_version_tuple(eff_ver):
+                            deferred_deletes.append(staging_dir)
+                            label = '内置' if eff_source == 'builtin' else '当前本地更新版'
+                            return {
+                                'updated': False,
+                                'reloaded': False,
+                                'current_version': eff_ver,
+                                'current_ejs_version': eff_ejs,
+                                'latest_version': latest_version,
+                                'source': eff_source,
+                                'override_dir': str(override_dir),
+                                'message': f'{label} yt-dlp ({eff_ver}) 已是最新或更高版本，无需重复下载。',
+                            }
 
-                    _pending_obsolete_cleanup = None
-                    if _active_yt_dlp_jobs > 0:
-                        _write_pending_update_marker(override_dir, staging_dir, latest_version, ejs_version)
-                        if _pending_override_swap is not None and _pending_override_swap[0].exists():
-                            shutil.rmtree(_pending_override_swap[0], ignore_errors=True)
-                        _pending_override_swap = (staging_dir, override_dir)
-                        _pending_yt_dlp_reload = True
-                        _last_deferred_update_error = None
-                        reloaded = False
-                    else:
-                        if _pending_override_swap is not None and _pending_override_swap[0].exists():
-                            shutil.rmtree(_pending_override_swap[0], ignore_errors=True)
-                        _pending_override_swap = None
-                        _clear_pending_update_marker(override_dir)
-                        _atomic_replace_dir(staging_dir, override_dir)
-                        _set_override_sys_path(override_dir)
-                        _evict_yt_dlp_modules_locked()
-                        _pending_yt_dlp_reload = False
-                        _last_deferred_update_error = None
-                        reloaded = True
+                        _pending_obsolete_cleanup = None
+                        _pending_sys_path_target = _SYS_PATH_TARGET_UNSET
+                        if _active_yt_dlp_jobs > 0:
+                            _write_pending_update_marker(override_dir, staging_dir, latest_version, ejs_version)
+                            if _pending_override_swap is not None:
+                                deferred_deletes.append(_pending_override_swap[0])
+                            _pending_override_swap = (staging_dir, override_dir)
+                            _pending_yt_dlp_reload = True
+                            _last_deferred_update_error = None
+                            reloaded = False
+                        else:
+                            if _pending_override_swap is not None:
+                                deferred_deletes.append(_pending_override_swap[0])
+                            _pending_override_swap = None
+                            _clear_pending_update_marker(override_dir)
+                            backup_dir = _atomic_replace_dir(staging_dir, override_dir, defer_cleanup=True)
+                            if backup_dir is not None:
+                                deferred_deletes.append(backup_dir)
+                            _set_override_sys_path(override_dir)
+                            _evict_yt_dlp_modules_locked()
+                            _pending_yt_dlp_reload = False
+                            _last_deferred_update_error = None
+                            reloaded = True
+                finally:
+                    _cleanup_paths(deferred_deletes)
         except Exception:
             shutil.rmtree(staging_dir, ignore_errors=True)
             raise
@@ -1099,17 +1349,39 @@ def _ensure_managed_deno(cfg: Optional[Dict[str, Any]] = None, tools_dir: Option
 
     asset = _sanitize_filename(_get_deno_release_asset())
     raw_url = DENO_LATEST_DOWNLOAD_TEMPLATE.format(asset=asset)
-    download_url = _normalize_mirror_url(raw_url, mirror)
     checksum_url = f'{raw_url}.sha256sum'
+    expected_sha256: Optional[str] = None
+    try:
+        with _build_requests_session(proxy) as session:
+            api_resp = session.get(DENO_LATEST_API, timeout=20)
+            if api_resp.status_code == 200:
+                rel = api_resp.json()
+                for item in (rel.get('assets') or []):
+                    item_name = str(item.get('name') or '')
+                    if item_name == asset:
+                        digest_raw = str(item.get('digest') or '')
+                        if digest_raw.lower().startswith('sha256:'):
+                            expected_sha256 = _parse_sha256_text(digest_raw.split(':', 1)[1])
+                        api_dl_url = str(item.get('browser_download_url') or '')
+                        if api_dl_url.startswith('https://github.com/'):
+                            raw_url = api_dl_url
+                    elif item_name in (f'{asset}.sha256sum', f'{asset}.sha256'):
+                        cs_url = str(item.get('browser_download_url') or '')
+                        if cs_url.startswith('https://github.com/'):
+                            checksum_url = cs_url
+    except Exception as exc:
+        logger.debug(f'[YouTube工具] 查询 Deno Release API 失败，回退官方校验文件: {exc}')
 
     deno_dir.parent.mkdir(parents=True, exist_ok=True)
     staging_dir = Path(tempfile.mkdtemp(prefix='.deno-staging-', dir=str(deno_dir.parent)))
     dl_dir = Path(tempfile.mkdtemp(prefix='.deno-dl-', dir=str(deno_dir.parent)))
     try:
         logger.info(f'[YouTube工具] 未检测到系统 deno，正在下载 Deno ({asset}) 至 {deno_dir} ...')
-        expected_sha256 = _fetch_sha256_checksum(checksum_url, proxy=proxy, mirror=mirror)
+        if not expected_sha256:
+            expected_sha256 = _fetch_sha256_checksum(checksum_url, proxy=proxy)
         if not expected_sha256:
             raise RuntimeError(f'无法获取 Deno 官方 SHA256 校验文件 ({asset}.sha256sum)，已中止下载以保证完整性')
+        download_url = _normalize_mirror_url(raw_url, mirror)
         zip_path = _download_file(
             download_url,
             dl_dir / asset,
@@ -1137,6 +1409,8 @@ def _ensure_managed_deno(cfg: Optional[Dict[str, Any]] = None, tools_dir: Option
                 'downloaded_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
             },
         )
+        if deno_dir.exists():
+            _stop_managed_processes(provider_filter='bgutil-deno')
         _atomic_replace_dir(staging_dir, deno_dir)
         _deno_download_backoff = None
     except Exception as exc:
@@ -1178,7 +1452,7 @@ def ensure_js_runtime(
         else:
             logger.warning(f'[YouTube工具] 自定义 JS 运行时路径不存在: {custom_path}，将回退到自动检测')
 
-    with _tools_lock:
+    with _js_runtime_lock:
         if mode == 'node':
             for candidate in ('node', 'bun'):
                 found = _find_system_binary(candidate)
@@ -1310,11 +1584,25 @@ def _terminate_proc(proc: subprocess.Popen) -> None:
         pass
 
 
-def _stop_managed_processes(keep_provider: Optional[str] = None, keep_url: Optional[str] = None) -> None:
+def _stop_managed_processes(
+    keep_provider: Optional[str] = None,
+    keep_url: Optional[str] = None,
+    keep_proxy: Optional[str] = None,
+    keep_runtime_path: Optional[str] = None,
+    provider_filter: Optional[str] = None,
+) -> None:
+    """Stop managed PO Token processes; only acquires _managed_procs_lock."""
     to_stop: List[subprocess.Popen] = []
+    keep_key = (
+        (keep_url, keep_proxy or '', keep_runtime_path or '')
+        if keep_provider is not None
+        else None
+    )
     with _managed_procs_lock:
-        for key, (url, proc) in list(_managed_processes.items()):
-            if keep_provider is not None and key == keep_provider and url == keep_url and proc.poll() is None:
+        for key, (proc_key, proc) in list(_managed_processes.items()):
+            if provider_filter is not None and key != provider_filter:
+                continue
+            if keep_key is not None and key == keep_provider and proc_key == keep_key and proc.poll() is None:
                 continue
             _managed_processes.pop(key, None)
             to_stop.append(proc)
@@ -1329,26 +1617,90 @@ def _cleanup_managed_processes() -> None:
 atexit.register(_cleanup_managed_processes)
 
 
+def _get_bgutil_plugin_version() -> str:
+    try:
+        ver = importlib.metadata.version('bgutil-ytdlp-pot-provider')
+        if ver and str(ver).strip():
+            return str(ver).strip()
+    except Exception:
+        pass
+    try:
+        mod = sys.modules.get('yt_dlp_plugins.extractor.getpot_bgutil')
+        if mod is None:
+            mod = importlib.import_module('yt_dlp_plugins.extractor.getpot_bgutil')
+        if mod is not None:
+            raw = getattr(mod, '__version__', None) or getattr(
+                getattr(mod, 'BgUtilPTPBase', None), 'PROVIDER_VERSION', None
+            )
+            if raw:
+                return str(raw).strip()
+    except Exception:
+        pass
+    return ''
+
+
+def _extract_major_version(version: Optional[str]) -> Optional[int]:
+    val = str(version or '').strip().lstrip('vV')
+    if not val:
+        return None
+    match = re.match(r'^(\d+)(?:[.\-+]|$)', val)
+    return int(match.group(1)) if match else None
+
+
+def _check_pot_server_major_version(server_version: str, plugin_version: str) -> Optional[str]:
+    plugin_major = _extract_major_version(plugin_version)
+    if plugin_major is None:
+        return None
+    server_major = _extract_major_version(server_version)
+    if server_major is None or server_major != plugin_major:
+        return (
+            f'PO Token 服务端主版本 ({server_version or "unknown"}) 与本地 '
+            f'bgutil-ytdlp-pot-provider 插件 ({plugin_version}) 不匹配，请使用 {plugin_major}.x 版本服务端'
+        )
+    return None
+
+
+def _is_bgutil_rs_compatible(plugin_version: Optional[str] = None) -> bool:
+    ver = plugin_version if plugin_version is not None else _get_bgutil_plugin_version()
+    major = _extract_major_version(ver)
+    return major == 0
+
+
+_OS_ASSET_PATTERNS = {
+    'windows': re.compile(r'(?:^|[-_.])(?:windows|win(?:32|64)?)(?:$|[-_.])'),
+    'darwin': re.compile(r'(?:^|[-_.])(?:darwin|macos|apple)(?:$|[-_.])'),
+    'linux': re.compile(r'(?:^|[-_.])linux(?:$|[-_.])'),
+}
+_ARCH_ASSET_PATTERNS = {
+    'aarch64': re.compile(r'(?:^|[-_.])(?:aarch64|arm64)(?:$|[-_.])'),
+    'x86_64': re.compile(r'(?:^|[-_.])(?:x86_64|amd64|x64)(?:$|[-_.])'),
+}
+
+
 def _match_bgutil_rs_asset_name(assets: List[Dict[str, Any]]) -> Tuple[str, str, Optional[str]]:
     sys_name = platform.system().lower()
     arch = _normalize_supported_arch()
-    arch_tokens = ('aarch64', 'arm64') if arch == 'aarch64' else ('x86_64', 'amd64')
-    os_tokens = {
-        'windows': ('windows', 'win'),
-        'darwin': ('darwin', 'macos', 'apple'),
-        'linux': ('linux',),
-    }.get(sys_name, (sys_name,))
+    os_pattern = _OS_ASSET_PATTERNS.get(sys_name)
+    arch_pattern = _ARCH_ASSET_PATTERNS.get(arch)
+    if os_pattern is None or arch_pattern is None:
+        raise RuntimeError(f'bgutil-rs 最新 Release 中未找到适配 {sys_name}/{arch} 的可执行文件')
+    other_os_patterns = [pat for os_key, pat in _OS_ASSET_PATTERNS.items() if os_key != sys_name]
 
-    candidates: List[Tuple[int, str, str, Optional[str]]] = []
+    candidates: List[Tuple[Tuple[int, int], str, str, Optional[str]]] = []
     for asset in assets:
         name = str(asset.get('name') or '')
         lower = name.lower()
         if any(lower.endswith(ext) for ext in _EXCLUDED_BINARY_EXTENSIONS):
             continue
-        if any(o in lower for o in os_tokens) and any(a in lower for a in arch_tokens):
+        if any(pat.search(lower) for pat in other_os_patterns):
+            continue
+        if os_pattern.search(lower) and arch_pattern.search(lower):
             if sys_name == 'windows' and not (lower.endswith('.exe') or lower.endswith('.zip')):
                 continue
-            priority = 0 if lower.startswith('bgutil-pot-') else 1
+            priority = (
+                0 if lower.startswith('bgutil-pot-') else 1,
+                0 if (sys_name == 'windows' and lower.endswith('.exe')) else 1,
+            )
             digest_raw = str(asset.get('digest') or '')
             sha256 = digest_raw.split(':', 1)[1].lower() if digest_raw.lower().startswith('sha256:') else None
             candidates.append((priority, name, str(asset.get('browser_download_url') or ''), sha256))
@@ -1373,6 +1725,35 @@ def _default_bgutil_rs_asset() -> str:
     raise RuntimeError(f'暂不支持自动下载当前平台 bgutil-rs: {sys_name}/{arch}')
 
 
+def _probe_bgutil_rs_binary(path: Path) -> str:
+    try:
+        if not path.is_file() or path.stat().st_size <= 0:
+            return ''
+    except OSError:
+        return ''
+    for probe_args in (['--version'], ['--help']):
+        ver = _probe_binary_version(str(path), probe_args)
+        if ver:
+            return ver
+    return ''
+
+
+def _select_extracted_bgutil_binary(staging_dir: Path, archive_label: str) -> Path:
+    matches = [
+        p for p in staging_dir.rglob('*')
+        if p.is_file() and 'bgutil' in p.name.lower()
+        and not any(p.name.lower().endswith(ext) for ext in _EXCLUDED_BINARY_EXTENSIONS)
+    ]
+    if platform.system() == 'Windows':
+        exe_matches = [p for p in matches if p.name.lower().endswith('.exe')]
+        if exe_matches:
+            matches = exe_matches
+    if not matches:
+        raise RuntimeError(f'bgutil-rs {archive_label}中未找到可执行文件')
+    matches.sort(key=lambda p: (len(p.parts), p.name.lower()))
+    return matches[0]
+
+
 def _ensure_bgutil_rs_binary(
     cfg: Optional[Dict[str, Any]] = None,
     tools_dir: Optional[Path] = None,
@@ -1381,7 +1762,9 @@ def _ensure_bgutil_rs_binary(
     exe_name = 'bgutil-pot.exe' if platform.system() == 'Windows' else 'bgutil-pot'
     bin_path = rs_dir / exe_name
     if bin_path.is_file():
-        return bin_path.resolve(), False
+        if _probe_bgutil_rs_binary(bin_path):
+            return bin_path.resolve(), False
+        logger.warning(f'[YouTube工具] 本地缓存的 bgutil-rs 无效或无法执行 ({bin_path})，将重新下载')
 
     proxy = _get_effective_proxy(cfg)
     mirror = _get_effective_mirror(cfg)
@@ -1405,7 +1788,9 @@ def _ensure_bgutil_rs_binary(
                 for item in assets:
                     item_name = str(item.get('name') or '')
                     if item_name in (f'{asset_name}.sha256', f'{asset_name}.sha256sum'):
-                        checksum_asset_url = str(item.get('browser_download_url') or '')
+                        cs_url = str(item.get('browser_download_url') or '')
+                        if cs_url.startswith('https://github.com/'):
+                            checksum_asset_url = cs_url
                         break
     except Exception as exc:
         logger.debug(f'[YouTube工具] 查询 bgutil-rs Release API 失败，回退默认文件名: {exc}')
@@ -1414,7 +1799,6 @@ def _ensure_bgutil_rs_binary(
         expected_sha256 = _fetch_sha256_checksum(
             checksum_asset_url or f'{raw_url}.sha256',
             proxy=proxy,
-            mirror=mirror,
         )
     if mirror and not expected_sha256:
         raise RuntimeError(
@@ -1441,30 +1825,20 @@ def _ensure_bgutil_rs_binary(
         lower_name = asset_name.lower()
         if lower_name.endswith('.zip'):
             _safe_extract_zip(dl_path, staging_dir)
-            matches = [
-                p for p in staging_dir.rglob('*')
-                if p.is_file() and 'bgutil' in p.name.lower()
-                and not any(p.name.lower().endswith(ext) for ext in _EXCLUDED_BINARY_EXTENSIONS)
-            ]
-            if not matches:
-                raise RuntimeError('bgutil-rs 压缩包中未找到可执行文件')
-            if matches[0].resolve() != target_bin.resolve():
-                shutil.move(str(matches[0]), str(target_bin))
+            picked = _select_extracted_bgutil_binary(staging_dir, '压缩包')
+            if picked.resolve() != target_bin.resolve():
+                shutil.move(str(picked), str(target_bin))
         elif lower_name.endswith('.tar.gz') or lower_name.endswith('.tgz') or lower_name.endswith('.tar.xz'):
             _safe_extract_tar(dl_path, staging_dir)
-            matches = [
-                p for p in staging_dir.rglob('*')
-                if p.is_file() and 'bgutil' in p.name.lower()
-                and not any(p.name.lower().endswith(ext) for ext in _EXCLUDED_BINARY_EXTENSIONS)
-            ]
-            if not matches:
-                raise RuntimeError('bgutil-rs 归档包中未找到可执行文件')
-            if matches[0].resolve() != target_bin.resolve():
-                shutil.move(str(matches[0]), str(target_bin))
+            picked = _select_extracted_bgutil_binary(staging_dir, '归档包')
+            if picked.resolve() != target_bin.resolve():
+                shutil.move(str(picked), str(target_bin))
         else:
             shutil.move(str(dl_path), str(target_bin))
 
         _make_executable(target_bin)
+        if not _probe_bgutil_rs_binary(target_bin):
+            raise RuntimeError(f'下载的 bgutil-rs 无法执行或探活校验失败: {target_bin}')
         _write_manifest(
             staging_dir / 'manifest.json',
             {
@@ -1474,6 +1848,8 @@ def _ensure_bgutil_rs_binary(
                 'downloaded_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
             },
         )
+        if rs_dir.exists():
+            _stop_managed_processes(provider_filter='bgutil-rs')
         _atomic_replace_dir(staging_dir, rs_dir)
     except Exception:
         shutil.rmtree(staging_dir, ignore_errors=True)
@@ -1553,36 +1929,32 @@ def _ensure_bgutil_deno_server_dir(
         # Pre-install deno dependencies inside isolated DENO_DIR under tools_dir
         env = os.environ.copy()
         env['DENO_DIR'] = str(deno_cache_dir.resolve())
-        if proxy:
-            env['HTTP_PROXY'] = proxy
-            env['HTTPS_PROXY'] = proxy
-            env['ALL_PROXY'] = proxy
-        install_cmd = [deno_path, 'install', '--allow-scripts=npm:canvas', '--frozen']
-        res = subprocess.run(
-            install_cmd,
-            cwd=str(staging_dir / 'server'),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=240,
-            check=False,
-        )
-        if res.returncode != 0:
+        _apply_proxy_env(env, proxy)
+        creationflags = _windows_creationflags()
+        res: Optional[subprocess.CompletedProcess] = None
+        for extra_args in (['--frozen'], []):
+            install_cmd = [deno_path, 'install', '--allow-scripts=npm:canvas', *extra_args]
             res = subprocess.run(
-                [deno_path, 'install', '--allow-scripts=npm:canvas'],
+                install_cmd,
                 cwd=str(staging_dir / 'server'),
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding='utf-8',
+                errors='replace',
                 timeout=240,
                 check=False,
+                creationflags=creationflags,
             )
-            if res.returncode != 0:
-                raise RuntimeError(
-                    f'bgutil-deno 依赖初始化失败 (deno install exit={res.returncode}): {(res.stdout or "")[-400:]}'
-                )
+            if res.returncode == 0:
+                break
+        if res is None or res.returncode != 0:
+            code = res.returncode if res is not None else -1
+            out_tail = ((res.stdout if res is not None else '') or '')[-400:]
+            raise RuntimeError(
+                f'bgutil-deno 依赖初始化失败 (deno install exit={code}): {out_tail}'
+            )
 
         _write_manifest(
             staging_dir / 'manifest.json',
@@ -1603,31 +1975,56 @@ def _ensure_bgutil_deno_server_dir(
     return server_dir.resolve(), True
 
 
+def _resolve_deno_for_bgutil(
+    cfg: Dict[str, Any],
+    tools_dir: Optional[Path] = None,
+) -> RuntimeInfo:
+    """Resolve a Deno runtime for bgutil-deno; never passes node/bun/qjs."""
+    custom_path = str(cfg.get('youtube_js_runtime_path') or '').strip()
+    deno_custom = custom_path if _detect_runtime_kind_from_path(custom_path) == 'deno' else ''
+    deno_cfg = {**cfg, 'youtube_ejs_runtime': 'deno', 'youtube_js_runtime_path': deno_custom}
+    deno_info = ensure_js_runtime(deno_cfg, tools_dir)
+    if not deno_info:
+        raise RuntimeError('bgutil-deno 需要 Deno 运行时，但未能获取可用 Deno')
+    return deno_info
+
+
 def ensure_pot_provider(
     cfg: Optional[Dict[str, Any]] = None,
     tools_dir: Optional[Path] = None,
 ) -> PotServiceInfo:
+    global _pot_init_backoff
     cfg = cfg or {}
     provider = str(cfg.get('youtube_pot_provider') or 'none').strip().lower()
 
     if provider == 'none':
-        with _tools_lock:
+        with _pot_provider_lock:
             _stop_managed_processes()
         return PotServiceInfo(provider='none', base_url=None, available=False)
 
     try:
         base_url = _normalize_pot_server_url(cfg.get('youtube_pot_server_url'))
     except ValueError as exc:
-        with _tools_lock:
+        with _pot_provider_lock:
             _stop_managed_processes()
         return PotServiceInfo(provider=provider, base_url=None, available=False, error=str(exc))
 
     client_url = _get_client_base_url(base_url)
 
     if provider == 'external':
-        with _tools_lock:
+        with _pot_provider_lock:
             _stop_managed_processes()
         ok, ver = _ping_pot_server(base_url, timeout=3.0)
+        if ok:
+            mismatch_err = _check_pot_server_major_version(ver, _get_bgutil_plugin_version())
+            if mismatch_err:
+                return PotServiceInfo(
+                    provider='external',
+                    base_url=client_url,
+                    available=False,
+                    version=ver,
+                    error=mismatch_err,
+                )
         return PotServiceInfo(
             provider='external',
             base_url=client_url,
@@ -1638,7 +2035,7 @@ def ensure_pot_provider(
         )
 
     if provider not in ('bgutil-rs', 'bgutil-deno'):
-        with _tools_lock:
+        with _pot_provider_lock:
             _stop_managed_processes()
         return PotServiceInfo(
             provider=provider,
@@ -1649,7 +2046,7 @@ def ensure_pot_provider(
 
     parsed_managed = urllib.parse.urlparse(base_url)
     if parsed_managed.scheme != 'http':
-        with _tools_lock:
+        with _pot_provider_lock:
             _stop_managed_processes()
         return PotServiceInfo(
             provider=provider,
@@ -1660,7 +2057,7 @@ def ensure_pot_provider(
 
     host, port = _parse_host_port(base_url)
     if host not in _MANAGED_LOOPBACK_HOSTS:
-        with _tools_lock:
+        with _pot_provider_lock:
             _stop_managed_processes()
         return PotServiceInfo(
             provider=provider,
@@ -1669,53 +2066,170 @@ def ensure_pot_provider(
             error=f'本地托管 PO Token 服务仅允许绑定本机回环地址 (127.0.0.1 / localhost / ::1)，禁止绑定 {host}；如需连接远程服务请改选 external 模式',
         )
 
+    plugin_ver = _get_bgutil_plugin_version()
+    if provider == 'bgutil-rs' and not _is_bgutil_rs_compatible(plugin_ver):
+        with _pot_provider_lock:
+            _stop_managed_processes()
+        return PotServiceInfo(
+            provider=provider,
+            base_url=None,
+            available=False,
+            error=(
+                f'bgutil-rs（jim60105/bgutil-ytdlp-pot-provider-rs 0.x）与当前内置 '
+                f'Brainicism bgutil-ytdlp-pot-provider ({plugin_ver or "unknown"}) 插件不兼容'
+                '（共用 yt_dlp_plugins 命名空间且主版本协议冲突，已拦截启用），请改用 bgutil-deno 或 external 方案'
+            ),
+        )
+
     # Normalize effective bound port into base_url/client_url so health checks and yt-dlp target the actual port (e.g. :4416)
     formatted_host = f'[{host}]' if ':' in host else host
     base_url = f'http://{formatted_host}:{port}'
     client_url = _get_client_base_url(base_url)
 
-    with _tools_lock:
-        # Stop any managed process that doesn't match the requested (provider, base_url)
-        _stop_managed_processes(keep_provider=provider, keep_url=base_url)
-
-        ok, ver = _ping_pot_server(base_url, timeout=1.5)
+    with _pot_provider_lock:
         with _managed_procs_lock:
-            existing_entry = _managed_processes.get(provider)
-        if ok:
-            pid = None
-            if existing_entry and existing_entry[1].poll() is None:
-                pid = existing_entry[1].pid
-            return PotServiceInfo(
-                provider=provider,
-                base_url=client_url,
-                available=True,
-                version=ver,
-                pid=pid,
-                reused=True,
-            )
-
-        # Previous managed process is unresponsive or dead; stop and remove it before respawning
-        if existing_entry is not None:
+            start_epoch = _pot_config_epoch
+        try:
+            proxy = _get_effective_proxy(cfg)
+        except ValueError as exc:
             _stop_managed_processes()
+            return PotServiceInfo(provider=provider, base_url=client_url, available=False, error=str(exc))
+
+        mirror = _get_effective_mirror(cfg)
+        deno_custom_key = ''
+        if provider == 'bgutil-deno':
+            raw_custom = str(cfg.get('youtube_js_runtime_path') or '').strip()
+            if raw_custom and _detect_runtime_kind_from_path(raw_custom) == 'deno':
+                try:
+                    deno_custom_key = os.path.normcase(str(Path(raw_custom).resolve()))
+                except OSError:
+                    deno_custom_key = raw_custom
+        cfg_key = (provider, base_url, proxy, mirror, deno_custom_key)
+        if _pot_init_backoff is not None:
+            failed_at, failed_key, reason = _pot_init_backoff
+            if failed_key == cfg_key and (time.monotonic() - failed_at) < _POT_INIT_BACKOFF_SECONDS:
+                _stop_managed_processes()
+                return PotServiceInfo(
+                    provider=provider,
+                    base_url=client_url,
+                    available=False,
+                    error=f'上次初始化 PO Token 服务 ({provider}) 失败，冷却退避中（稍后重试）: {reason}',
+                )
+            _pot_init_backoff = None
 
         downloaded = False
         proc: Optional[subprocess.Popen] = None
         try:
+            # Stop processes belonging to other providers or mismatched (base_url, proxy)
+            force_respawn = False
+            with _managed_procs_lock:
+                existing_entry = _managed_processes.get(provider)
+                has_other_proc = any(k != provider for k in _managed_processes)
+
+            if existing_entry is not None and (
+                existing_entry[0][0] != base_url or existing_entry[0][1] != (proxy or '')
+            ):
+                if existing_entry[0][0] == base_url and existing_entry[1].poll() is None:
+                    force_respawn = True
+                _stop_managed_processes()
+                existing_entry = None
+            elif has_other_proc or (existing_entry is not None and existing_entry[1].poll() is not None):
+                _stop_managed_processes(
+                    keep_provider=provider,
+                    keep_url=base_url,
+                    keep_proxy=proxy or '',
+                    keep_runtime_path=existing_entry[0][2] if existing_entry else '',
+                )
+                with _managed_procs_lock:
+                    existing_entry = _managed_processes.get(provider)
+
+            bin_path: Optional[Path] = None
+            deno_info: Optional[RuntimeInfo] = None
+            runtime_bin_path = ''
+            if existing_entry is not None:
+                if provider == 'bgutil-rs':
+                    rs_exe = 'bgutil-pot.exe' if platform.system() == 'Windows' else 'bgutil-pot'
+                    expected_rs_bin = (get_tools_dir(tools_dir) / 'bgutil-rs' / rs_exe).resolve()
+                    existing_rs_path = existing_entry[0][2]
+                    try:
+                        rs_still_present = bool(
+                            existing_rs_path
+                            and existing_rs_path == str(expected_rs_bin)
+                            and expected_rs_bin.is_file()
+                            and expected_rs_bin.stat().st_size > 0
+                        )
+                    except OSError:
+                        rs_still_present = False
+                    if rs_still_present and existing_entry[1].poll() is None:
+                        bin_path = expected_rs_bin
+                        runtime_bin_path = existing_rs_path
+                    else:
+                        bin_path, downloaded = _ensure_bgutil_rs_binary(cfg, tools_dir)
+                        runtime_bin_path = str(bin_path)
+                else:
+                    deno_info = _resolve_deno_for_bgutil(cfg, tools_dir)
+                    runtime_bin_path = deno_info.path
+
+                if existing_entry[0] != (base_url, proxy or '', runtime_bin_path):
+                    if existing_entry[1].poll() is None:
+                        force_respawn = True
+                    _stop_managed_processes()
+                    existing_entry = None
+
+            ok, ver = (False, '') if force_respawn else _ping_pot_server(base_url, timeout=1.5)
+            with _managed_procs_lock:
+                if _pot_config_epoch != start_epoch:
+                    return PotServiceInfo(
+                        provider=provider,
+                        base_url=client_url,
+                        available=False,
+                        downloaded=downloaded,
+                        error='PO Token 配置已更新，已取消旧配置启动',
+                    )
+                existing_entry = _managed_processes.get(provider)
+            if ok:
+                mismatch_err = _check_pot_server_major_version(ver, plugin_ver)
+                if mismatch_err:
+                    _stop_managed_processes()
+                    _pot_init_backoff = (time.monotonic(), cfg_key, mismatch_err)
+                    return PotServiceInfo(
+                        provider=provider,
+                        base_url=client_url,
+                        available=False,
+                        version=ver,
+                        error=mismatch_err,
+                    )
+                pid = None
+                if existing_entry and existing_entry[1].poll() is None:
+                    pid = existing_entry[1].pid
+                _pot_init_backoff = None
+                return PotServiceInfo(
+                    provider=provider,
+                    base_url=client_url,
+                    available=True,
+                    version=ver,
+                    pid=pid,
+                    reused=True,
+                )
+
+            # Previous managed process is unresponsive or dead; stop and remove it before respawning
+            if existing_entry is not None:
+                _stop_managed_processes()
+
             env = os.environ.copy()
             if provider == 'bgutil-rs':
-                bin_path, downloaded = _ensure_bgutil_rs_binary(cfg, tools_dir)
+                if bin_path is None:
+                    bin_path, downloaded = _ensure_bgutil_rs_binary(cfg, tools_dir)
+                runtime_bin_path = str(bin_path)
                 cmd = [str(bin_path), 'server', '--host', host, '--port', str(port)]
                 cwd = str(bin_path.parent)
                 log_path = bin_path.parent / 'server.log'
             else:
-                # Only keep custom path if it is actually deno; never pass node/bun/qjs to bgutil-deno
-                custom_path = str(cfg.get('youtube_js_runtime_path') or '').strip()
-                deno_custom = custom_path if _detect_runtime_kind_from_path(custom_path) == 'deno' else ''
-                deno_cfg = {**cfg, 'youtube_ejs_runtime': 'deno', 'youtube_js_runtime_path': deno_custom}
-                deno_info = ensure_js_runtime(deno_cfg, tools_dir)
-                if not deno_info:
-                    raise RuntimeError('bgutil-deno 需要 Deno 运行时，但未能获取可用 Deno')
-                server_dir, downloaded = _ensure_bgutil_deno_server_dir(deno_info.path, cfg, tools_dir)
+                if deno_info is None:
+                    deno_info = _resolve_deno_for_bgutil(cfg, tools_dir)
+                runtime_bin_path = deno_info.path
+                server_dir, server_downloaded = _ensure_bgutil_deno_server_dir(deno_info.path, cfg, tools_dir)
+                downloaded = downloaded or server_downloaded or deno_info.downloaded
                 deno_cache_dir = server_dir.parent / 'deno_cache'
                 deno_cache_dir.mkdir(parents=True, exist_ok=True)
                 env['DENO_DIR'] = str(deno_cache_dir.resolve())
@@ -1724,31 +2238,81 @@ def ensure_pot_provider(
                 cwd = str(server_dir)
                 log_path = server_dir.parent / 'server.log'
 
-            proxy = _get_effective_proxy(cfg)
-            if proxy:
-                env['HTTP_PROXY'] = proxy
-                env['HTTPS_PROXY'] = proxy
-                env['ALL_PROXY'] = proxy
+            _apply_proxy_env(env, proxy)
+            proc_key = (base_url, proxy or '', runtime_bin_path)
 
-            creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if platform.system() == 'Windows' else 0
+            creationflags = _windows_creationflags()
+            popen_kwargs: Dict[str, Any] = {
+                'cwd': cwd,
+                'env': env,
+                'stderr': subprocess.STDOUT,
+                'creationflags': creationflags,
+            }
+            with _managed_procs_lock:
+                if _pot_config_epoch != start_epoch:
+                    return PotServiceInfo(
+                        provider=provider,
+                        base_url=client_url,
+                        available=False,
+                        downloaded=downloaded,
+                        error='PO Token 配置已更新，已取消旧配置启动',
+                    )
             # Close log file handle in parent immediately after Popen inherits fd
             with open(log_path, 'a', encoding='utf-8') as log_handle:
-                proc = subprocess.Popen(
-                    cmd,
-                    cwd=cwd,
-                    env=env,
-                    stdout=log_handle,
-                    stderr=subprocess.STDOUT,
-                    creationflags=creationflags,
-                )
-            # Register immediately so restart/shutdown cleanup can terminate the child during readiness wait
+                popen_kwargs['stdout'] = log_handle
+                proc = subprocess.Popen(cmd, **popen_kwargs)
+            # Register immediately unless config changed concurrently; abort without backoff on epoch change
             with _managed_procs_lock:
-                _managed_processes[provider] = (base_url, proc)
+                if _pot_config_epoch != start_epoch:
+                    epoch_changed_before_reg = True
+                else:
+                    epoch_changed_before_reg = False
+                    _managed_processes[provider] = (proc_key, proc)
+            if epoch_changed_before_reg:
+                _terminate_proc(proc)
+                proc = None
+                return PotServiceInfo(
+                    provider=provider,
+                    base_url=client_url,
+                    available=False,
+                    downloaded=downloaded,
+                    error='PO Token 配置已更新，已取消旧配置启动',
+                )
 
             ready, ver = _wait_for_pot_server(base_url, proc, timeout=20.0)
             with _managed_procs_lock:
-                still_registered = _managed_processes.get(provider) == (base_url, proc)
+                still_registered = _managed_processes.get(provider) == (proc_key, proc)
+                epoch_changed = _pot_config_epoch != start_epoch
+                if epoch_changed and still_registered:
+                    _managed_processes.pop(provider, None)
+            if epoch_changed:
+                _terminate_proc(proc)
+                proc = None
+                return PotServiceInfo(
+                    provider=provider,
+                    base_url=client_url,
+                    available=False,
+                    downloaded=downloaded,
+                    error='PO Token 配置已更新，已取消旧配置启动',
+                )
             if ready and still_registered:
+                mismatch_err = _check_pot_server_major_version(ver, plugin_ver)
+                if mismatch_err:
+                    with _managed_procs_lock:
+                        if _managed_processes.get(provider) == (proc_key, proc):
+                            _managed_processes.pop(provider, None)
+                    _terminate_proc(proc)
+                    proc = None
+                    _pot_init_backoff = (time.monotonic(), cfg_key, mismatch_err)
+                    return PotServiceInfo(
+                        provider=provider,
+                        base_url=client_url,
+                        available=False,
+                        version=ver,
+                        downloaded=downloaded,
+                        error=mismatch_err,
+                    )
+                _pot_init_backoff = None
                 logger.info(
                     f'[YouTube工具] 已启动 PO Token 服务 ({provider}, PID={proc.pid}, version={ver}): {client_url}'
                 )
@@ -1762,7 +2326,7 @@ def ensure_pot_provider(
                     started=True,
                 )
             with _managed_procs_lock:
-                if _managed_processes.get(provider) == (base_url, proc):
+                if _managed_processes.get(provider) == (proc_key, proc):
                     _managed_processes.pop(provider, None)
             _terminate_proc(proc)
             proc = None
@@ -1770,9 +2334,17 @@ def ensure_pot_provider(
         except Exception as exc:
             if proc is not None:
                 with _managed_procs_lock:
-                    if _managed_processes.get(provider) == (base_url, proc):
+                    if _managed_processes.get(provider) and _managed_processes[provider][1] is proc:
                         _managed_processes.pop(provider, None)
+                    epoch_changed = _pot_config_epoch != start_epoch
                 _terminate_proc(proc)
+            else:
+                with _managed_procs_lock:
+                    epoch_changed = _pot_config_epoch != start_epoch
+                if not epoch_changed:
+                    _stop_managed_processes()
+            if not epoch_changed:
+                _pot_init_backoff = (time.monotonic(), cfg_key, str(exc))
             logger.error(f'[YouTube工具] 启动 PO Token 服务 ({provider}) 失败: {exc}')
             return PotServiceInfo(
                 provider=provider,
@@ -1781,6 +2353,80 @@ def ensure_pot_provider(
                 downloaded=downloaded,
                 error=str(exc),
             )
+
+
+def reconcile_pot_provider_on_config_change(
+    cfg: Optional[Dict[str, Any]] = None,
+    tools_dir: Optional[Path] = None,
+) -> None:
+    """Stop stale/disabled managed PO Token processes after config updates without downloading or spawning."""
+    global _pot_config_epoch
+    cfg = cfg or {}
+    with _managed_procs_lock:
+        _pot_config_epoch += 1
+        if not _managed_processes:
+            return
+    provider = str(cfg.get('youtube_pot_provider') or 'none').strip().lower()
+    if provider not in ('bgutil-rs', 'bgutil-deno'):
+        _stop_managed_processes()
+        return
+    if provider == 'bgutil-rs' and not _is_bgutil_rs_compatible():
+        _stop_managed_processes()
+        return
+    try:
+        raw_url = _normalize_pot_server_url(cfg.get('youtube_pot_server_url'))
+        parsed = urllib.parse.urlparse(raw_url)
+        if parsed.scheme != 'http':
+            _stop_managed_processes()
+            return
+        host, port = _parse_host_port(raw_url)
+        if host not in _MANAGED_LOOPBACK_HOSTS:
+            _stop_managed_processes()
+            return
+        formatted_host = f'[{host}]' if ':' in host else host
+        base_url = f'http://{formatted_host}:{port}'
+        proxy = _get_effective_proxy(cfg) or ''
+    except ValueError:
+        _stop_managed_processes()
+        return
+
+    allowed_deno_norms: Optional[set] = None
+    if provider == 'bgutil-deno':
+        exe_name = 'deno.exe' if platform.system() == 'Windows' else 'deno'
+        raw_custom = str(cfg.get('youtube_js_runtime_path') or '').strip()
+        if raw_custom and _detect_runtime_kind_from_path(raw_custom) == 'deno' and os.path.isfile(raw_custom):
+            try:
+                custom_norm = os.path.normcase(str(Path(raw_custom).resolve()))
+            except OSError:
+                custom_norm = os.path.normcase(raw_custom)
+            allowed_deno_norms = {custom_norm}
+        else:
+            allowed_deno_norms = set()
+            sys_deno = _find_system_binary('deno')
+            if sys_deno:
+                allowed_deno_norms.add(os.path.normcase(sys_deno))
+                try:
+                    allowed_deno_norms.add(os.path.normcase(str(Path(sys_deno).resolve())))
+                except OSError:
+                    pass
+            managed_deno = get_tools_dir(tools_dir) / 'deno' / exe_name
+            try:
+                allowed_deno_norms.add(os.path.normcase(str(managed_deno.resolve())))
+            except OSError:
+                allowed_deno_norms.add(os.path.normcase(str(managed_deno)))
+
+    to_stop: List[subprocess.Popen] = []
+    with _managed_procs_lock:
+        for key, ((proc_url, proc_proxy, proc_runtime), proc) in list(_managed_processes.items()):
+            runtime_ok = True
+            if provider == 'bgutil-deno' and allowed_deno_norms is not None:
+                runtime_ok = bool(proc_runtime) and os.path.normcase(proc_runtime) in allowed_deno_norms
+            if key == provider and proc_url == base_url and proc_proxy == proxy and runtime_ok and proc.poll() is None:
+                continue
+            _managed_processes.pop(key, None)
+            to_stop.append(proc)
+    for proc in to_stop:
+        _terminate_proc(proc)
 
 
 # ---------------------------------------------------------------------------
@@ -1887,14 +2533,17 @@ def get_youtube_tools_status(
     """Return local YouTube tools status without triggering network downloads."""
     state = activate_yt_dlp_override(tools_dir)
     base = get_tools_dir(tools_dir)
-    detected_runtimes: Dict[str, Dict[str, str]] = {}
+    detected_runtimes: Dict[str, Dict[str, Any]] = {}
     for candidate in ('deno', 'node', 'bun'):
         found = _find_system_binary(candidate)
         if found:
+            ver = _probe_binary_version(found)
             detected_runtimes[candidate] = {
                 'path': found,
-                'version': _probe_binary_version(found),
+                'version': ver,
                 'source': 'system',
+                'supported': _is_runtime_version_supported(candidate, ver),
+                'min_version': _format_min_version(candidate),
             }
 
     exe_ext = '.exe' if platform.system() == 'Windows' else ''

@@ -175,8 +175,8 @@ check_sourcecode = 15
 #youtube_js_runtime_path = ""
 ### 是否允许 yt-dlp 自动从 ejs:github 拉取匹配的 JS 挑战脚本，默认开启
 #youtube_ejs_remote_components = true
-### YouTube BotGuard / PO Token 防风控服务（none / bgutil-rs / bgutil-deno / external），默认关闭
-### 开启后按需下载至 ./data/youtube_tools/ 并在调用 yt-dlp 时在日志中显示下载与启动的服务
+### YouTube BotGuard / PO Token 防风控服务（none / bgutil-deno / external），默认关闭
+### 开启后按需下载至 ./data/youtube_tools/ 并在调用 yt-dlp 时在日志中显示下载与启动的服务；注：bgutil-rs 0.x 与内置 2.x 插件不兼容已拦截
 #youtube_pot_provider = "none"
 ### PO Token HTTP 服务地址（external 模式填外部地址，本地托管模式可借此自定义端口）
 #youtube_pot_server_url = "http://127.0.0.1:4416"

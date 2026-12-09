@@ -1,6 +1,6 @@
 'use client'
 import React, { useEffect, useRef, useState } from 'react'
-import { Button, Collapse, Form, Modal, Notification, Space, Tag, useFormApi } from '@douyinfe/semi-ui'
+import { Banner, Button, Collapse, Form, Modal, Notification, Space, Tag, useFormApi } from '@douyinfe/semi-ui'
 import { fetcher, sendRequest } from '../../lib/api-streamer'
 
 type Props = {
@@ -16,12 +16,16 @@ type YoutubeToolsStatus = {
   builtin_version: string
   source: 'builtin' | 'override'
   tools_dir?: string
-  detected_system_runtimes?: Record<string, { path: string; version: string; source: string }>
+  detected_system_runtimes?: Record<
+    string,
+    { path: string; version: string; source: string; supported?: boolean; min_version?: string }
+  >
   managed_downloads?: {
     deno: boolean
     bgutil_rs: boolean
     bgutil_deno: boolean
   }
+  deferred_update_error?: string | null
 }
 
 type YtDlpCheckResult = YoutubeToolsStatus & {
@@ -236,12 +240,28 @@ const YouTube: React.FC<Props> = props => {
                       )}
                       {toolsStatus.detected_system_runtimes &&
                         (detectedRuntimeEntries.length > 0 ? (
-                          detectedRuntimeEntries.map(([name, info]) => (
-                            <Tag key={name} color="green">
-                              可复用系统 {name}
-                              {info.version ? ` (${info.version})` : ''}
-                            </Tag>
-                          ))
+                          detectedRuntimeEntries.map(([name, info]) => {
+                            if (info.supported !== false) {
+                              return (
+                                <Tag key={name} color="green">
+                                  可复用系统 {name}
+                                  {info.version ? ` (${info.version})` : ''}
+                                </Tag>
+                              )
+                            }
+                            const versionDetail = [
+                              info.version || '',
+                              info.min_version ? `需 >=${info.min_version}` : '',
+                            ]
+                              .filter(Boolean)
+                              .join('，')
+                            return (
+                              <Tag key={name} color="orange">
+                                系统 {name} 版本过低
+                                {versionDetail ? `（${versionDetail}）` : ''}
+                              </Tag>
+                            )
+                          })
                         ) : (
                           <Tag color="grey">未检测到系统 Deno / Node / Bun</Tag>
                         ))}
@@ -261,6 +281,16 @@ const YouTube: React.FC<Props> = props => {
                 {updatingYtDlp ? '正在更新 yt-dlp...' : '检查 yt-dlp 更新'}
               </Button>
             </div>
+            {toolsStatus?.deferred_update_error && (
+              <Banner
+                type="warning"
+                fullMode={false}
+                bordered
+                closeIcon={null}
+                style={{ marginTop: 10 }}
+                description={`上次延迟应用 yt-dlp 更新失败，已保留原版本：${toolsStatus.deferred_update_error}`}
+              />
+            )}
             <div style={{ marginTop: 8, fontSize: 12, color: 'var(--semi-color-text-2)', lineHeight: 1.6 }}>
               yt-dlp 需要随 YouTube 规则变动较频繁更新，点击检查并在确认后可一键同步更新 yt-dlp 及配套 yt-dlp-ejs（存放在{' '}
               <code>./data/youtube_tools/yt-dlp/</code>，不写入系统 <code>/usr</code>，与后续 biliup 发版升级零冲突）。
@@ -364,7 +394,7 @@ const YouTube: React.FC<Props> = props => {
                   <br />
                   <b>• Brainicism/bgutil-ytdlp-pot-provider（官方 Deno / Node 版）</b> — 优点：社区最成熟、跟进 YouTube BotGuard 变动最快，亦支持外部 Docker 容器独立部署；缺点：本地托管需依赖 Deno 并初始化依赖，常驻内存约百 MB 级。
                   <br />
-                  <b>• jim60105/bgutil-ytdlp-pot-provider-rs（Rust 重写单文件版）</b> — 优点：单文件原生二进制、无需 Deno/Node、启动更快且内存占用更低，接口完全兼容；缺点：属社区重写版，Google 突发大改 BotGuard 时跟进可能略滞后于官方版。
+                  <b>• jim60105/bgutil-ytdlp-pot-provider-rs（Rust 重写单文件版）</b> — 当前仍为 0.x 协议分支且需替换为独立的 yt-dlp 插件，与内置 Brainicism <code>bgutil-ytdlp-pot-provider 2.x</code> 插件命名空间及协议不兼容，已拦截自动启用；请改用上方的 <code>bgutil-deno</code> 或 <code>external</code> 方案。
                 </div>
               }
               style={{ width: '100%' }}
@@ -374,8 +404,8 @@ const YouTube: React.FC<Props> = props => {
               }}
             >
               <Form.Select.Option value="none">关闭（none，默认，不启动后台服务）</Form.Select.Option>
-              <Form.Select.Option value="bgutil-rs">
-                jim60105/bgutil-ytdlp-pot-provider-rs（Rust 单文件版，自动下载并本地托管）
+              <Form.Select.Option value="bgutil-rs" disabled>
+                jim60105/bgutil-ytdlp-pot-provider-rs（0.x 与内置 Brainicism 2.x 插件不兼容，已禁用）
               </Form.Select.Option>
               <Form.Select.Option value="bgutil-deno">
                 Brainicism/bgutil-ytdlp-pot-provider（官方 Deno 版，自动下载并本地托管）
@@ -386,7 +416,7 @@ const YouTube: React.FC<Props> = props => {
             </Form.Select>
             <Form.Input
               field="youtube_pot_server_url"
-              extraText="PO Token HTTP 服务地址（默认 http://127.0.0.1:4416）。选择 external 时填写外部服务地址；选择 bgutil-rs / bgutil-deno 时可借此自定义本地监听端口。"
+              extraText="PO Token HTTP 服务地址（默认 http://127.0.0.1:4416）。选择 external 时填写外部服务地址；选择 bgutil-deno 时可借此自定义本地监听端口。"
               label="PO Token 服务地址（youtube_pot_server_url）"
               placeholder="http://127.0.0.1:4416"
               style={{ width: '100%' }}
