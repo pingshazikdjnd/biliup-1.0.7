@@ -42,6 +42,7 @@ def _reset_youtube_tools_state(tmp_path, monkeypatch):
     monkeypatch.setattr(yt, '_deno_download_backoff', None)
     monkeypatch.setattr(yt, '_pot_init_backoff', None)
     monkeypatch.setattr(yt, '_pot_config_epoch', 0)
+    monkeypatch.setattr(yt, '_in_flight_pot_config', None)
     yt._binary_version_cache.clear()
     orig_sys_path = list(sys.path)
     orig_meta_path = list(sys.meta_path)
@@ -57,6 +58,7 @@ def _reset_youtube_tools_state(tmp_path, monkeypatch):
     _REAL_CLEANUP_MANAGED_PROCESSES()
     with yt._managed_procs_lock:
         yt._pot_config_epoch = 0
+        yt._in_flight_pot_config = None
     yt._set_override_sys_path(None)
     sys.path[:] = orig_sys_path
     sys.meta_path[:] = orig_meta_path
@@ -1364,6 +1366,30 @@ def test_concurrent_activate_during_deferred_replace_window_preserves_override_a
 
     monkeypatch.setattr(yt, '_atomic_replace_dir', _paused_replace)
 
+    real_lock = yt._active_jobs_lock
+    act_waiting_on_lock = threading.Event()
+    t_act = None
+
+    class _SpyActiveJobsLock:
+        def __enter__(self):
+            if t_act is not None and threading.current_thread() is t_act and not finish_replace.is_set():
+                act_waiting_on_lock.set()
+            return real_lock.__enter__()
+
+        def __exit__(self, exc_type, exc, tb):
+            return real_lock.__exit__(exc_type, exc, tb)
+
+        def acquire(self, *args, **kwargs):
+            return real_lock.acquire(*args, **kwargs)
+
+        def release(self):
+            return real_lock.release()
+
+        def locked(self):
+            return real_lock.locked()
+
+    monkeypatch.setattr(yt, '_active_jobs_lock', _SpyActiveJobsLock())
+
     def _run_job():
         with yt.track_yt_dlp_job():
             yt._pending_override_swap = (staging_dir, override_dir)
@@ -1377,8 +1403,8 @@ def test_concurrent_activate_during_deferred_replace_window_preserves_override_a
     t_job.start()
     assert in_window.wait(timeout=3.0)
     t_act.start()
-    # Give concurrent activate time to reach _active_jobs_lock before releasing replace
-    threading.Event().wait(0.05)
+    assert act_waiting_on_lock.wait(timeout=3.0)
+    assert t_act.is_alive()
     finish_replace.set()
     t_job.join(timeout=5.0)
     t_act.join(timeout=5.0)
@@ -2915,6 +2941,52 @@ def test_ensure_pot_provider_aborts_on_concurrent_reconcile_without_backoff(tmp_
     wait_ready_proc.terminate.assert_called()
     assert yt._managed_processes == {}
     assert yt._pot_init_backoff is None
+
+    # Scenario 5: Saving unrelated config with identical PO Token settings does NOT advance epoch or abort startup
+    unrelated_proc = MagicMock()
+    unrelated_proc.pid = 78004
+    unrelated_proc.poll.return_value = None
+    in_unrelated_dl = threading.Event()
+    resume_unrelated_dl = threading.Event()
+
+    def _slow_dl_unrelated(deno_path, cfg, td=None):
+        in_unrelated_dl.set()
+        assert resume_unrelated_dl.wait(timeout=3.0)
+        return server_dir, True
+
+    monkeypatch.setattr(yt, '_ensure_bgutil_deno_server_dir', _slow_dl_unrelated)
+    monkeypatch.setattr(yt.subprocess, 'Popen', lambda cmd, **kw: unrelated_proc)
+    monkeypatch.setattr(yt, '_wait_for_pot_server', lambda url, proc, timeout=20.0: (True, '2.0.2'))
+
+    unrelated_results = []
+    th3 = threading.Thread(
+        target=lambda: unrelated_results.append(
+            yt.ensure_pot_provider(
+                {'youtube_pot_provider': 'bgutil-deno', 'youtube_pot_server_url': 'http://127.0.0.1:4416'},
+                tools_dir=tools_dir,
+            )
+        )
+    )
+    th3.start()
+    assert in_unrelated_dl.wait(timeout=3.0)
+    epoch_before = yt._pot_config_epoch
+    yt.reconcile_pot_provider_on_config_change(
+        {
+            'youtube_pot_provider': 'bgutil-deno',
+            'youtube_pot_server_url': 'http://127.0.0.1:4416',
+            'threads': 4,
+        },
+        tools_dir=tools_dir,
+    )
+    assert yt._pot_config_epoch == epoch_before
+    resume_unrelated_dl.set()
+    th3.join(timeout=3.0)
+
+    assert len(unrelated_results) == 1
+    assert unrelated_results[0].available is True
+    assert unrelated_results[0].pid == 78004
+    assert yt._in_flight_pot_config is None
+    yt._stop_managed_processes()
 
 
 @pytest.mark.parametrize('failure', ['insecure-wheel', 'missing-digest', 'checksum-mismatch'])

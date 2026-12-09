@@ -69,6 +69,7 @@ _active_yt_dlp_jobs = 0
 _active_jobs_lock = threading.Lock()
 _managed_procs_lock = threading.Lock()
 _pot_config_epoch = 0
+_in_flight_pot_config: Optional[Tuple[str, str, str, str, Tuple[str, str]]] = None
 _SYS_PATH_TARGET_UNSET = object()
 _pending_yt_dlp_reload = False
 _pending_override_swap: Optional[Tuple[Path, Path]] = None
@@ -1993,7 +1994,7 @@ def ensure_pot_provider(
     cfg: Optional[Dict[str, Any]] = None,
     tools_dir: Optional[Path] = None,
 ) -> PotServiceInfo:
-    global _pot_init_backoff
+    global _pot_init_backoff, _in_flight_pot_config
     cfg = cfg or {}
     provider = str(cfg.get('youtube_pot_provider') or 'none').strip().lower()
 
@@ -2087,8 +2088,6 @@ def ensure_pot_provider(
     client_url = _get_client_base_url(base_url)
 
     with _pot_provider_lock:
-        with _managed_procs_lock:
-            start_epoch = _pot_config_epoch
         try:
             proxy = _get_effective_proxy(cfg)
         except ValueError as exc:
@@ -2119,6 +2118,10 @@ def ensure_pot_provider(
 
         downloaded = False
         proc: Optional[subprocess.Popen] = None
+        in_flight_sig, _allowed_deno_norms = _inspect_managed_pot_config(cfg, tools_dir)
+        with _managed_procs_lock:
+            start_epoch = _pot_config_epoch
+            _in_flight_pot_config = in_flight_sig
         try:
             # Stop processes belonging to other providers or mismatched (base_url, proxy)
             force_respawn = False
@@ -2353,43 +2356,39 @@ def ensure_pot_provider(
                 downloaded=downloaded,
                 error=str(exc),
             )
+        finally:
+            with _managed_procs_lock:
+                if _in_flight_pot_config == in_flight_sig:
+                    _in_flight_pot_config = None
 
 
-def reconcile_pot_provider_on_config_change(
-    cfg: Optional[Dict[str, Any]] = None,
+def _inspect_managed_pot_config(
+    cfg: Optional[Dict[str, Any]],
     tools_dir: Optional[Path] = None,
-) -> None:
-    """Stop stale/disabled managed PO Token processes after config updates without downloading or spawning."""
-    global _pot_config_epoch
+) -> Tuple[Optional[Tuple[str, str, str, str, Tuple[str, str]]], Optional[set]]:
+    """Extract normalized managed PO Token config signature without locks, network, or subprocess probes."""
     cfg = cfg or {}
-    with _managed_procs_lock:
-        _pot_config_epoch += 1
-        if not _managed_processes:
-            return
     provider = str(cfg.get('youtube_pot_provider') or 'none').strip().lower()
     if provider not in ('bgutil-rs', 'bgutil-deno'):
-        _stop_managed_processes()
-        return
+        return None, None
     if provider == 'bgutil-rs' and not _is_bgutil_rs_compatible():
-        _stop_managed_processes()
-        return
+        return None, None
     try:
         raw_url = _normalize_pot_server_url(cfg.get('youtube_pot_server_url'))
         parsed = urllib.parse.urlparse(raw_url)
         if parsed.scheme != 'http':
-            _stop_managed_processes()
-            return
+            return None, None
         host, port = _parse_host_port(raw_url)
         if host not in _MANAGED_LOOPBACK_HOSTS:
-            _stop_managed_processes()
-            return
+            return None, None
         formatted_host = f'[{host}]' if ':' in host else host
         base_url = f'http://{formatted_host}:{port}'
         proxy = _get_effective_proxy(cfg) or ''
+        mirror = _get_effective_mirror(cfg) or ''
     except ValueError:
-        _stop_managed_processes()
-        return
+        return None, None
 
+    deno_sig: Tuple[str, str] = ('', '')
     allowed_deno_norms: Optional[set] = None
     if provider == 'bgutil-deno':
         exe_name = 'deno.exe' if platform.system() == 'Windows' else 'deno'
@@ -2399,32 +2398,62 @@ def reconcile_pot_provider_on_config_change(
                 custom_norm = os.path.normcase(str(Path(raw_custom).resolve()))
             except OSError:
                 custom_norm = os.path.normcase(raw_custom)
+            deno_sig = ('custom', custom_norm)
             allowed_deno_norms = {custom_norm}
         else:
             allowed_deno_norms = set()
             sys_deno = _find_system_binary('deno')
+            sys_deno_norm = ''
             if sys_deno:
                 allowed_deno_norms.add(os.path.normcase(sys_deno))
                 try:
-                    allowed_deno_norms.add(os.path.normcase(str(Path(sys_deno).resolve())))
+                    sys_deno_norm = os.path.normcase(str(Path(sys_deno).resolve()))
+                    allowed_deno_norms.add(sys_deno_norm)
                 except OSError:
-                    pass
+                    sys_deno_norm = os.path.normcase(sys_deno)
             managed_deno = get_tools_dir(tools_dir) / 'deno' / exe_name
             try:
                 allowed_deno_norms.add(os.path.normcase(str(managed_deno.resolve())))
             except OSError:
                 allowed_deno_norms.add(os.path.normcase(str(managed_deno)))
+            deno_sig = ('auto', sys_deno_norm)
+
+    return (provider, base_url, proxy, mirror, deno_sig), allowed_deno_norms
+
+
+def reconcile_pot_provider_on_config_change(
+    cfg: Optional[Dict[str, Any]] = None,
+    tools_dir: Optional[Path] = None,
+) -> None:
+    """Stop stale/disabled managed PO Token processes after config updates without downloading or spawning."""
+    global _pot_config_epoch
+    with _managed_procs_lock:
+        if not _managed_processes and _in_flight_pot_config is None:
+            return
+
+    new_sig, allowed_deno_norms = _inspect_managed_pot_config(cfg, tools_dir)
 
     to_stop: List[subprocess.Popen] = []
     with _managed_procs_lock:
-        for key, ((proc_url, proc_proxy, proc_runtime), proc) in list(_managed_processes.items()):
-            runtime_ok = True
-            if provider == 'bgutil-deno' and allowed_deno_norms is not None:
-                runtime_ok = bool(proc_runtime) and os.path.normcase(proc_runtime) in allowed_deno_norms
-            if key == provider and proc_url == base_url and proc_proxy == proxy and runtime_ok and proc.poll() is None:
-                continue
-            _managed_processes.pop(key, None)
-            to_stop.append(proc)
+        if new_sig is None:
+            for key, (_proc_key, proc) in list(_managed_processes.items()):
+                _managed_processes.pop(key, None)
+                to_stop.append(proc)
+        else:
+            provider, base_url, proxy, _mirror, _deno_sig = new_sig
+            for key, ((proc_url, proc_proxy, proc_runtime), proc) in list(_managed_processes.items()):
+                runtime_ok = True
+                if provider == 'bgutil-deno' and allowed_deno_norms is not None:
+                    runtime_ok = bool(proc_runtime) and os.path.normcase(proc_runtime) in allowed_deno_norms
+                if key == provider and proc_url == base_url and proc_proxy == proxy and runtime_ok and proc.poll() is None:
+                    continue
+                _managed_processes.pop(key, None)
+                to_stop.append(proc)
+
+        in_flight_changed = _in_flight_pot_config is not None and _in_flight_pot_config != new_sig
+        if to_stop or in_flight_changed:
+            _pot_config_epoch += 1
+
     for proc in to_stop:
         _terminate_proc(proc)
 

@@ -257,7 +257,7 @@ const YouTube: React.FC<Props> = props => {
                               .join('，')
                             return (
                               <Tag key={name} color="orange">
-                                系统 {name} 版本过低
+                                {info.version ? `系统 ${name} 版本过低` : `系统 ${name} 版本无法识别`}
                                 {versionDetail ? `（${versionDetail}）` : ''}
                               </Tag>
                             )
