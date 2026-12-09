@@ -69,7 +69,9 @@ _active_yt_dlp_jobs = 0
 _active_jobs_lock = threading.Lock()
 _managed_procs_lock = threading.Lock()
 _pot_config_epoch = 0
-_in_flight_pot_config: Optional[Tuple[str, str, str, str, Tuple[str, str]]] = None
+_POT_PREFLIGHT_SENTINEL = object()
+_next_pot_flight_id = 0
+_in_flight_pot_configs: Dict[int, Any] = {}
 _SYS_PATH_TARGET_UNSET = object()
 _pending_yt_dlp_reload = False
 _pending_override_swap: Optional[Tuple[Path, Path]] = None
@@ -1990,15 +1992,39 @@ def _resolve_deno_for_bgutil(
     return deno_info
 
 
+def _clear_pot_flight_id(flight_id: int) -> None:
+    with _managed_procs_lock:
+        _in_flight_pot_configs.pop(flight_id, None)
+
+
 def ensure_pot_provider(
     cfg: Optional[Dict[str, Any]] = None,
     tools_dir: Optional[Path] = None,
 ) -> PotServiceInfo:
-    global _pot_init_backoff, _in_flight_pot_config
+    global _next_pot_flight_id
+    with _managed_procs_lock:
+        _next_pot_flight_id += 1
+        flight_id = _next_pot_flight_id
+        _in_flight_pot_configs[flight_id] = _POT_PREFLIGHT_SENTINEL
+        start_epoch = _pot_config_epoch
+    try:
+        return _ensure_pot_provider_impl(cfg, tools_dir, flight_id, start_epoch)
+    finally:
+        _clear_pot_flight_id(flight_id)
+
+
+def _ensure_pot_provider_impl(
+    cfg: Optional[Dict[str, Any]],
+    tools_dir: Optional[Path],
+    flight_id: int,
+    start_epoch: int,
+) -> PotServiceInfo:
+    global _pot_init_backoff
     cfg = cfg or {}
     provider = str(cfg.get('youtube_pot_provider') or 'none').strip().lower()
 
     if provider == 'none':
+        _clear_pot_flight_id(flight_id)
         with _pot_provider_lock:
             _stop_managed_processes()
         return PotServiceInfo(provider='none', base_url=None, available=False)
@@ -2006,6 +2032,7 @@ def ensure_pot_provider(
     try:
         base_url = _normalize_pot_server_url(cfg.get('youtube_pot_server_url'))
     except ValueError as exc:
+        _clear_pot_flight_id(flight_id)
         with _pot_provider_lock:
             _stop_managed_processes()
         return PotServiceInfo(provider=provider, base_url=None, available=False, error=str(exc))
@@ -2013,6 +2040,7 @@ def ensure_pot_provider(
     client_url = _get_client_base_url(base_url)
 
     if provider == 'external':
+        _clear_pot_flight_id(flight_id)
         with _pot_provider_lock:
             _stop_managed_processes()
         ok, ver = _ping_pot_server(base_url, timeout=3.0)
@@ -2036,6 +2064,7 @@ def ensure_pot_provider(
         )
 
     if provider not in ('bgutil-rs', 'bgutil-deno'):
+        _clear_pot_flight_id(flight_id)
         with _pot_provider_lock:
             _stop_managed_processes()
         return PotServiceInfo(
@@ -2047,6 +2076,7 @@ def ensure_pot_provider(
 
     parsed_managed = urllib.parse.urlparse(base_url)
     if parsed_managed.scheme != 'http':
+        _clear_pot_flight_id(flight_id)
         with _pot_provider_lock:
             _stop_managed_processes()
         return PotServiceInfo(
@@ -2058,6 +2088,7 @@ def ensure_pot_provider(
 
     host, port = _parse_host_port(base_url)
     if host not in _MANAGED_LOOPBACK_HOSTS:
+        _clear_pot_flight_id(flight_id)
         with _pot_provider_lock:
             _stop_managed_processes()
         return PotServiceInfo(
@@ -2069,8 +2100,12 @@ def ensure_pot_provider(
 
     plugin_ver = _get_bgutil_plugin_version()
     if provider == 'bgutil-rs' and not _is_bgutil_rs_compatible(plugin_ver):
-        with _pot_provider_lock:
-            _stop_managed_processes()
+        with _managed_procs_lock:
+            _in_flight_pot_configs.pop(flight_id, None)
+            epoch_changed = _pot_config_epoch != start_epoch
+        if not epoch_changed:
+            with _pot_provider_lock:
+                _stop_managed_processes()
         return PotServiceInfo(
             provider=provider,
             base_url=None,
@@ -2087,7 +2122,26 @@ def ensure_pot_provider(
     base_url = f'http://{formatted_host}:{port}'
     client_url = _get_client_base_url(base_url)
 
+    in_flight_sig, _allowed_deno_norms = _inspect_managed_pot_config(cfg, tools_dir)
+    with _managed_procs_lock:
+        if _pot_config_epoch != start_epoch:
+            return PotServiceInfo(
+                provider=provider,
+                base_url=client_url,
+                available=False,
+                error='PO Token 配置已更新，已取消旧配置启动',
+            )
+        _in_flight_pot_configs[flight_id] = in_flight_sig
+
     with _pot_provider_lock:
+        with _managed_procs_lock:
+            if _pot_config_epoch != start_epoch:
+                return PotServiceInfo(
+                    provider=provider,
+                    base_url=client_url,
+                    available=False,
+                    error='PO Token 配置已更新，已取消旧配置启动',
+                )
         try:
             proxy = _get_effective_proxy(cfg)
         except ValueError as exc:
@@ -2118,10 +2172,6 @@ def ensure_pot_provider(
 
         downloaded = False
         proc: Optional[subprocess.Popen] = None
-        in_flight_sig, _allowed_deno_norms = _inspect_managed_pot_config(cfg, tools_dir)
-        with _managed_procs_lock:
-            start_epoch = _pot_config_epoch
-            _in_flight_pot_config = in_flight_sig
         try:
             # Stop processes belonging to other providers or mismatched (base_url, proxy)
             force_respawn = False
@@ -2356,10 +2406,6 @@ def ensure_pot_provider(
                 downloaded=downloaded,
                 error=str(exc),
             )
-        finally:
-            with _managed_procs_lock:
-                if _in_flight_pot_config == in_flight_sig:
-                    _in_flight_pot_config = None
 
 
 def _inspect_managed_pot_config(
@@ -2428,7 +2474,7 @@ def reconcile_pot_provider_on_config_change(
     """Stop stale/disabled managed PO Token processes after config updates without downloading or spawning."""
     global _pot_config_epoch
     with _managed_procs_lock:
-        if not _managed_processes and _in_flight_pot_config is None:
+        if not _managed_processes and not _in_flight_pot_configs:
             return
 
     new_sig, allowed_deno_norms = _inspect_managed_pot_config(cfg, tools_dir)
@@ -2450,7 +2496,7 @@ def reconcile_pot_provider_on_config_change(
                 _managed_processes.pop(key, None)
                 to_stop.append(proc)
 
-        in_flight_changed = _in_flight_pot_config is not None and _in_flight_pot_config != new_sig
+        in_flight_changed = any(sig != new_sig for sig in _in_flight_pot_configs.values())
         if to_stop or in_flight_changed:
             _pot_config_epoch += 1
 

@@ -42,7 +42,8 @@ def _reset_youtube_tools_state(tmp_path, monkeypatch):
     monkeypatch.setattr(yt, '_deno_download_backoff', None)
     monkeypatch.setattr(yt, '_pot_init_backoff', None)
     monkeypatch.setattr(yt, '_pot_config_epoch', 0)
-    monkeypatch.setattr(yt, '_in_flight_pot_config', None)
+    monkeypatch.setattr(yt, '_next_pot_flight_id', 0)
+    yt._in_flight_pot_configs.clear()
     yt._binary_version_cache.clear()
     orig_sys_path = list(sys.path)
     orig_meta_path = list(sys.meta_path)
@@ -58,7 +59,8 @@ def _reset_youtube_tools_state(tmp_path, monkeypatch):
     _REAL_CLEANUP_MANAGED_PROCESSES()
     with yt._managed_procs_lock:
         yt._pot_config_epoch = 0
-        yt._in_flight_pot_config = None
+        yt._next_pot_flight_id = 0
+        yt._in_flight_pot_configs.clear()
     yt._set_override_sys_path(None)
     sys.path[:] = orig_sys_path
     sys.meta_path[:] = orig_meta_path
@@ -2985,8 +2987,89 @@ def test_ensure_pot_provider_aborts_on_concurrent_reconcile_without_backoff(tmp_
     assert len(unrelated_results) == 1
     assert unrelated_results[0].available is True
     assert unrelated_results[0].pid == 78004
-    assert yt._in_flight_pot_config is None
+    assert yt._in_flight_pot_configs == {}
     yt._stop_managed_processes()
+
+    # Scenario 6: Reconcile fires during preflight (before _pot_provider_lock and before in_flight_sig) -> epoch advances & aborts
+    in_preflight = threading.Event()
+    resume_preflight = threading.Event()
+    preflight_popen_calls = []
+
+    def _slow_plugin_ver():
+        in_preflight.set()
+        assert resume_preflight.wait(timeout=3.0)
+        return '2.0.2'
+
+    monkeypatch.setattr(yt, '_get_bgutil_plugin_version', _slow_plugin_ver)
+    monkeypatch.setattr(
+        yt,
+        '_resolve_deno_for_bgutil',
+        lambda cfg, td=None: (_ for _ in ()).throw(AssertionError('should abort before deno resolve')),
+    )
+    monkeypatch.setattr(
+        yt.subprocess,
+        'Popen',
+        lambda cmd, **kw: preflight_popen_calls.append(cmd) or MagicMock(),
+    )
+
+    preflight_results = []
+    th4 = threading.Thread(
+        target=lambda: preflight_results.append(
+            yt.ensure_pot_provider(
+                {'youtube_pot_provider': 'bgutil-deno', 'youtube_pot_server_url': 'http://127.0.0.1:4416'},
+                tools_dir=tools_dir,
+            )
+        )
+    )
+    th4.start()
+    assert in_preflight.wait(timeout=3.0)
+    assert yt._managed_processes == {}
+    assert yt._in_flight_pot_configs != {}
+    epoch_before_preflight = yt._pot_config_epoch
+    yt.reconcile_pot_provider_on_config_change({'youtube_pot_provider': 'none'}, tools_dir=tools_dir)
+    assert yt._pot_config_epoch == epoch_before_preflight + 1
+    resume_preflight.set()
+    th4.join(timeout=3.0)
+
+    assert len(preflight_results) == 1
+    assert preflight_results[0].available is False
+    assert preflight_popen_calls == []
+    assert yt._managed_processes == {}
+    assert yt._in_flight_pot_configs == {}
+    assert yt._pot_init_backoff is None
+
+    # Scenario 7: Thread queued on _pot_provider_lock sees pre-acquired reconcile epoch increment and aborts immediately
+    monkeypatch.setattr(yt, '_get_bgutil_plugin_version', lambda: '2.0.2')
+    locked_results = []
+    in_lock_wait = threading.Event()
+    with yt._pot_provider_lock:
+        th5 = threading.Thread(
+            target=lambda: (
+                in_lock_wait.set(),
+                locked_results.append(
+                    yt.ensure_pot_provider(
+                        {'youtube_pot_provider': 'bgutil-deno', 'youtube_pot_server_url': 'http://127.0.0.1:4416'},
+                        tools_dir=tools_dir,
+                    )
+                ),
+            )
+        )
+        th5.start()
+        assert in_lock_wait.wait(timeout=3.0)
+        # Wait deterministically until th5 finishes preflight and writes its confirmed signature before acquiring _pot_provider_lock
+        deadline = yt.time.monotonic() + 3.0
+        while not any(isinstance(v, tuple) for v in yt._in_flight_pot_configs.values()):
+            assert yt.time.monotonic() < deadline
+            yt.time.sleep(0.005)
+        yt.reconcile_pot_provider_on_config_change({'youtube_pot_provider': 'none'}, tools_dir=tools_dir)
+    th5.join(timeout=3.0)
+
+    assert len(locked_results) == 1
+    assert locked_results[0].available is False
+    assert preflight_popen_calls == []
+    assert yt._managed_processes == {}
+    assert yt._in_flight_pot_configs == {}
+    assert yt._pot_init_backoff is None
 
 
 @pytest.mark.parametrize('failure', ['insecure-wheel', 'missing-digest', 'checksum-mismatch'])
