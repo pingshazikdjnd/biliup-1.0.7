@@ -162,12 +162,15 @@ def test_yt_dlp_override_installs_meta_path_finder_loads_module_and_cleans_obsol
     assert getattr(loaded_mod, '__override_marker__', None) == '2026.12.20'
     assert str(override_dir.resolve()) in str(Path(loaded_mod.__file__).resolve())
 
-    # New biliup release ships builtin >= override -> removes finder & cleans obsolete override dir
+    # New biliup release ships builtin >= override while a job is active -> defers cleanup without UnboundLocalError
     monkeypatch.setattr(yt, 'get_builtin_yt_dlp_version', lambda tools_dir=None: '2026.12.20')
     monkeypatch.setattr(yt, 'get_builtin_ejs_version', lambda tools_dir=None: '0.9.1')
-    state2 = yt.activate_yt_dlp_override(tools_dir)
-    assert state2['source'] == 'builtin'
-    assert state2['current_version'] == '2026.12.20'
+    with yt.track_yt_dlp_job():
+        state_active = yt.activate_yt_dlp_override(tools_dir)
+        assert state_active['source'] == 'builtin'
+        assert yt._pending_obsolete_cleanup == override_dir
+        assert override_dir.exists()
+    # Exiting active job flushes obsolete cleanup automatically
     assert not override_dir.exists()
     assert str(override_dir.resolve()) not in sys.path
     assert not any(isinstance(f, yt._YtDlpOverrideFinder) for f in sys.meta_path)

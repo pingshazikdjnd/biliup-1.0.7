@@ -286,7 +286,7 @@ const YouTube: React.FC<Props> = props => {
                   <br />
                   <b>• 方案 1：yt-dlp-ejs + Deno（官方默认推荐）</b> — 优点：yt-dlp 官方第一优先级、默认无文件/网络写入沙箱更安全、单文件二进制支持自动下载；缺点：单文件体积约 90–110 MB。
                   <br />
-                  <b>• 方案 2：yt-dlp-ejs + Node.js / Bun</b> — 优点：宿主机已有 Node（&gt;=20）或 Bun 时<b>零额外体积直接复用</b>、执行速度快；缺点：无默认沙箱隔离，且不自动下载整套 Node（需宿主机已安装或手动指定路径）。
+                  <b>• 方案 2：yt-dlp-ejs + Node.js / Bun</b> — 优点：宿主机已有 Node（&gt;=22）或 Bun（&gt;=1.2.11）时<b>零额外体积直接复用</b>、执行速度快；缺点：无默认沙箱隔离，且不自动下载整套 Node（需宿主机已安装或手动指定路径）。
                 </div>
               }
               style={{ width: '100%' }}

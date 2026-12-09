@@ -545,7 +545,7 @@ def _flush_pending_reload_if_idle() -> bool:
 
 def activate_yt_dlp_override(tools_dir: Optional[Path] = None) -> Dict[str, Any]:
     """Compare builtin vs override yt-dlp version; always prefer newer and clean obsolete overrides."""
-    global _pending_obsolete_cleanup
+    global _pending_obsolete_cleanup, _pending_override_swap
     with _yt_dlp_update_lock:
         override_dir = _get_yt_dlp_override_dir(tools_dir)
         had_yt_dlp_loaded = 'yt_dlp' in sys.modules
