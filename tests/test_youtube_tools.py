@@ -276,12 +276,14 @@ def test_check_update_deferred_swap_repeat_skip_and_plugin_finder_cleanup(tmp_pa
     stale_finder = PluginFinder()
     sys.meta_path.append(stale_finder)
 
-    # While a job is active, update stages files but DEFERS replacing override_dir until job finishes!
+    # While a job is active, even if an earlier obsolete cleanup was queued, a new deferred swap clears it!
     with yt.track_yt_dlp_job():
+        yt._pending_obsolete_cleanup = override_dir
         res = yt.update_yt_dlp({}, tools_dir=tools_dir)
         assert res['updated'] is True
         assert res['reloaded'] is False
         assert yt._pending_override_swap is not None
+        assert yt._pending_obsolete_cleanup is None
         assert '2026.12.10' in (override_dir / 'yt_dlp' / '__init__.py').read_text(encoding='utf-8')
         assert stale_finder in sys.meta_path
 
@@ -405,8 +407,10 @@ def test_js_runtime_reuses_supported_host_node_and_skips_old_node(tmp_path, monk
     assert info.downloaded is False
     assert download_called is False
 
-    # Old Node v20.19.0 is below yt-dlp 2026.12.06 minimum (22.0.0) -> skipped in node mode
+    # Old Node v20.19.0 or unprobeable empty version is skipped in node mode
     monkeypatch.setattr(yt, '_probe_binary_version', lambda path, args=None: 'v20.19.0')
+    assert yt.ensure_js_runtime({'youtube_ejs_runtime': 'node'}, tools_dir=tools_dir) is None
+    monkeypatch.setattr(yt, '_probe_binary_version', lambda path, args=None: '')
     assert yt.ensure_js_runtime({'youtube_ejs_runtime': 'node'}, tools_dir=tools_dir) is None
 
     # Relative custom path is resolved to absolute path before returning
@@ -816,9 +820,9 @@ def test_ping_pot_server_disables_trust_env_for_both_loopback_and_external(monke
 
 def test_bgutil_rs_root_zip_extraction_no_same_file_error_and_hung_respawn(tmp_path, monkeypatch):
     tools_dir = tmp_path / 'youtube_tools'
+    monkeypatch.setattr(yt.platform, 'system', lambda: 'Linux')
     monkeypatch.setattr(yt.platform, 'machine', lambda: 'x86_64')
-    exe_name = 'bgutil-pot.exe' if os.name == 'nt' else 'bgutil-pot'
-    zip_bytes = _make_zip_bytes({exe_name: b'root-level-bgutil-binary'})
+    zip_bytes = _make_zip_bytes({'bgutil-pot': b'root-level-bgutil-binary'})
     zip_sha = hashlib.sha256(zip_bytes).hexdigest()
 
     class FakeSession:
@@ -831,7 +835,7 @@ def test_bgutil_rs_root_zip_extraction_no_same_file_error_and_hung_respawn(tmp_p
         def get(self, url, **kwargs):
             resp = MagicMock()
             resp.status_code = 200
-            asset_name = 'bgutil-pot-windows-x86_64.zip' if os.name == 'nt' else 'bgutil-pot-linux-x86_64.zip'
+            asset_name = 'bgutil-pot-linux-x86_64.zip'
             resp.json.return_value = {
                 'tag_name': 'v0.2.0',
                 'assets': [

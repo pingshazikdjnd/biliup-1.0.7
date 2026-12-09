@@ -77,7 +77,7 @@ const YouTube: React.FC<Props> = props => {
         // 忽略首次加载失败，不阻塞设置表单渲染
       })
       .finally(() => {
-        if (active && seq === statusSeqRef.current) setStatusLoading(false)
+        if (active) setStatusLoading(false)
       })
     return () => {
       active = false
@@ -90,6 +90,7 @@ const YouTube: React.FC<Props> = props => {
       const res: YoutubeToolsStatus = await fetcher('/v1/youtube/tools/status')
       if (seq === statusSeqRef.current) {
         setToolsStatus(res)
+        setStatusLoading(false)
       }
     } catch {
       // ignore
@@ -131,6 +132,7 @@ const YouTube: React.FC<Props> = props => {
       })
       if (seq === statusSeqRef.current) {
         setToolsStatus(prev => (prev ? { ...prev, ...res } : res))
+        setStatusLoading(false)
       }
       if (!res.has_update) {
         Notification.success({

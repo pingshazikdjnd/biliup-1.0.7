@@ -500,13 +500,13 @@ def _apply_pending_override_ops_locked() -> bool:
     if _pending_override_swap is not None:
         staging_dir, override_dir = _pending_override_swap
         _pending_override_swap = None
+        _pending_obsolete_cleanup = None
         if staging_dir.exists():
             _atomic_replace_dir(staging_dir, override_dir)
             _set_override_sys_path(override_dir)
             _evict_yt_dlp_modules_locked()
             did_work = True
-
-    if _pending_obsolete_cleanup is not None:
+    elif _pending_obsolete_cleanup is not None:
         obsolete_dir = _pending_obsolete_cleanup
         _pending_obsolete_cleanup = None
         _set_override_sys_path(None)
@@ -571,6 +571,9 @@ def activate_yt_dlp_override(tools_dir: Optional[Path] = None) -> Dict[str, Any]
             # Builtin release is newer than or equal to local override -> switch back & clean up safely when idle
             with _active_jobs_lock:
                 if _active_yt_dlp_jobs > 0:
+                    if _pending_override_swap is not None and _pending_override_swap[0].exists():
+                        shutil.rmtree(_pending_override_swap[0], ignore_errors=True)
+                    _pending_override_swap = None
                     _pending_obsolete_cleanup = override_dir
                     logger.info(
                         f'[YouTube工具] 检测到内置 yt-dlp ({builtin_ver}) 已高于或等于本地缓存版 '
@@ -685,6 +688,7 @@ def update_yt_dlp(
     cfg: Optional[Dict[str, Any]] = None,
     tools_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
+    global _pending_override_swap, _pending_yt_dlp_reload, _pending_obsolete_cleanup
     with _yt_dlp_download_lock:
         proxy = _get_effective_proxy(cfg)
         override_dir = _get_yt_dlp_override_dir(tools_dir)
@@ -706,7 +710,9 @@ def update_yt_dlp(
                     with _yt_dlp_update_lock:
                         with _active_jobs_lock:
                             if _active_yt_dlp_jobs > 0:
-                                global _pending_obsolete_cleanup
+                                if _pending_override_swap is not None and _pending_override_swap[0].exists():
+                                    shutil.rmtree(_pending_override_swap[0], ignore_errors=True)
+                                _pending_override_swap = None
                                 _pending_obsolete_cleanup = override_dir
                             else:
                                 _set_override_sys_path(None)
@@ -772,14 +778,17 @@ def update_yt_dlp(
             )
             with _yt_dlp_update_lock:
                 with _active_jobs_lock:
+                    _pending_obsolete_cleanup = None
                     if _active_yt_dlp_jobs > 0:
-                        global _pending_override_swap, _pending_yt_dlp_reload
                         if _pending_override_swap is not None and _pending_override_swap[0].exists():
                             shutil.rmtree(_pending_override_swap[0], ignore_errors=True)
                         _pending_override_swap = (staging_dir, override_dir)
                         _pending_yt_dlp_reload = True
                         reloaded = False
                     else:
+                        if _pending_override_swap is not None and _pending_override_swap[0].exists():
+                            shutil.rmtree(_pending_override_swap[0], ignore_errors=True)
+                        _pending_override_swap = None
                         _atomic_replace_dir(staging_dir, override_dir)
                         _set_override_sys_path(override_dir)
                         _evict_yt_dlp_modules_locked()
@@ -873,13 +882,20 @@ def _get_min_runtime_version(name: str) -> Optional[Tuple[int, ...]]:
     return _MIN_RUNTIME_VERSIONS.get(name)
 
 
+def _format_min_version(name: str) -> str:
+    min_ver = _get_min_runtime_version(name)
+    return '.'.join(str(x) for x in min_ver) if min_ver else 'unknown'
+
+
 def _is_runtime_version_supported(name: str, version_str: str) -> bool:
     min_ver = _get_min_runtime_version(name)
-    if not min_ver or not version_str:
+    if not min_ver:
         return True
+    if not version_str:
+        return False
     parsed = _parse_version_tuple(version_str)
     if parsed == (0,):
-        return True
+        return False
     padded = parsed + (0,) * max(0, len(min_ver) - len(parsed))
     return padded[:len(min_ver)] >= min_ver
 
@@ -1009,7 +1025,8 @@ def ensure_js_runtime(
                         continue
                     return RuntimeInfo(name=candidate, path=found, version=ver, source='system', downloaded=False)
             logger.warning(
-                '[YouTube工具] 已选择 Node.js / Bun 模式，但未在系统环境中检测到满足最低版本要求的 node (>=20) 或 bun (>=1.0.31)；'
+                f'[YouTube工具] 已选择 Node.js / Bun 模式，但未在系统环境中检测到满足最低版本要求的 '
+                f'node (>={_format_min_version("node")}) 或 bun (>={_format_min_version("bun")})；'
                 '请升级 Node.js/Bun、手动指定路径，或改用 auto/deno 自动下载单文件 Deno。'
             )
             return None
