@@ -2915,3 +2915,249 @@ def test_ensure_pot_provider_aborts_on_concurrent_reconcile_without_backoff(tmp_
     wait_ready_proc.terminate.assert_called()
     assert yt._managed_processes == {}
     assert yt._pot_init_backoff is None
+
+
+@pytest.mark.parametrize('failure', ['insecure-wheel', 'missing-digest', 'checksum-mismatch'])
+def test_update_rejects_invalid_companion_wheel_without_disturbing_installed_override(
+    tmp_path, monkeypatch, failure
+):
+    tools_dir = tmp_path / 'youtube_tools'
+    override = tools_dir / 'yt-dlp'
+    installed = override / 'yt_dlp' / '__init__.py'
+    installed.parent.mkdir(parents=True)
+    installed.write_text('INSTALLED = True\n', encoding='utf-8')
+    manifest = {'yt_dlp_version': '2026.12.10', 'yt_dlp_ejs_version': '0.9.0'}
+    (override / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+    monkeypatch.setattr(yt, 'get_builtin_yt_dlp_version', lambda tools_dir=None: '2026.12.6')
+    monkeypatch.setattr(yt, 'get_builtin_ejs_version', lambda tools_dir=None: '0.9.0')
+
+    def wheel(name, contents):
+        return {
+            'filename': f'{name}-py3-none-any.whl',
+            'packagetype': 'bdist_wheel',
+            'url': f'https://files.example.test/{name}.whl',
+            'digests': {'sha256': hashlib.sha256(contents).hexdigest()},
+        }
+
+    yt_bytes = _make_zip_bytes({'yt_dlp/__init__.py': b'INSTALLED = False\n'})
+    ejs_bytes = _make_zip_bytes({'yt_dlp_ejs/__init__.py': b''})
+    yt_wheel = wheel('yt_dlp', yt_bytes)
+    ejs_wheel = wheel('yt_dlp_ejs', ejs_bytes)
+    if failure == 'insecure-wheel':
+        ejs_wheel['url'] = ejs_wheel['url'].replace('https:', 'http:')
+        expected_error, message = RuntimeError, 'HTTPS'
+    elif failure == 'missing-digest':
+        del ejs_wheel['digests']
+        expected_error, message = RuntimeError, 'SHA256'
+    else:
+        expected_error, message = ValueError, 'SHA256'
+
+    ejs_metadata_url = yt.PYPI_EJS_URL_TEMPLATE.format(version='0.9.1')
+    metadata = {
+        yt.PYPI_YT_DLP_URL: {
+            'info': {'version': '2026.12.20', 'requires_dist': ['yt-dlp-ejs==0.9.1; extra == "default"']},
+            'urls': [yt_wheel],
+        },
+        ejs_metadata_url: {'info': {'version': '0.9.1'}, 'urls': [ejs_wheel]},
+    }
+    downloads = {
+        yt_wheel['url']: yt_bytes,
+        ejs_wheel['url']: ejs_bytes + b'corrupt',
+    }
+    fetched_wheels = []
+
+    def get(url, *, stream=False, **kwargs):
+        response = MagicMock()
+        if stream:
+            fetched_wheels.append(url)
+            payload = downloads[url]
+            response.__enter__.return_value = response
+            response.iter_content.return_value = iter([payload[:10], b'', payload[10:]])
+        else:
+            response.json.return_value = metadata[url]
+        return response
+
+    session = MagicMock()
+    session.__enter__.return_value.get.side_effect = get
+    monkeypatch.setattr(yt, '_build_requests_session', lambda proxy: session)
+
+    with pytest.raises(expected_error, match=message):
+        yt.update_yt_dlp({}, tools_dir=tools_dir)
+
+    if failure == 'checksum-mismatch':
+        assert fetched_wheels == [yt_wheel['url'], ejs_wheel['url']]
+    else:
+        assert fetched_wheels == []
+    assert installed.read_text(encoding='utf-8') == 'INSTALLED = True\n'
+    assert yt.get_override_yt_dlp_info(tools_dir) == manifest
+    assert set(tools_dir.iterdir()) == {override}
+
+
+@pytest.mark.parametrize('candidate', ['outside', 'incomplete', 'same-version'])
+def test_restart_discards_invalid_or_stale_staged_update(tmp_path, monkeypatch, candidate):
+    tools_dir = tmp_path / 'youtube_tools'
+    override = tools_dir / 'yt-dlp'
+    override.mkdir(parents=True)
+    monkeypatch.setattr(yt, 'get_builtin_yt_dlp_version', lambda tools_dir=None: '2026.12.10')
+    monkeypatch.setattr(yt, 'get_builtin_ejs_version', lambda tools_dir=None: '0.9.0')
+
+    staging = (tmp_path if candidate == 'outside' else tools_dir) / '.yt-dlp-staging-test'
+    staging.mkdir()
+    version = '2026.12.10' if candidate == 'same-version' else '2026.12.20'
+    if candidate != 'incomplete':
+        package = staging / 'yt_dlp'
+        package.mkdir()
+        (package / '__init__.py').touch()
+    (staging / 'manifest.json').write_text(json.dumps({'yt_dlp_version': version}), encoding='utf-8')
+    marker = yt._get_pending_update_marker_path(override)
+    marker.write_text(
+        json.dumps({'staging_dir': os.path.relpath(staging, tools_dir), 'yt_dlp_version': version}),
+        encoding='utf-8',
+    )
+
+    result = yt.activate_yt_dlp_override(tools_dir)
+
+    assert result['source'] == 'builtin'
+    assert result['current_version'] == '2026.12.10'
+    assert not marker.exists()
+    assert staging.exists() == (candidate == 'outside')
+    assert not (override / 'yt_dlp').exists()
+
+
+@pytest.mark.parametrize('plugin', ['general', 'twitch', 'youtube'])
+def test_plugins_switch_to_latest_yt_dlp_and_track_public_operations(monkeypatch, plugin):
+    from importlib import import_module
+    from types import ModuleType, SimpleNamespace
+
+    plugin_mod = import_module(f'biliup.plugins.{plugin}')
+    old = ModuleType('yt_dlp')
+    old.YoutubeDL = MagicMock(side_effect=AssertionError('stale yt-dlp was used'))
+    latest = ModuleType('yt_dlp')
+    latest.utils = SimpleNamespace(DownloadError=type('DownloadError', (Exception,), {}))
+    latest.YoutubeDL = MagicMock()
+    downloader = latest.YoutubeDL.return_value.__enter__.return_value
+    monkeypatch.setattr(plugin_mod, 'yt_dlp', old)
+    monkeypatch.setattr(plugin_mod, 'get_yt_dlp', lambda: latest)
+
+    active_during_call = []
+
+    def while_tracked(*args, **kwargs):
+        active_during_call.append(yt.has_active_yt_dlp_jobs())
+        if plugin == 'general':
+            raise latest.utils.DownloadError('offline')
+        if plugin == 'youtube':
+            return {'live_status': 'not_live'}
+
+    url = 'https://example.test/stream'
+    if plugin == 'twitch':
+        stream = plugin_mod.TwitchVideos('test', url)
+        stream.twitch_download_entry = {'id': '123'}
+        downloader.record_download_archive.side_effect = while_tracked
+        stream.download_success_callback()
+        downloader.record_download_archive.assert_called_once_with({'id': '123'})
+        latest.YoutubeDL.assert_called_once_with({'download_archive': 'archive.txt'})
+    else:
+        if plugin == 'general':
+            stream = plugin_mod.YDownload('test', url)
+        else:
+            stream = plugin_mod.YoutubeLive('test', url)
+            monkeypatch.setattr(
+                plugin_mod, 'build_youtube_ydl_opts',
+                lambda opts, *, cfg, for_download: {**opts, 'js_runtimes': {'node': {}}},
+            )
+        downloader.extract_info.side_effect = while_tracked
+        assert asyncio.run(stream.acheck_stream()) is False
+        downloader.extract_info.assert_called_once_with(url, download=False)
+        if plugin == 'youtube':
+            assert latest.YoutubeDL.call_args.args[0]['js_runtimes'] == {'node': {}}
+
+    old.YoutubeDL.assert_not_called()
+    assert active_during_call == [True]
+    assert not yt.has_active_yt_dlp_jobs()
+
+
+@pytest.mark.parametrize('sigterm', [True, False], ids=['sigterm', 'external-cancellation'])
+def test_main_cleans_up_if_cancelled_during_web_startup(tmp_path, monkeypatch, sigterm):
+    from types import SimpleNamespace
+
+    import biliup.__main__ as main_mod
+    import biliup.app as app_mod
+    import biliup.web as web_mod
+
+    monkeypatch.chdir(tmp_path)
+    event_manager = MagicMock()
+    cleanup = MagicMock()
+    detector = MagicMock()
+    monkeypatch.setattr(app_mod, 'event_manager', event_manager)
+    monkeypatch.setattr(main_mod, 'AutoReload', detector)
+    monkeypatch.setattr(yt, 'activate_yt_dlp_override', MagicMock())
+    monkeypatch.setattr(yt, '_cleanup_managed_processes', cleanup)
+    monkeypatch.setattr('biliup.engine.download.recover_stale_mesio_tmp', MagicMock())
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        register = MagicMock()
+        remove = MagicMock()
+        monkeypatch.setattr(loop, 'add_signal_handler', register)
+        monkeypatch.setattr(loop, 'remove_signal_handler', remove)
+
+        async def start_web(args):
+            register.assert_called_once()
+            if sigterm:
+                handler = register.call_args.args[1]
+                handler()
+                handler()
+            else:
+                asyncio.current_task().cancel()
+            await asyncio.sleep(0)
+
+        monkeypatch.setattr(web_mod, 'service', start_web)
+        args = SimpleNamespace(no_http=False)
+        if sigterm:
+            await main_mod.main(args)
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                await main_mod.main(args)
+        remove.assert_called_once_with(main_mod.signal.SIGTERM)
+
+    asyncio.run(run())
+    event_manager.start.assert_called_once_with()
+    event_manager.stop.assert_called_once_with()
+    cleanup.assert_called_once_with()
+    detector.assert_not_called()
+
+
+@pytest.mark.parametrize('operation', ['check', 'update'])
+@pytest.mark.parametrize('proxy_override', [None, ' socks5h://127.0.0.1:1080 '], ids=['use-saved', 'override'])
+def test_web_youtube_update_proxy_is_request_local(monkeypatch, operation, proxy_override):
+    from aiohttp.test_utils import make_mocked_request
+    import biliup.web as web_mod
+
+    saved_proxy = 'http://127.0.0.1:9999'
+    monkeypatch.setitem(web_mod.config.data, 'youtube_tool_proxy', saved_proxy)
+    call = MagicMock(return_value={'ok': True})
+    if operation == 'check':
+        path = '/v1/youtube/yt-dlp/check-update'
+        handler = web_mod.youtube_check_yt_dlp_update
+        monkeypatch.setattr(yt, 'check_yt_dlp_update', call)
+    else:
+        path = '/v1/youtube/yt-dlp/update'
+        handler = web_mod.youtube_update_yt_dlp
+        monkeypatch.setattr(yt, 'update_yt_dlp', call)
+
+    async def run():
+        req = make_mocked_request('POST', path)
+
+        async def request_json():
+            return {} if proxy_override is None else {'proxy': proxy_override}
+
+        req.json = request_json
+        response = await handler(req)
+        assert response.status == 200
+        assert json.loads(response.text) == {'ok': True}
+
+    asyncio.run(run())
+    call.assert_called_once()
+    effective_cfg = call.call_args.args[0]
+    assert effective_cfg['youtube_tool_proxy'] == (proxy_override.strip() if proxy_override else saved_proxy)
+    assert web_mod.config.data['youtube_tool_proxy'] == saved_proxy
