@@ -43,9 +43,10 @@ BGUTIL_DENO_LATEST_API = 'https://api.github.com/repos/Brainicism/bgutil-ytdlp-p
 _ALLOWED_PROXY_SCHEMES = frozenset({'http', 'https', 'socks4', 'socks4a', 'socks5', 'socks5h'})
 _MANAGED_LOOPBACK_HOSTS = frozenset({'127.0.0.1', 'localhost', '::1'})
 _MIN_RUNTIME_VERSIONS: Dict[str, Tuple[int, ...]] = {
-    'deno': (2, 0, 0),
-    'node': (20, 0, 0),
-    'bun': (1, 0, 31),
+    'deno': (2, 3, 0),
+    'node': (22, 0, 0),
+    'bun': (1, 2, 11),
+    'quickjs': (2023, 12, 9),
 }
 _DENO_DOWNLOAD_BACKOFF_SECONDS = 300.0
 _EXCLUDED_BINARY_EXTENSIONS = (
@@ -141,14 +142,14 @@ def validate_proxy_url(proxy: Optional[str]) -> Optional[str]:
     parsed = urllib.parse.urlparse(val)
     if parsed.scheme.lower() not in _ALLOWED_PROXY_SCHEMES or not parsed.hostname:
         raise ValueError(
-            f'代理地址格式无效（仅支持 http/https/socks4/socks5 协议且需包含主机名）: {val}'
+            '代理地址格式无效（仅支持 http/https/socks4/socks5 协议且需包含主机名）'
         )
     try:
         port = parsed.port
     except ValueError as exc:
-        raise ValueError(f'代理地址端口号无效: {val}') from exc
+        raise ValueError('代理地址端口号无效') from exc
     if port == 0:
-        raise ValueError(f'代理地址端口号无效: {val}')
+        raise ValueError('代理地址端口号无效')
     return val
 
 
@@ -171,6 +172,8 @@ def _build_requests_session(proxy: Optional[str] = None) -> requests.Session:
     session.headers.update({'User-Agent': 'biliup-youtube-tools/1.0'})
     proxy_val = validate_proxy_url(proxy)
     if proxy_val:
+        # Explicit proxy must take precedence over environment HTTP_PROXY/HTTPS_PROXY
+        session.trust_env = False
         session.proxies = {
             'http': proxy_val,
             'https': proxy_val,
@@ -697,9 +700,10 @@ def update_yt_dlp(
             if not latest_version:
                 raise RuntimeError('无法从 PyPI 获取最新 yt-dlp 版本号')
 
-            if _parse_version_tuple(latest_version) <= _parse_version_tuple(state['builtin_version']):
-                with _yt_dlp_update_lock:
-                    if override_dir.exists():
+            if _parse_version_tuple(latest_version) <= _parse_version_tuple(state['current_version']):
+                # Keep newer local override intact even if PyPI yanked/reverted a release
+                if state['source'] == 'builtin' and override_dir.exists():
+                    with _yt_dlp_update_lock:
                         with _active_jobs_lock:
                             if _active_yt_dlp_jobs > 0:
                                 global _pending_obsolete_cleanup
@@ -708,17 +712,7 @@ def update_yt_dlp(
                                 _set_override_sys_path(None)
                                 _evict_yt_dlp_modules_locked()
                                 shutil.rmtree(override_dir, ignore_errors=True)
-                return {
-                    'updated': False,
-                    'reloaded': False,
-                    'current_version': state['builtin_version'],
-                    'current_ejs_version': state['builtin_ejs_version'],
-                    'latest_version': latest_version,
-                    'source': 'builtin',
-                    'message': f'内置 yt-dlp ({state["builtin_version"]}) 已是最新版本，无需重复下载。',
-                }
-
-            if _parse_version_tuple(latest_version) <= _parse_version_tuple(state['current_version']):
+                label = '内置' if state['source'] == 'builtin' else '当前本地更新版'
                 return {
                     'updated': False,
                     'reloaded': False,
@@ -727,7 +721,7 @@ def update_yt_dlp(
                     'latest_version': latest_version,
                     'source': state['source'],
                     'override_dir': str(override_dir),
-                    'message': f'当前本地更新版 yt-dlp ({state["current_version"]}) 已是最新版本，无需重复下载。',
+                    'message': f'{label} yt-dlp ({state["current_version"]}) 已是最新或更高版本，无需重复下载。',
                 }
 
             yt_dlp_whl_url, yt_dlp_sha256 = _select_pure_python_wheel(payload.get('urls') or [])
@@ -861,8 +855,26 @@ def _normalize_supported_arch() -> str:
     raise RuntimeError(f'暂不支持自动下载当前 CPU 架构 ({platform.system()}/{platform.machine()})，请手动安装并配置路径')
 
 
+def _get_min_runtime_version(name: str) -> Optional[Tuple[int, ...]]:
+    try:
+        import yt_dlp.utils._jsruntime as jr
+        cls_map = {
+            'deno': getattr(jr, 'DenoJsRuntime', None),
+            'node': getattr(jr, 'NodeJsRuntime', None),
+            'bun': getattr(jr, 'BunJsRuntime', None),
+            'quickjs': getattr(jr, 'QuickJsRuntime', None),
+        }
+        cls = cls_map.get(name)
+        min_ver = getattr(cls, 'MIN_SUPPORTED_VERSION', None) if cls is not None else None
+        if isinstance(min_ver, tuple) and min_ver:
+            return min_ver
+    except Exception:
+        pass
+    return _MIN_RUNTIME_VERSIONS.get(name)
+
+
 def _is_runtime_version_supported(name: str, version_str: str) -> bool:
-    min_ver = _MIN_RUNTIME_VERSIONS.get(name)
+    min_ver = _get_min_runtime_version(name)
     if not min_ver or not version_str:
         return True
     parsed = _parse_version_tuple(version_str)
@@ -891,7 +903,9 @@ def _ensure_managed_deno(cfg: Optional[Dict[str, Any]] = None, tools_dir: Option
     deno_bin = deno_dir / exe_name
     if deno_bin.is_file():
         ver = _probe_binary_version(str(deno_bin))
-        return RuntimeInfo(name='deno', path=str(deno_bin.resolve()), version=ver, source='managed', downloaded=False)
+        if ver and _is_runtime_version_supported('deno', ver):
+            return RuntimeInfo(name='deno', path=str(deno_bin.resolve()), version=ver, source='managed', downloaded=False)
+        logger.warning(f'[YouTube工具] 本地缓存的 Deno 校验失败或版本过低 ({ver!r})，将重新下载')
 
     proxy = _get_effective_proxy(cfg)
     mirror = _get_effective_mirror(cfg)
@@ -930,6 +944,8 @@ def _ensure_managed_deno(cfg: Optional[Dict[str, Any]] = None, tools_dir: Option
             shutil.move(str(matches[0]), str(extracted_bin))
         _make_executable(extracted_bin)
         ver = _probe_binary_version(str(extracted_bin))
+        if not ver:
+            raise RuntimeError(f'下载的 Deno 无法执行或版本探测失败: {extracted_bin}')
         _write_manifest(
             staging_dir / 'manifest.json',
             {
@@ -970,12 +986,13 @@ def ensure_js_runtime(
                 f'[YouTube工具] 自定义 JS 运行时路径文件名不受支持（仅允许 deno/node/bun/qjs/quickjs）: {custom_path}，将回退到自动检测'
             )
         elif os.path.isfile(custom_path):
-            ver = _probe_binary_version(custom_path)
+            resolved_custom = str(Path(custom_path).resolve())
+            ver = _probe_binary_version(resolved_custom)
             if not _is_runtime_version_supported(kind, ver):
                 logger.warning(
-                    f'[YouTube工具] 自定义 {kind} 版本过低 ({ver})，yt-dlp-ejs 要求最低版本 {_MIN_RUNTIME_VERSIONS[kind]}，将尝试继续使用'
+                    f'[YouTube工具] 自定义 {kind} 版本过低 ({ver})，yt-dlp-ejs 要求最低版本 {_get_min_runtime_version(kind)}，将尝试继续使用'
                 )
-            return RuntimeInfo(name=kind, path=custom_path, version=ver, source='custom', downloaded=False)
+            return RuntimeInfo(name=kind, path=resolved_custom, version=ver, source='custom', downloaded=False)
         else:
             logger.warning(f'[YouTube工具] 自定义 JS 运行时路径不存在: {custom_path}，将回退到自动检测')
 
@@ -1579,8 +1596,13 @@ def build_youtube_ydl_opts(
         bg_args = dict(extractor_args.get('youtubepot-bgutilhttp') or {})
         bg_args['base_url'] = [pot_info.base_url]
         extractor_args['youtubepot-bgutilhttp'] = bg_args
-    elif pot_info.error:
-        logger.warning(f'[YouTube工具] PO Token 服务不可用，本次降级继续执行: {pot_info.error}')
+    else:
+        # Prevent installed bgutil plugin from falling back to its default http://127.0.0.1:4416
+        yt_args = dict(extractor_args.get('youtube') or {})
+        yt_args['fetch_pot'] = ['never']
+        extractor_args['youtube'] = yt_args
+        if pot_info.error:
+            logger.warning(f'[YouTube工具] PO Token 服务不可用，本次降级继续执行: {pot_info.error}')
 
     if extractor_args:
         opts['extractor_args'] = extractor_args

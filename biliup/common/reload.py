@@ -30,11 +30,23 @@ class AutoReload(Timer):
         """Iterator to module's source filename of sys.modules (built-in
         excluded).
         """
+        yt_override_prefix = None
+        yt_tools = sys.modules.get('biliup.common.youtube_tools')
+        if yt_tools is not None and hasattr(yt_tools, '_get_yt_dlp_override_dir'):
+            try:
+                yt_override_prefix = os.path.normcase(str(yt_tools._get_yt_dlp_override_dir().resolve()))
+            except Exception:
+                yt_override_prefix = None
+
         for module in list(sys.modules.values()):
             filename = getattr(module, '__file__', None)
             if filename:
                 if filename[-4:] in ('.pyo', '.pyc'):
                     filename = filename[:-1]
+                if yt_override_prefix:
+                    norm = os.path.normcase(os.path.abspath(filename))
+                    if norm == yt_override_prefix or norm.startswith(yt_override_prefix + os.sep):
+                        continue
                 yield filename
 
     def _is_any_file_changed(self):

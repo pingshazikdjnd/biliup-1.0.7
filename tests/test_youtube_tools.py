@@ -300,15 +300,24 @@ def test_check_update_deferred_swap_repeat_skip_and_plugin_finder_cleanup(tmp_pa
 
 
 def test_validation_guards_proxy_mirror_arch_and_custom_runtime_path(tmp_path, monkeypatch, caplog):
-    with pytest.raises(ValueError, match='代理地址格式无效'):
-        yt.validate_proxy_url('ftp://127.0.0.1:21')
+    with pytest.raises(ValueError, match='代理地址格式无效') as exc_scheme:
+        yt.validate_proxy_url('ftp://secretuser:secretpass@127.0.0.1:21')
+    assert 'secretpass' not in str(exc_scheme.value)
     with pytest.raises(ValueError, match='代理地址格式无效'):
         yt.validate_proxy_url('file:///etc/passwd')
-    with pytest.raises(ValueError, match='端口号无效'):
-        yt.validate_proxy_url('http://127.0.0.1:99999')
+    with pytest.raises(ValueError, match='端口号无效') as exc_port:
+        yt.validate_proxy_url('http://secretuser:secretpass@127.0.0.1:99999')
+    assert 'secretpass' not in str(exc_port.value)
     with pytest.raises(ValueError, match='端口号无效'):
         yt.validate_proxy_url('http://127.0.0.1:0')
     assert yt.validate_proxy_url('socks5h://127.0.0.1:10808') == 'socks5h://127.0.0.1:10808'
+
+    # Explicit proxy disables trust_env so it takes precedence over HTTPS_PROXY
+    with yt._build_requests_session('http://127.0.0.1:7890') as explicit_sess:
+        assert explicit_sess.trust_env is False
+        assert explicit_sess.proxies['https'] == 'http://127.0.0.1:7890'
+    with yt._build_requests_session(None) as env_sess:
+        assert env_sess.trust_env is True
 
     # Mirror MUST be HTTPS (reject plain HTTP and other schemes)
     with pytest.raises(ValueError, match='https://'):
@@ -396,9 +405,21 @@ def test_js_runtime_reuses_supported_host_node_and_skips_old_node(tmp_path, monk
     assert info.downloaded is False
     assert download_called is False
 
-    # Old Node v18.19.0 is below yt-dlp-ejs minimum (20.0.0) -> skipped in node mode
-    monkeypatch.setattr(yt, '_probe_binary_version', lambda path, args=None: 'v18.19.0')
+    # Old Node v20.19.0 is below yt-dlp 2026.12.06 minimum (22.0.0) -> skipped in node mode
+    monkeypatch.setattr(yt, '_probe_binary_version', lambda path, args=None: 'v20.19.0')
     assert yt.ensure_js_runtime({'youtube_ejs_runtime': 'node'}, tools_dir=tools_dir) is None
+
+    # Relative custom path is resolved to absolute path before returning
+    rel_dir = tmp_path / 'rel_bin'
+    rel_dir.mkdir()
+    rel_deno = rel_dir / 'deno'
+    rel_deno.write_bytes(b'fake')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(yt, '_probe_binary_version', lambda path, args=None: 'deno 2.9.8')
+    rel_info = yt.ensure_js_runtime({'youtube_js_runtime_path': 'rel_bin/deno'}, tools_dir=tools_dir)
+    assert rel_info is not None
+    assert Path(rel_info.path).is_absolute()
+    assert rel_info.path == str(rel_deno.resolve())
 
 
 def test_js_runtime_downloads_deno_with_sha256_and_backoff_on_failure(tmp_path, monkeypatch):
@@ -745,6 +766,20 @@ def test_pot_provider_external_connects_cleanly(tmp_path, monkeypatch):
     )
     assert opts['extractor_args'] == {'youtubepot-bgutilhttp': {'base_url': ['http://192.168.1.50:4416']}}
 
+    # When external PO Token health check fails, explicitly disable fetch_pot so bgutil doesn't default to 127.0.0.1:4416
+    monkeypatch.setattr(yt, '_ping_pot_server', lambda url, timeout=2.0: (False, ''))
+    opts_down = yt.build_youtube_ydl_opts(
+        {},
+        cfg={
+            'youtube_ejs_runtime': 'auto',
+            'youtube_pot_provider': 'external',
+            'youtube_pot_server_url': 'http://192.168.1.50:4417',
+        },
+        for_download=False,
+        tools_dir=tools_dir,
+    )
+    assert opts_down['extractor_args'] == {'youtube': {'fetch_pot': ['never']}}
+
 
 def test_ping_pot_server_disables_trust_env_for_both_loopback_and_external(monkeypatch):
     seen = []
@@ -781,6 +816,7 @@ def test_ping_pot_server_disables_trust_env_for_both_loopback_and_external(monke
 
 def test_bgutil_rs_root_zip_extraction_no_same_file_error_and_hung_respawn(tmp_path, monkeypatch):
     tools_dir = tmp_path / 'youtube_tools'
+    monkeypatch.setattr(yt.platform, 'machine', lambda: 'x86_64')
     exe_name = 'bgutil-pot.exe' if os.name == 'nt' else 'bgutil-pot'
     zip_bytes = _make_zip_bytes({exe_name: b'root-level-bgutil-binary'})
     zip_sha = hashlib.sha256(zip_bytes).hexdigest()
@@ -821,6 +857,7 @@ def test_bgutil_rs_root_zip_extraction_no_same_file_error_and_hung_respawn(tmp_p
     bin_path, downloaded = yt._ensure_bgutil_rs_binary({}, tools_dir=tools_dir)
     assert downloaded is True
     assert bin_path.is_file()
+    assert bin_path.read_bytes() == b'root-level-bgutil-binary'
 
     # Simulate hung managed process on same port -> must be terminated before respawn
     procs = []
@@ -853,7 +890,8 @@ def test_bgutil_rs_root_zip_extraction_no_same_file_error_and_hung_respawn(tmp_p
     procs[0].terminate.assert_called_once()
 
 
-def test_reload_restart_cleans_up_managed_processes(monkeypatch):
+def test_reload_restart_cleans_up_managed_processes(tmp_path, monkeypatch):
+    import types
     import biliup.common.reload as reload_mod
 
     cleaned = []
@@ -864,6 +902,16 @@ def test_reload_restart_cleans_up_managed_processes(monkeypatch):
 
     reload_mod._restart_process()
     assert cleaned == [True]
+
+    # AutoReload._iter_module_files must skip managed yt-dlp override files
+    override_file = yt._get_yt_dlp_override_dir() / 'yt_dlp' / '__init__.py'
+    override_file.parent.mkdir(parents=True, exist_ok=True)
+    override_file.write_text('# override\n', encoding='utf-8')
+    fake_mod = types.ModuleType('yt_dlp_test_override_skip')
+    fake_mod.__file__ = str(override_file)
+    monkeypatch.setitem(sys.modules, 'yt_dlp_test_override_skip', fake_mod)
+    watched = [os.path.normcase(os.path.abspath(p)) for p in reload_mod.AutoReload._iter_module_files()]
+    assert os.path.normcase(str(override_file.resolve())) not in watched
 
 
 def test_web_youtube_endpoints_post_validation_502_on_upstream_valueerror_and_cleanup(monkeypatch):
