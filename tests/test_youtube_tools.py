@@ -35,6 +35,7 @@ def _reset_youtube_tools_state(tmp_path, monkeypatch):
     monkeypatch.setattr(yt, '_pending_yt_dlp_reload', False)
     monkeypatch.setattr(yt, '_pending_override_swap', None)
     monkeypatch.setattr(yt, '_pending_obsolete_cleanup', None)
+    monkeypatch.setattr(yt, '_last_deferred_update_error', None)
     monkeypatch.setattr(yt, '_deno_download_backoff', None)
     yt._binary_version_cache.clear()
     orig_sys_path = list(sys.path)
@@ -457,9 +458,11 @@ def test_js_runtime_reuses_supported_host_node_and_skips_old_node(tmp_path, monk
 
 def test_js_runtime_downloads_deno_with_sha256_and_backoff_on_failure(tmp_path, monkeypatch):
     tools_dir = tmp_path / 'youtube_tools'
+    monkeypatch.setattr(yt.platform, 'system', lambda: 'Linux')
+    monkeypatch.setattr(yt.platform, 'machine', lambda: 'x86_64')
     monkeypatch.setattr(yt, '_find_system_binary', lambda name: None)
     monkeypatch.setattr(yt, '_probe_binary_version', lambda path, args=None: 'deno 2.9.8')
-    exe_name = 'deno.exe' if os.name == 'nt' else 'deno'
+    exe_name = 'deno'
     deno_zip = _make_zip_bytes({exe_name: b'fake-deno-binary'})
     deno_sha = hashlib.sha256(deno_zip).hexdigest()
 
@@ -554,6 +557,8 @@ def test_pot_provider_bgutil_rs_lifecycle_port_change_invalid_config_and_timeout
     tmp_path, monkeypatch, caplog
 ):
     tools_dir = tmp_path / 'youtube_tools'
+    monkeypatch.setattr(yt.platform, 'system', lambda: 'Linux')
+    monkeypatch.setattr(yt.platform, 'machine', lambda: 'x86_64')
     monkeypatch.setattr(yt, '_find_system_binary', lambda name: '/usr/local/bin/deno' if name == 'deno' else None)
     monkeypatch.setattr(yt, '_probe_binary_version', lambda path, args=None: 'deno 2.9.8')
 
@@ -699,17 +704,19 @@ def test_pot_provider_bgutil_deno_no_master_fallback_sets_deno_dir_and_port(
             resp = MagicMock()
             resp.status_code = 200
             resp.raise_for_status.return_value = None
-            resp.json.return_value = {'tag_name': '1.2.2'}
+            resp.json.return_value = {'tag_name': '2.0.2'}
             return resp
 
     monkeypatch.setattr(yt, '_build_requests_session', lambda proxy=None: FakeSession())
 
     repo_zip = _make_zip_bytes({
-        'bgutil-ytdlp-pot-provider-1.2.2/server/src/main.ts': b'console.log("ok");\n',
-        'bgutil-ytdlp-pot-provider-1.2.2/server/deno.json': b'{}\n',
+        'bgutil-ytdlp-pot-provider-2.0.2/server/src/main.ts': b'program.option("-H, --host <HOST>");\n',
+        'bgutil-ytdlp-pot-provider-2.0.2/server/deno.json': b'{}\n',
     })
+    downloaded_urls = []
 
     def _fake_download(url, dest, proxy=None, expected_sha256=None, timeout=120):
+        downloaded_urls.append(url)
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(repo_zip)
         return dest
@@ -728,13 +735,21 @@ def test_pot_provider_bgutil_deno_no_master_fallback_sets_deno_dir_and_port(
             'youtube_js_runtime_path': str(fake_node),
             'youtube_pot_provider': 'bgutil-deno',
             'youtube_pot_server_url': 'http://127.0.0.1:4417',
+            'youtube_github_mirror': 'https://gh-proxy.com',
         },
         tools_dir=tools_dir,
     )
     assert failed_info.available is False
     assert not (tools_dir / 'bgutil-deno').exists()
+    # Must bypass unverified mirror for bgutil-deno tag source zip (no upstream SHA256)
+    assert downloaded_urls[-1] == 'https://github.com/Brainicism/bgutil-ytdlp-pot-provider/archive/refs/tags/2.0.2.zip'
 
-    # deno install succeeds; must use real deno, set DENO_DIR under tools_dir, and pass --port 4417
+    # Pre-2.0 cached server lacking --host flag must be treated as obsolete and replaced
+    stale_entry = tools_dir / 'bgutil-deno' / 'server' / 'src' / 'main.ts'
+    stale_entry.parent.mkdir(parents=True, exist_ok=True)
+    stale_entry.write_text('console.log("legacy 1.2.2 without host option");\n', encoding='utf-8')
+
+    # deno install succeeds; must use real deno, set DENO_DIR under tools_dir, and pass --host 127.0.0.1 --port 4417
     install_calls = []
     install_envs = []
 
@@ -768,6 +783,7 @@ def test_pot_provider_bgutil_deno_no_master_fallback_sets_deno_dir_and_port(
                 'youtube_js_runtime_path': str(fake_node),
                 'youtube_pot_provider': 'bgutil-deno',
                 'youtube_pot_server_url': 'http://127.0.0.1:4417',
+                'youtube_github_mirror': 'https://gh-proxy.com',
             },
             for_download=True,
             tools_dir=tools_dir,
@@ -776,9 +792,10 @@ def test_pot_provider_bgutil_deno_no_master_fallback_sets_deno_dir_and_port(
     assert opts['extractor_args'] == {'youtubepot-bgutilhttp': {'base_url': ['http://127.0.0.1:4417']}}
     assert install_calls[0][:3] == ['/usr/local/bin/deno', 'install', '--allow-scripts=npm:canvas']
     assert str(tools_dir.resolve()) in install_envs[0].get('DENO_DIR', '')
-    assert spawned_cmds[0] == ['/usr/local/bin/deno', 'run', '-A', 'src/main.ts', '--port', '4417']
+    assert spawned_cmds[0] == ['/usr/local/bin/deno', 'run', '-A', 'src/main.ts', '--host', '127.0.0.1', '--port', '4417']
     assert str((tools_dir / 'bgutil-deno' / 'deno_cache').resolve()) == spawned_envs[0].get('DENO_DIR')
     assert 'Brainicism/bgutil-ytdlp-pot-provider' in caplog.text
+    assert '--host' in stale_entry.read_text(encoding='utf-8')
 
 
 def test_pot_provider_external_connects_cleanly(tmp_path, monkeypatch):
@@ -978,6 +995,172 @@ def test_managed_pot_provider_normalizes_implicit_port_for_checks_and_client(tmp
     assert info_ext.available is True
     assert info_ext.base_url == 'https://pot.example.com'
     assert ext_ping_urls == ['https://pot.example.com']
+
+    # Managed providers reject HTTPS URLs because local servers serve plaintext HTTP only
+    for managed_provider in ('bgutil-rs', 'bgutil-deno'):
+        info_https = yt.ensure_pot_provider(
+            {'youtube_pot_provider': managed_provider, 'youtube_pot_server_url': 'https://127.0.0.1:4417'},
+            tools_dir=tools_dir,
+        )
+        assert info_https.available is False
+        assert 'http://' in info_https.error
+
+
+def test_deferred_swap_failure_preserves_job_outcome_and_persisted_update_recovers_on_restart(
+    tmp_path, monkeypatch
+):
+    tools_dir = tmp_path / 'youtube_tools'
+    override_dir = tools_dir / 'yt-dlp'
+    (override_dir / 'yt_dlp').mkdir(parents=True)
+    (override_dir / 'yt_dlp' / '__init__.py').write_text('__version__ = "2026.12.10"\n', encoding='utf-8')
+    yt._write_manifest(override_dir / 'manifest.json', {'yt_dlp_version': '2026.12.10', 'yt_dlp_ejs_version': '0.9.0'})
+
+    monkeypatch.setattr(yt, 'get_builtin_yt_dlp_version', lambda tools_dir=None: '2026.12.06')
+    monkeypatch.setattr(yt, 'get_builtin_ejs_version', lambda tools_dir=None: '0.9.0')
+
+    # 1) Deferred install failure during track_yt_dlp_job() finally must NOT fail the completed job
+    failing_staging = tools_dir / '.yt-dlp-staging-fail'
+    (failing_staging / 'yt_dlp').mkdir(parents=True)
+    (failing_staging / 'yt_dlp' / '__init__.py').write_text('__version__ = "2026.12.25"\n', encoding='utf-8')
+    yt._write_manifest(failing_staging / 'manifest.json', {'yt_dlp_version': '2026.12.25', 'yt_dlp_ejs_version': '0.9.2'})
+    yt._write_pending_update_marker(override_dir, failing_staging, '2026.12.25', '0.9.2')
+
+    monkeypatch.setattr(yt, '_atomic_replace_dir', lambda src, dst: (_ for _ in ()).throw(OSError('locked')))
+    job_result = None
+    with yt.track_yt_dlp_job():
+        yt._pending_override_swap = (failing_staging, override_dir)
+        job_result = 'job-ok'
+    assert job_result == 'job-ok'
+    assert yt._last_deferred_update_error == 'locked'
+    assert not failing_staging.exists()
+    assert not yt._get_pending_update_marker_path(override_dir).exists()
+
+    # Original job exception must also be preserved instead of replaced by deferred swap error
+    failing_staging2 = tools_dir / '.yt-dlp-staging-fail2'
+    (failing_staging2 / 'yt_dlp').mkdir(parents=True)
+    with pytest.raises(RuntimeError, match='original-job-error'):
+        with yt.track_yt_dlp_job():
+            yt._pending_override_swap = (failing_staging2, override_dir)
+            raise RuntimeError('original-job-error')
+
+    # 2) Persisted staged update recovers automatically on startup (simulate restart clearing in-memory state)
+    monkeypatch.undo()
+    monkeypatch.setenv(yt.DEFAULT_TOOLS_DIR_ENV, str(tools_dir))
+    monkeypatch.setattr(yt, 'get_builtin_yt_dlp_version', lambda tools_dir=None: '2026.12.06')
+    monkeypatch.setattr(yt, 'get_builtin_ejs_version', lambda tools_dir=None: '0.9.0')
+
+    persisted_staging = tools_dir / '.yt-dlp-staging-recover'
+    (persisted_staging / 'yt_dlp').mkdir(parents=True)
+    (persisted_staging / 'yt_dlp' / '__init__.py').write_text('__version__ = "2026.12.28"\n', encoding='utf-8')
+    yt._write_manifest(persisted_staging / 'manifest.json', {'yt_dlp_version': '2026.12.28', 'yt_dlp_ejs_version': '0.9.3'})
+    yt._write_pending_update_marker(override_dir, persisted_staging, '2026.12.28', '0.9.3')
+    yt._pending_override_swap = None
+
+    recovered = yt.activate_yt_dlp_override(tools_dir)
+    assert recovered['source'] == 'override'
+    assert recovered['current_version'] == '2026.12.28'
+    assert not persisted_staging.exists()
+    assert not yt._get_pending_update_marker_path(override_dir).exists()
+
+
+def test_update_yt_dlp_rechecks_installed_version_under_lock_to_prevent_downgrade(tmp_path, monkeypatch):
+    tools_dir = tmp_path / 'youtube_tools'
+    override_dir = tools_dir / 'yt-dlp'
+    (override_dir / 'yt_dlp').mkdir(parents=True)
+    (override_dir / 'yt_dlp' / '__init__.py').write_text('__version__ = "2026.12.10"\n', encoding='utf-8')
+    yt._write_manifest(override_dir / 'manifest.json', {'yt_dlp_version': '2026.12.10', 'yt_dlp_ejs_version': '0.9.0'})
+
+    monkeypatch.setattr(yt, 'get_builtin_yt_dlp_version', lambda tools_dir=None: '2026.12.06')
+    monkeypatch.setattr(yt, 'get_builtin_ejs_version', lambda tools_dir=None: '0.9.0')
+
+    yt_whl = _make_zip_bytes({'yt_dlp/__init__.py': b'__version__ = "2026.12.20"\n'})
+    ejs_whl = _make_zip_bytes({'yt_dlp_ejs/__init__.py': b'__version__ = "0.9.1"\n'})
+    yt_meta = {
+        'info': {'version': '2026.12.20', 'requires_dist': ["yt-dlp-ejs==0.9.1; extra == 'default'"]},
+        'urls': [{
+            'packagetype': 'bdist_wheel',
+            'filename': 'yt_dlp-2026.12.20-py3-none-any.whl',
+            'url': 'https://files.pythonhosted.org/yt_dlp.whl',
+            'digests': {'sha256': hashlib.sha256(yt_whl).hexdigest()},
+        }],
+    }
+    ejs_meta = {
+        'info': {'version': '0.9.1'},
+        'urls': [{
+            'packagetype': 'bdist_wheel',
+            'filename': 'yt_dlp_ejs-0.9.1-py3-none-any.whl',
+            'url': 'https://files.pythonhosted.org/yt_dlp_ejs.whl',
+            'digests': {'sha256': hashlib.sha256(ejs_whl).hexdigest()},
+        }],
+    }
+
+    class FakeSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, **kwargs):
+            resp = MagicMock()
+            resp.raise_for_status.return_value = None
+            resp.json.return_value = yt_meta if '/pypi/yt-dlp/' in url else ejs_meta
+            return resp
+
+    monkeypatch.setattr(yt, '_build_requests_session', lambda proxy=None: FakeSession())
+
+    def _fake_download(url, dest, proxy=None, expected_sha256=None, timeout=120):
+        # Simulate newer 2026.12.25 being promoted while this 2026.12.20 download is in flight
+        yt._write_manifest(override_dir / 'manifest.json', {'yt_dlp_version': '2026.12.25', 'yt_dlp_ejs_version': '0.9.2'})
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(yt_whl if 'yt_dlp.whl' in url else ejs_whl)
+        return dest
+
+    monkeypatch.setattr(yt, '_download_file', _fake_download)
+
+    res = yt.update_yt_dlp(cfg={}, tools_dir=tools_dir)
+    assert res['updated'] is False
+    assert res['current_version'] == '2026.12.25'
+    assert yt.get_override_yt_dlp_info(tools_dir)['yt_dlp_version'] == '2026.12.25'
+
+
+def test_pot_child_registered_before_readiness_wait_and_autoreload_respects_active_jobs(tmp_path, monkeypatch):
+    import biliup.common.reload as reload_mod
+
+    tools_dir = tmp_path / 'youtube_tools'
+    rs_bin = tools_dir / 'bgutil-rs' / 'bgutil-pot'
+    rs_bin.parent.mkdir(parents=True)
+    rs_bin.write_text('bin', encoding='utf-8')
+    monkeypatch.setattr(yt, '_ensure_bgutil_rs_binary', lambda cfg, td=None: (rs_bin, False))
+    monkeypatch.setattr(yt, '_ping_pot_server', lambda url, timeout=2.0: (False, ''))
+
+    spawned_proc = MagicMock()
+    spawned_proc.pid = 62000
+    spawned_proc.poll.return_value = None
+    monkeypatch.setattr(yt.subprocess, 'Popen', lambda cmd, **kwargs: spawned_proc)
+
+    def _wait_and_trigger_cleanup(url, proc, timeout=20.0):
+        # Child must already be tracked before readiness finishes so restart cleanup can terminate it
+        assert 'bgutil-rs' in yt._managed_processes
+        yt._cleanup_managed_processes()
+        spawned_proc.poll.return_value = 0
+        return False, ''
+
+    monkeypatch.setattr(yt, '_wait_for_pot_server', _wait_and_trigger_cleanup)
+    info = yt.ensure_pot_provider(
+        {'youtube_pot_provider': 'bgutil-rs', 'youtube_pot_server_url': 'http://127.0.0.1:4416'},
+        tools_dir=tools_dir,
+    )
+    assert info.available is False
+    spawned_proc.terminate.assert_called_once()
+    assert 'bgutil-rs' not in yt._managed_processes
+
+    # AutoReload._work_free() must treat active track_yt_dlp_job() as busy
+    monkeypatch.setattr(reload_mod.os, 'listdir', lambda path='.': [])
+    with yt.track_yt_dlp_job():
+        assert yt.has_active_yt_dlp_jobs() is True
+        assert reload_mod.AutoReload._work_free() is False
+    assert yt.has_active_yt_dlp_jobs() is False
 
 
 def test_reload_restart_cleans_up_managed_processes(tmp_path, monkeypatch):

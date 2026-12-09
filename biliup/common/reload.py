@@ -85,6 +85,9 @@ class AutoReload(Timer):
             with NamedLock('upload_filename'):
                 if context.get('upload_filename'):
                     return False
+            yt_tools = sys.modules.get('biliup.common.youtube_tools')
+            if yt_tools is not None and hasattr(yt_tools, 'has_active_yt_dlp_jobs') and yt_tools.has_active_yt_dlp_jobs():
+                return False
         except Exception:
             logger.exception('检查运行态任务空闲状态失败')
             return False

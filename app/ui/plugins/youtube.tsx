@@ -71,7 +71,23 @@ const YouTube: React.FC<Props> = props => {
     setStatusLoading(true)
     fetcher('/v1/youtube/tools/status')
       .then((res: YoutubeToolsStatus) => {
-        if (active && seq === statusSeqRef.current) setToolsStatus(res)
+        if (!active) return
+        if (seq === statusSeqRef.current) {
+          setToolsStatus(res)
+        } else {
+          // Preserve newer version fields from check-update while backfilling runtime metadata
+          setToolsStatus(prev => (
+            prev
+              ? {
+                  ...res,
+                  ...prev,
+                  detected_system_runtimes: prev.detected_system_runtimes ?? res.detected_system_runtimes,
+                  managed_downloads: prev.managed_downloads ?? res.managed_downloads,
+                  tools_dir: prev.tools_dir ?? res.tools_dir,
+                }
+              : res
+          ))
+        }
       })
       .catch(() => {
         // 忽略首次加载失败，不阻塞设置表单渲染
