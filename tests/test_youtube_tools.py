@@ -162,6 +162,32 @@ def test_yt_dlp_override_installs_meta_path_finder_loads_module_and_cleans_obsol
     assert getattr(loaded_mod, '__override_marker__', None) == '2026.12.20'
     assert str(override_dir.resolve()) in str(Path(loaded_mod.__file__).resolve())
 
+    # New biliup release ships builtin >= override while idle -> removes finder & cleans obsolete override dir immediately
+    monkeypatch.setattr(yt, 'get_builtin_yt_dlp_version', lambda tools_dir=None: '2026.12.20')
+    monkeypatch.setattr(yt, 'get_builtin_ejs_version', lambda tools_dir=None: '0.9.1')
+    state_idle = yt.activate_yt_dlp_override(tools_dir)
+    assert state_idle['source'] == 'builtin'
+    assert yt._pending_obsolete_cleanup is None
+    assert not override_dir.exists()
+    assert str(override_dir.resolve()) not in sys.path
+    assert not any(isinstance(f, yt._YtDlpOverrideFinder) for f in sys.meta_path)
+
+
+def test_yt_dlp_override_defers_obsolete_cleanup_while_job_active(tmp_path, monkeypatch):
+    tools_dir = tmp_path / 'youtube_tools'
+    override_dir = tools_dir / 'yt-dlp'
+    (override_dir / 'yt_dlp').mkdir(parents=True)
+    (override_dir / 'yt_dlp' / '__init__.py').write_text('__override_marker__ = "2026.12.20"\n', encoding='utf-8')
+    yt._write_manifest(
+        override_dir / 'manifest.json',
+        {'yt_dlp_version': '2026.12.20', 'yt_dlp_ejs_version': '0.9.1'},
+    )
+
+    monkeypatch.setattr(yt, 'get_builtin_yt_dlp_version', lambda tools_dir=None: '2026.12.06')
+    monkeypatch.setattr(yt, 'get_builtin_ejs_version', lambda tools_dir=None: '0.9.0')
+    state = yt.activate_yt_dlp_override(tools_dir)
+    assert state['source'] == 'override'
+
     # New biliup release ships builtin >= override while a job is active -> defers cleanup without UnboundLocalError
     monkeypatch.setattr(yt, 'get_builtin_yt_dlp_version', lambda tools_dir=None: '2026.12.20')
     monkeypatch.setattr(yt, 'get_builtin_ejs_version', lambda tools_dir=None: '0.9.1')
@@ -895,6 +921,63 @@ def test_bgutil_rs_root_zip_extraction_no_same_file_error_and_hung_respawn(tmp_p
     assert info2.available is True
     assert len(procs) == 2
     procs[0].terminate.assert_called_once()
+
+
+def test_managed_pot_provider_normalizes_implicit_port_for_checks_and_client(tmp_path, monkeypatch):
+    tools_dir = tmp_path / 'youtube_tools'
+    rs_bin = tools_dir / 'bgutil-rs' / 'bgutil-pot'
+    rs_bin.parent.mkdir(parents=True)
+    rs_bin.write_text('bin', encoding='utf-8')
+
+    monkeypatch.setattr(yt, '_ensure_bgutil_rs_binary', lambda cfg, td=None: (rs_bin, False))
+
+    ping_urls = []
+    wait_urls = []
+    spawned_cmds = []
+
+    def _fake_popen(cmd, **kwargs):
+        spawned_cmds.append(cmd)
+        p = MagicMock()
+        p.pid = 61000 + len(spawned_cmds)
+        p.poll.return_value = None
+        return p
+
+    monkeypatch.setattr(yt.subprocess, 'Popen', _fake_popen)
+    monkeypatch.setattr(yt, '_ping_pot_server', lambda url, timeout=2.0: (ping_urls.append(url) or False, ''))
+    monkeypatch.setattr(yt, '_wait_for_pot_server', lambda url, proc, timeout=20.0: (wait_urls.append(url) or True, '0.2.0'))
+
+    # Managed IPv4 URL without explicit port -> normalized to :4416 everywhere
+    info_v4 = yt.ensure_pot_provider(
+        {'youtube_pot_provider': 'bgutil-rs', 'youtube_pot_server_url': 'http://127.0.0.1'},
+        tools_dir=tools_dir,
+    )
+    assert info_v4.available is True
+    assert info_v4.base_url == 'http://127.0.0.1:4416'
+    assert ping_urls[-1] == 'http://127.0.0.1:4416'
+    assert wait_urls[-1] == 'http://127.0.0.1:4416'
+    assert spawned_cmds[-1][-4:] == ['--host', '127.0.0.1', '--port', '4416']
+
+    # Managed IPv6 loopback URL without explicit port -> normalized to [::1]:4416
+    info_v6 = yt.ensure_pot_provider(
+        {'youtube_pot_provider': 'bgutil-rs', 'youtube_pot_server_url': 'http://[::1]'},
+        tools_dir=tools_dir,
+    )
+    assert info_v6.available is True
+    assert info_v6.base_url == 'http://[::1]:4416'
+    assert ping_urls[-1] == 'http://[::1]:4416'
+    assert wait_urls[-1] == 'http://[::1]:4416'
+    assert spawned_cmds[-1][-4:] == ['--host', '::1', '--port', '4416']
+
+    # External URL without port preserves its standard HTTPS/HTTP port instead of forcing :4416
+    ext_ping_urls = []
+    monkeypatch.setattr(yt, '_ping_pot_server', lambda url, timeout=2.0: (ext_ping_urls.append(url) or True, '1.0.0'))
+    info_ext = yt.ensure_pot_provider(
+        {'youtube_pot_provider': 'external', 'youtube_pot_server_url': 'https://pot.example.com'},
+        tools_dir=tools_dir,
+    )
+    assert info_ext.available is True
+    assert info_ext.base_url == 'https://pot.example.com'
+    assert ext_ping_urls == ['https://pot.example.com']
 
 
 def test_reload_restart_cleans_up_managed_processes(tmp_path, monkeypatch):

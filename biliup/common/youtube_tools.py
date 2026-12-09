@@ -1464,6 +1464,12 @@ def ensure_pot_provider(
             error=f'本地托管 PO Token 服务仅允许绑定本机回环地址 (127.0.0.1 / localhost / ::1)，禁止绑定 {host}；如需连接远程服务请改选 external 模式',
         )
 
+    # Normalize effective bound port into base_url/client_url so health checks and yt-dlp target the actual port (e.g. :4416)
+    parsed_managed = urllib.parse.urlparse(base_url)
+    formatted_host = f'[{host}]' if ':' in host else host
+    base_url = f'{parsed_managed.scheme}://{formatted_host}:{port}'
+    client_url = _get_client_base_url(base_url)
+
     with _tools_lock:
         # Stop any managed process that doesn't match the requested (provider, base_url)
         _stop_managed_processes(keep_provider=provider, keep_url=base_url)
