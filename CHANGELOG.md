@@ -8,6 +8,12 @@
 
 # 更新日志
 
+## 1.3.0
+
+### Minor Changes
+
+- feat(youtube): 支持 JS 挑战引擎、PO Token 防风控服务与 yt-dlp 隔离自更新 (#41)
+
 ## 1.2.5
 
 ### Patch Changes
