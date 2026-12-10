@@ -206,7 +206,7 @@ async def main(args):
         if detector is not None and getattr(detector, 'task', None) is not None and not detector.task.done():
             detector.stop()
         try:
-            event_manager.stop()
+            event_manager.stop(wait=False)
         except Exception:
             pass
         if runner is not None:

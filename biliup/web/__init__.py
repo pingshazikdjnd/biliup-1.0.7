@@ -43,6 +43,7 @@ except ImportError:
 routes = web.RouteTableDef()
 
 _BILI_REQUEST_TIMEOUT = (5, 15)
+_pot_reconcile_rev = 0
 
 
 @contextlib.contextmanager
@@ -862,6 +863,7 @@ async def users(request):
 
 @routes.put('/v1/configuration')
 async def users(request):
+    global _pot_reconcile_rev
     json_data = await request.json()
     with SessionLocal() as db:
         try:
@@ -886,8 +888,10 @@ async def users(request):
         config.load_from_db(db)
     yt_tools = sys.modules.get('biliup.common.youtube_tools')
     if yt_tools is not None and hasattr(yt_tools, 'reconcile_pot_provider_on_config_change'):
+        _pot_reconcile_rev += 1
+        rev = _pot_reconcile_rev
         try:
-            await asyncio.to_thread(yt_tools.reconcile_pot_provider_on_config_change, config.data)
+            await asyncio.to_thread(yt_tools.reconcile_pot_provider_on_config_change, config.data, rev=rev)
         except Exception:
             logger.warning('保存配置后对账 YouTube PO Token 托管服务失败', exc_info=True)
     return web.json_response(resp)
@@ -1500,9 +1504,13 @@ async def service(args):
     else:
         runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, host=args.host, port=args.port)
-    await site.start()
-    log_startup(args.host, args.port)
+    try:
+        site = web.TCPSite(runner, host=args.host, port=args.port)
+        await site.start()
+        log_startup(args.host, args.port)
+    except BaseException:
+        await runner.cleanup()
+        raise
     return runner
 
 

@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Mapping
 import logging
 import subprocess
 import sys
@@ -103,6 +104,23 @@ class AutoReload(Timer):
         while True:
             await asyncio.sleep(self.interval)
             if self._work_free():
+                try:
+                    from biliup.app import context
+                    plugin_info = context.get('PluginInfo') if hasattr(context, 'get') else None
+                    coroutines = getattr(plugin_info, 'coroutines', None) if plugin_info is not None else None
+                    if isinstance(coroutines, Mapping):
+                        for task in list(coroutines.values()):
+                            if task is None:
+                                continue
+                            try:
+                                if callable(getattr(task, 'done', None)) and task.done():
+                                    continue
+                                if callable(getattr(task, 'cancel', None)):
+                                    task.cancel()
+                            except Exception:
+                                logger.debug('重启清理阶段取消探活任务失败', exc_info=True)
+                except Exception:
+                    logger.warning('重启清理阶段清理 PluginInfo.coroutines 失败', exc_info=True)
                 for watched in self.watched:
                     if callable(watched):
                         if asyncio.iscoroutinefunction(watched):

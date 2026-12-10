@@ -66,8 +66,8 @@ class TwitchVideos(DownloadBase):
                                 self.twitch_download_entry = entry
                             return True
                     except Exception as e:
-                        if 'Unauthorized' in str(e):
-                            TwitchUtils.invalid_auth_token()
+                        if 'Unauthorized' in str(e) and auth_token:
+                            TwitchUtils.invalid_auth_token(auth_token)
                             continue
                         else:
                             logger.warning(f"{self.url}：获取错误", exc_info=True)
@@ -225,15 +225,18 @@ class TwitchUtils:
 
     @staticmethod
     def get_auth_token():
-        auth_token = config.get('user', {}).get('twitch_cookie')
-        if TwitchUtils._invalid_auth_token == auth_token:
+        auth_token = (config.get('user') or {}).get('twitch_cookie')
+        if not auth_token or TwitchUtils._invalid_auth_token == auth_token:
             return None
         return auth_token
 
     @staticmethod
-    def invalid_auth_token():
-        TwitchUtils._invalid_auth_token = config.get('user', {}).get('twitch_cookie')
-        logger.warning("Twitch Cookie已失效请及时更换，后续操作将忽略Twitch Cookie")
+    def invalid_auth_token(failed_token=None):
+        current_token = (config.get('user') or {}).get('twitch_cookie')
+        target = current_token if failed_token is None else failed_token
+        if target and current_token == target:
+            TwitchUtils._invalid_auth_token = target
+            logger.warning("Twitch Cookie已失效请及时更换，后续操作将忽略Twitch Cookie")
 
     @staticmethod
     async def post_gql(ops):
@@ -250,16 +253,16 @@ class TwitchUtils:
             ops_list = [ops[i:i + limit] for i in range(0, len(ops), limit)]
             data = []
             for __ops in ops_list:
-                __data = await TwitchUtils.__post_gql(headers, __ops)
+                __data = await TwitchUtils.__post_gql(headers, __ops, auth_token=auth_token)
                 if __data: # 让检测不抛出异常
                     data.extend(__data)
             return data
 
         # 正常下载由上层方法处理
-        return await TwitchUtils.__post_gql(headers, ops)
+        return await TwitchUtils.__post_gql(headers, ops, auth_token=auth_token)
 
     @staticmethod
-    async def __post_gql(headers, ops):
+    async def __post_gql(headers, ops, auth_token=None):
         try:
             _resp = await client.post(
                 'https://gql.twitch.tv/gql',
@@ -269,8 +272,11 @@ class TwitchUtils:
             _resp.raise_for_status()
             gql = _resp.json()
             if isinstance(gql, dict) and gql.get('error') == 'Unauthorized':
-                TwitchUtils.invalid_auth_token()
-                return await TwitchUtils.post_gql(ops)
+                if auth_token:
+                    TwitchUtils.invalid_auth_token(auth_token)
+                    return await TwitchUtils.post_gql(ops)
+                logger.warning(f"Twitch GQL 返回 Unauthorized（未使用有效 auth_token）: {ops}")
+                return {}
             return gql
         except:
             logger.exception(f"Twitch - post_gql: {ops}")

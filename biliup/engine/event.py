@@ -53,13 +53,16 @@ class EventManager(Thread):
             else:
                 handler(event)
 
-    def stop(self):
+    def stop(self, wait: bool = True):
         """停止"""
         # 将事件管理器设为停止
         self.__active = False
         self.__eventQueue.put(None)
         for pool in self._pool.values():
-            pool.shutdown()
+            try:
+                pool.shutdown(wait=wait, cancel_futures=not wait)
+            except TypeError:
+                pool.shutdown(wait=wait)
 
     def add_event_listener(self, type_, handler):
         """绑定事件和监听器处理函数"""

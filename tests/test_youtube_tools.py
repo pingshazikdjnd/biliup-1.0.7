@@ -42,6 +42,8 @@ def _reset_youtube_tools_state(tmp_path, monkeypatch):
     monkeypatch.setattr(yt, '_deno_download_backoff', None)
     monkeypatch.setattr(yt, '_pot_init_backoff', None)
     monkeypatch.setattr(yt, '_pot_config_epoch', 0)
+    monkeypatch.setattr(yt, '_last_pot_reconcile_rev', 0)
+    monkeypatch.setattr(yt, '_pot_shutting_down', False)
     monkeypatch.setattr(yt, '_next_pot_flight_id', 0)
     yt._in_flight_pot_configs.clear()
     yt._binary_version_cache.clear()
@@ -59,6 +61,8 @@ def _reset_youtube_tools_state(tmp_path, monkeypatch):
     _REAL_CLEANUP_MANAGED_PROCESSES()
     with yt._managed_procs_lock:
         yt._pot_config_epoch = 0
+        yt._last_pot_reconcile_rev = 0
+        yt._pot_shutting_down = False
         yt._next_pot_flight_id = 0
         yt._in_flight_pot_configs.clear()
     yt._set_override_sys_path(None)
@@ -1938,7 +1942,7 @@ def test_pot_provider_backoff_proxy_change_restarts_and_sets_upper_lower_proxy_e
         assert spawned_envs[1][key] == 'socks5h://127.0.0.1:10808'
 
     # 4) Changing deno_path for bgutil-deno stops old managed process and respawns with new deno binary
-    yt._cleanup_managed_processes()
+    yt._stop_managed_processes()
     monkeypatch.setattr(yt, '_get_bgutil_plugin_version', lambda: '2.0.2')
     deno1 = tmp_path / 'deno-1'
     deno2 = tmp_path / 'deno-2'
@@ -2580,7 +2584,8 @@ def test_plugins_to_thread_no_preexec_fn_and_main_sigterm_cleanup(tmp_path, monk
     )
     monkeypatch.setattr(general_mod, '_resolve_yt_dlp', lambda: fake_ydl_mod)
     monkeypatch.setattr(twitch_mod, '_resolve_yt_dlp', lambda: fake_ydl_mod)
-    monkeypatch.setattr(twitch_mod.TwitchUtils, 'get_auth_token', lambda: None)
+    monkeypatch.setitem(twitch_mod.config.data, 'user', {'twitch_cookie': 'stale-test-token'})
+    monkeypatch.setattr(twitch_mod.TwitchUtils, '_invalid_auth_token', None)
 
     y_dl = general_mod.YDownload('y', 'https://example.com/v')
     assert asyncio.run(y_dl.acheck_stream(True)) is True
@@ -3001,10 +3006,14 @@ def test_ensure_pot_provider_aborts_on_concurrent_reconcile_without_backoff(tmp_
         return '2.0.2'
 
     monkeypatch.setattr(yt, '_get_bgutil_plugin_version', _slow_plugin_ver)
+    deno_resolve_calls = []
     monkeypatch.setattr(
         yt,
         '_resolve_deno_for_bgutil',
-        lambda cfg, td=None: (_ for _ in ()).throw(AssertionError('should abort before deno resolve')),
+        lambda cfg, td=None: (
+            deno_resolve_calls.append(cfg),
+            yt.RuntimeInfo(name='deno', path=str(deno_bin.resolve()), version='2.5.0', source='managed'),
+        )[1],
     )
     monkeypatch.setattr(
         yt.subprocess,
@@ -3033,6 +3042,8 @@ def test_ensure_pot_provider_aborts_on_concurrent_reconcile_without_backoff(tmp_
 
     assert len(preflight_results) == 1
     assert preflight_results[0].available is False
+    assert '已取消' in preflight_results[0].error
+    assert deno_resolve_calls == []
     assert preflight_popen_calls == []
     assert yt._managed_processes == {}
     assert yt._in_flight_pot_configs == {}
@@ -3066,6 +3077,8 @@ def test_ensure_pot_provider_aborts_on_concurrent_reconcile_without_backoff(tmp_
 
     assert len(locked_results) == 1
     assert locked_results[0].available is False
+    assert '已取消' in locked_results[0].error
+    assert deno_resolve_calls == []
     assert preflight_popen_calls == []
     assert yt._managed_processes == {}
     assert yt._in_flight_pot_configs == {}
@@ -3277,7 +3290,7 @@ def test_main_cleans_up_if_cancelled_during_web_startup(tmp_path, monkeypatch, s
 
     asyncio.run(run())
     event_manager.start.assert_called_once_with()
-    event_manager.stop.assert_called_once_with()
+    event_manager.stop.assert_called_once_with(wait=False)
     cleanup.assert_called_once_with()
     detector.assert_not_called()
 
@@ -3316,3 +3329,342 @@ def test_web_youtube_update_proxy_is_request_local(monkeypatch, operation, proxy
     effective_cfg = call.call_args.args[0]
     assert effective_cfg['youtube_tool_proxy'] == (proxy_override.strip() if proxy_override else saved_proxy)
     assert web_mod.config.data['youtube_tool_proxy'] == saved_proxy
+
+
+def test_main_sigterm_does_not_hang_on_blocked_event_manager_workers(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    import biliup.__main__ as main_mod
+    import biliup.app as app_mod
+    import biliup.web as web_mod
+    from biliup.engine.event import EventManager
+
+    monkeypatch.chdir(tmp_path)
+    pool1 = ThreadPoolExecutor(max_workers=1, thread_name_prefix='test_async1')
+    em = EventManager(context={}, pool={'Asynchronous1': pool1})
+    worker_started = threading.Event()
+    release_worker = threading.Event()
+    blocked_future = pool1.submit(lambda: (worker_started.set(), release_worker.wait(timeout=5.0)))
+    queued_future = pool1.submit(lambda: None)
+    assert worker_started.wait(timeout=3.0)
+
+    runner_cleaned = []
+    cleaned_pot = []
+    fake_runner = MagicMock()
+
+    async def _fake_runner_cleanup():
+        runner_cleaned.append(True)
+
+    fake_runner.cleanup = _fake_runner_cleanup
+
+    async def _fake_service(args):
+        return fake_runner
+
+    class DummyDetector:
+        def __init__(self, *args, **kwargs):
+            self.task = None
+
+        async def astart(self):
+            self.task = asyncio.create_task(asyncio.sleep(10))
+            await self.task
+
+        def stop(self):
+            if self.task is not None:
+                self.task.cancel()
+
+    monkeypatch.setattr(app_mod, 'event_manager', em)
+    monkeypatch.setattr(web_mod, 'service', _fake_service)
+    monkeypatch.setattr(main_mod, 'AutoReload', DummyDetector)
+    monkeypatch.setattr(yt, 'activate_yt_dlp_override', lambda: None)
+    monkeypatch.setattr(yt, '_cleanup_managed_processes', lambda: cleaned_pot.append(True))
+    monkeypatch.setattr(main_mod.shutil, 'rmtree', lambda *a, **kw: None)
+    monkeypatch.setattr('biliup.engine.download.recover_stale_mesio_tmp', lambda: None)
+
+    try:
+        async def _run():
+            loop = asyncio.get_running_loop()
+            registered = {}
+            monkeypatch.setattr(loop, 'add_signal_handler', lambda sig, cb: registered.setdefault(sig, cb))
+            monkeypatch.setattr(loop, 'remove_signal_handler', lambda sig: registered.pop(sig, None))
+
+            task = asyncio.create_task(main_mod.main(SimpleNamespace(no_http=False)))
+            await asyncio.sleep(0.05)
+            sigterm = main_mod.signal.SIGTERM
+            assert sigterm in registered
+            # Trigger SIGTERM while worker thread is still blocked; cleanup must not stall
+            registered[sigterm]()
+            await asyncio.wait_for(task, timeout=2.0)
+
+        asyncio.run(_run())
+        assert not release_worker.is_set()
+        assert runner_cleaned == [True]
+        assert cleaned_pot == [True]
+        assert queued_future.cancelled() is True
+    finally:
+        release_worker.set()
+        blocked_future.result(timeout=3.0)
+
+    # EventManager.stop(wait=...) also falls back cleanly if a custom pool rejects cancel_futures
+    legacy_calls = []
+
+    class LegacyPool:
+        def shutdown(self, wait=True):
+            legacy_calls.append(wait)
+
+    em_legacy = EventManager(context={}, pool={'legacy': LegacyPool()})
+    em_legacy.stop()
+    em_legacy.stop(wait=False)
+    assert legacy_calls == [True, False]
+
+
+@pytest.mark.parametrize(
+    'exc_factory',
+    [asyncio.CancelledError, lambda: OSError(98, 'Address already in use')],
+    ids=['cancelled', 'port-in-use'],
+)
+def test_web_service_cleans_up_runner_when_site_start_fails(monkeypatch, exc_factory):
+    from types import SimpleNamespace
+
+    import biliup.web as web_mod
+
+    created_runners = []
+    cleanup_calls = []
+
+    class SpyAppRunner(web_mod.web.AppRunner):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            created_runners.append(self)
+
+        async def cleanup(self):
+            cleanup_calls.append(self)
+            return await super().cleanup()
+
+    log_startup_mock = MagicMock()
+    monkeypatch.setattr(web_mod.web, 'AppRunner', SpyAppRunner)
+    monkeypatch.setattr(web_mod, 'log_startup', log_startup_mock)
+
+    class FailingSite:
+        def __init__(self, runner, host=None, port=None):
+            self.runner = runner
+
+        async def start(self):
+            raise exc_factory()
+
+    monkeypatch.setattr(web_mod.web, 'TCPSite', FailingSite)
+
+    async def _run():
+        args = SimpleNamespace(no_access_log=True, password=None, static_dir=None, host='127.0.0.1', port=19159)
+        await web_mod.service(args)
+
+    expected_exc = type(exc_factory())
+    with pytest.raises(expected_exc):
+        asyncio.run(_run())
+
+    assert len(created_runners) == 1
+    assert cleanup_calls == [created_runners[0]]
+    log_startup_mock.assert_not_called()
+
+
+def test_reconcile_pot_provider_ignores_out_of_order_stale_revision(tmp_path, monkeypatch):
+    tools_dir = tmp_path / 'youtube_tools'
+    tools_dir.mkdir()
+    deno_exe = 'deno.exe' if yt.platform.system() == 'Windows' else 'deno'
+    expected_deno = str((tools_dir / 'deno' / deno_exe).resolve())
+    running_proc = MagicMock()
+    running_proc.pid = 81001
+    running_proc.poll.return_value = None
+
+    with yt._managed_procs_lock:
+        yt._managed_processes['bgutil-deno'] = (
+            ('http://127.0.0.1:4416', '', expected_deno),
+            running_proc,
+        )
+
+    real_inspect = yt._inspect_managed_pot_config
+    stale_inspecting = threading.Event()
+    resume_stale = threading.Event()
+    inspect_calls = []
+
+    def _raced_inspect(cfg, td=None):
+        provider = (cfg or {}).get('youtube_pot_provider')
+        inspect_calls.append(provider)
+        if provider == 'none':
+            stale_inspecting.set()
+            assert resume_stale.wait(timeout=3.0)
+        return real_inspect(cfg, td)
+
+    monkeypatch.setattr(yt, '_inspect_managed_pot_config', _raced_inspect)
+
+    # Stale rev=1 ('none') enters slow inspection; newer rev=2 ('bgutil-deno') overtakes on lock
+    t_stale = threading.Thread(
+        target=lambda: yt.reconcile_pot_provider_on_config_change(
+            {'youtube_pot_provider': 'none'},
+            tools_dir=tools_dir,
+            rev=1,
+        )
+    )
+    t_stale.start()
+    assert stale_inspecting.wait(timeout=3.0)
+
+    yt.reconcile_pot_provider_on_config_change(
+        {'youtube_pot_provider': 'bgutil-deno', 'youtube_pot_server_url': 'http://127.0.0.1:4416'},
+        tools_dir=tools_dir,
+        rev=2,
+    )
+    assert yt._last_pot_reconcile_rev == 2
+    epoch_after_rev2 = yt._pot_config_epoch
+
+    resume_stale.set()
+    t_stale.join(timeout=3.0)
+
+    running_proc.terminate.assert_not_called()
+    assert 'bgutil-deno' in yt._managed_processes
+    assert yt._pot_config_epoch == epoch_after_rev2
+    assert yt._last_pot_reconcile_rev == 2
+
+    # Late rev=1 arriving completely after rev=2 returns on first lock without even inspecting config
+    inspect_calls.clear()
+    yt.reconcile_pot_provider_on_config_change(
+        {'youtube_pot_provider': 'none'},
+        tools_dir=tools_dir,
+        rev=1,
+    )
+    assert inspect_calls == []
+    running_proc.terminate.assert_not_called()
+    assert 'bgutil-deno' in yt._managed_processes
+
+
+def test_cleanup_managed_processes_blocks_new_spawns_and_registrations(tmp_path, monkeypatch):
+    tools_dir = tmp_path / 'youtube_tools'
+    server_dir = tools_dir / 'bgutil-deno' / 'server'
+    server_dir.mkdir(parents=True)
+    deno_bin = tools_dir / 'deno' / ('deno.exe' if yt.platform.system() == 'Windows' else 'deno')
+    deno_bin.parent.mkdir(parents=True)
+    deno_bin.write_text('deno', encoding='utf-8')
+
+    monkeypatch.setattr(yt, '_get_bgutil_plugin_version', lambda: '2.0.2')
+    monkeypatch.setattr(
+        yt,
+        '_resolve_deno_for_bgutil',
+        lambda cfg, td=None: yt.RuntimeInfo(name='deno', path=str(deno_bin.resolve()), version='2.5.0', source='managed'),
+    )
+    monkeypatch.setattr(yt, '_ping_pot_server', lambda url, timeout=2.0: (False, ''))
+
+    # 1) After _cleanup_managed_processes(), ensure_pot_provider aborts before registering flight or calling Popen
+    yt._cleanup_managed_processes()
+    popen_calls = []
+    monkeypatch.setattr(yt.subprocess, 'Popen', lambda cmd, **kw: popen_calls.append(cmd) or MagicMock())
+    after_cleanup_info = yt.ensure_pot_provider(
+        {'youtube_pot_provider': 'bgutil-deno', 'youtube_pot_server_url': 'http://127.0.0.1:4416'},
+        tools_dir=tools_dir,
+    )
+    assert after_cleanup_info.available is False
+    assert '正在关闭' in after_cleanup_info.error
+    assert popen_calls == []
+    assert yt._in_flight_pot_configs == {}
+    assert yt._managed_processes == {}
+
+    # Reset shutdown flag cleanly for pre-Popen & post-Popen race subcases
+    with yt._managed_procs_lock:
+        yt._pot_shutting_down = False
+        yt._pot_config_epoch = 0
+
+    # 2) _cleanup_managed_processes() fires before Popen check -> aborts without Popen or backoff
+    def _shutdown_before_popen(deno_path, cfg, td=None):
+        yt._cleanup_managed_processes()
+        return server_dir, False
+
+    monkeypatch.setattr(yt, '_ensure_bgutil_deno_server_dir', _shutdown_before_popen)
+    pre_popen_info = yt.ensure_pot_provider(
+        {'youtube_pot_provider': 'bgutil-deno', 'youtube_pot_server_url': 'http://127.0.0.1:4416'},
+        tools_dir=tools_dir,
+    )
+    assert pre_popen_info.available is False
+    assert '正在关闭' in pre_popen_info.error
+    assert popen_calls == []
+    assert yt._managed_processes == {}
+    assert yt._pot_init_backoff is None
+
+    with yt._managed_procs_lock:
+        yt._pot_shutting_down = False
+        yt._pot_config_epoch = 0
+
+    # 3) _cleanup_managed_processes() fires during/after Popen before registration -> immediately terminates & skips dict
+    monkeypatch.setattr(yt, '_ensure_bgutil_deno_server_dir', lambda deno_path, cfg, td=None: (server_dir, False))
+    raced_proc = MagicMock()
+    raced_proc.pid = 82001
+    raced_proc.poll.return_value = None
+
+    def _popen_triggers_cleanup(cmd, **kw):
+        yt._cleanup_managed_processes()
+        return raced_proc
+
+    monkeypatch.setattr(yt.subprocess, 'Popen', _popen_triggers_cleanup)
+    post_popen_info = yt.ensure_pot_provider(
+        {'youtube_pot_provider': 'bgutil-deno', 'youtube_pot_server_url': 'http://127.0.0.1:4416'},
+        tools_dir=tools_dir,
+    )
+    assert post_popen_info.available is False
+    assert '正在关闭' in post_popen_info.error
+    raced_proc.terminate.assert_called_once()
+    assert yt._managed_processes == {}
+    assert yt._pot_init_backoff is None
+
+
+def test_autoreload_atimer_cancels_plugin_coroutines_before_watched(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import biliup.app as app_mod
+    import biliup.common.reload as reload_mod
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(reload_mod, 'is_docker', lambda: True)
+    monkeypatch.setattr(reload_mod.AutoReload, '_is_any_file_changed', lambda self: True)
+    monkeypatch.setattr(reload_mod.AutoReload, '_work_free', staticmethod(lambda: True))
+    monkeypatch.setattr(reload_mod, '_restart_process', lambda: None)
+
+    watched_observations = []
+
+    async def _run():
+        never_ends = asyncio.Event()
+        active_task = asyncio.create_task(never_ends.wait())
+        done_task = asyncio.create_task(asyncio.sleep(0))
+        await done_task
+
+        class BadTask:
+            def done(self):
+                return False
+
+            def cancel(self):
+                raise RuntimeError('cancel error should not abort reload')
+
+        fake_plugin_info = SimpleNamespace(
+            coroutines={
+                'Youtube': active_task,
+                'DonePlugin': done_task,
+                'UninitPlugin': None,
+                'BrokenTask': BadTask(),
+            }
+        )
+        monkeypatch.setitem(app_mod.context, 'PluginInfo', fake_plugin_info)
+
+        async def _watched_cleanup():
+            watched_observations.append(('cancelling' if active_task.cancelling() else 'not_cancelling'))
+
+        reloader = reload_mod.AutoReload(_watched_cleanup, interval=0)
+        reloader.triggered = True
+        await reloader.atimer()
+        assert watched_observations == ['cancelling']
+
+        # Also verify None PluginInfo / None coroutines do not raise
+        monkeypatch.setitem(app_mod.context, 'PluginInfo', SimpleNamespace(coroutines=None))
+        reloader2 = reload_mod.AutoReload(lambda: watched_observations.append('none_ok'), interval=0)
+        reloader2.triggered = True
+        await reloader2.atimer()
+        assert watched_observations == ['cancelling', 'none_ok']
+
+        with pytest.raises(asyncio.CancelledError):
+            await active_task
+
+    asyncio.run(_run())

@@ -69,6 +69,8 @@ _active_yt_dlp_jobs = 0
 _active_jobs_lock = threading.Lock()
 _managed_procs_lock = threading.Lock()
 _pot_config_epoch = 0
+_last_pot_reconcile_rev = 0
+_pot_shutting_down = False
 _POT_PREFLIGHT_SENTINEL = object()
 _next_pot_flight_id = 0
 _in_flight_pot_configs: Dict[int, Any] = {}
@@ -1614,6 +1616,10 @@ def _stop_managed_processes(
 
 
 def _cleanup_managed_processes() -> None:
+    global _pot_config_epoch, _pot_shutting_down
+    with _managed_procs_lock:
+        _pot_shutting_down = True
+        _pot_config_epoch += 1
     _stop_managed_processes()
 
 
@@ -2003,6 +2009,14 @@ def ensure_pot_provider(
 ) -> PotServiceInfo:
     global _next_pot_flight_id
     with _managed_procs_lock:
+        if _pot_shutting_down:
+            provider = str((cfg or {}).get('youtube_pot_provider') or 'none').strip().lower()
+            return PotServiceInfo(
+                provider=provider,
+                base_url=None,
+                available=False,
+                error='进程正在关闭，已取消 PO Token 服务启动',
+            )
         _next_pot_flight_id += 1
         flight_id = _next_pot_flight_id
         _in_flight_pot_configs[flight_id] = _POT_PREFLIGHT_SENTINEL
@@ -2102,7 +2116,7 @@ def _ensure_pot_provider_impl(
     if provider == 'bgutil-rs' and not _is_bgutil_rs_compatible(plugin_ver):
         with _managed_procs_lock:
             _in_flight_pot_configs.pop(flight_id, None)
-            epoch_changed = _pot_config_epoch != start_epoch
+            epoch_changed = _pot_shutting_down or _pot_config_epoch != start_epoch
         if not epoch_changed:
             with _pot_provider_lock:
                 _stop_managed_processes()
@@ -2124,23 +2138,31 @@ def _ensure_pot_provider_impl(
 
     in_flight_sig, _allowed_deno_norms = _inspect_managed_pot_config(cfg, tools_dir)
     with _managed_procs_lock:
-        if _pot_config_epoch != start_epoch:
+        if _pot_shutting_down or _pot_config_epoch != start_epoch:
             return PotServiceInfo(
                 provider=provider,
                 base_url=client_url,
                 available=False,
-                error='PO Token 配置已更新，已取消旧配置启动',
+                error=(
+                    '进程正在关闭，已取消 PO Token 服务启动'
+                    if _pot_shutting_down
+                    else 'PO Token 配置已更新，已取消旧配置启动'
+                ),
             )
         _in_flight_pot_configs[flight_id] = in_flight_sig
 
     with _pot_provider_lock:
         with _managed_procs_lock:
-            if _pot_config_epoch != start_epoch:
+            if _pot_shutting_down or _pot_config_epoch != start_epoch:
                 return PotServiceInfo(
                     provider=provider,
                     base_url=client_url,
                     available=False,
-                    error='PO Token 配置已更新，已取消旧配置启动',
+                    error=(
+                        '进程正在关闭，已取消 PO Token 服务启动'
+                        if _pot_shutting_down
+                        else 'PO Token 配置已更新，已取消旧配置启动'
+                    ),
                 )
         try:
             proxy = _get_effective_proxy(cfg)
@@ -2231,13 +2253,17 @@ def _ensure_pot_provider_impl(
 
             ok, ver = (False, '') if force_respawn else _ping_pot_server(base_url, timeout=1.5)
             with _managed_procs_lock:
-                if _pot_config_epoch != start_epoch:
+                if _pot_shutting_down or _pot_config_epoch != start_epoch:
                     return PotServiceInfo(
                         provider=provider,
                         base_url=client_url,
                         available=False,
                         downloaded=downloaded,
-                        error='PO Token 配置已更新，已取消旧配置启动',
+                        error=(
+                            '进程正在关闭，已取消 PO Token 服务启动'
+                            if _pot_shutting_down
+                            else 'PO Token 配置已更新，已取消旧配置启动'
+                        ),
                     )
                 existing_entry = _managed_processes.get(provider)
             if ok:
@@ -2302,21 +2328,26 @@ def _ensure_pot_provider_impl(
                 'creationflags': creationflags,
             }
             with _managed_procs_lock:
-                if _pot_config_epoch != start_epoch:
+                if _pot_shutting_down or _pot_config_epoch != start_epoch:
                     return PotServiceInfo(
                         provider=provider,
                         base_url=client_url,
                         available=False,
                         downloaded=downloaded,
-                        error='PO Token 配置已更新，已取消旧配置启动',
+                        error=(
+                            '进程正在关闭，已取消 PO Token 服务启动'
+                            if _pot_shutting_down
+                            else 'PO Token 配置已更新，已取消旧配置启动'
+                        ),
                     )
             # Close log file handle in parent immediately after Popen inherits fd
             with open(log_path, 'a', encoding='utf-8') as log_handle:
                 popen_kwargs['stdout'] = log_handle
                 proc = subprocess.Popen(cmd, **popen_kwargs)
-            # Register immediately unless config changed concurrently; abort without backoff on epoch change
+            # Register immediately unless config changed or shutting down; abort without backoff on abort
             with _managed_procs_lock:
-                if _pot_config_epoch != start_epoch:
+                shutting_down_now = _pot_shutting_down
+                if shutting_down_now or _pot_config_epoch != start_epoch:
                     epoch_changed_before_reg = True
                 else:
                     epoch_changed_before_reg = False
@@ -2329,13 +2360,18 @@ def _ensure_pot_provider_impl(
                     base_url=client_url,
                     available=False,
                     downloaded=downloaded,
-                    error='PO Token 配置已更新，已取消旧配置启动',
+                    error=(
+                        '进程正在关闭，已取消 PO Token 服务启动'
+                        if shutting_down_now
+                        else 'PO Token 配置已更新，已取消旧配置启动'
+                    ),
                 )
 
             ready, ver = _wait_for_pot_server(base_url, proc, timeout=20.0)
             with _managed_procs_lock:
                 still_registered = _managed_processes.get(provider) == (proc_key, proc)
-                epoch_changed = _pot_config_epoch != start_epoch
+                shutting_down_now = _pot_shutting_down
+                epoch_changed = shutting_down_now or _pot_config_epoch != start_epoch
                 if epoch_changed and still_registered:
                     _managed_processes.pop(provider, None)
             if epoch_changed:
@@ -2346,7 +2382,11 @@ def _ensure_pot_provider_impl(
                     base_url=client_url,
                     available=False,
                     downloaded=downloaded,
-                    error='PO Token 配置已更新，已取消旧配置启动',
+                    error=(
+                        '进程正在关闭，已取消 PO Token 服务启动'
+                        if shutting_down_now
+                        else 'PO Token 配置已更新，已取消旧配置启动'
+                    ),
                 )
             if ready and still_registered:
                 mismatch_err = _check_pot_server_major_version(ver, plugin_ver)
@@ -2389,11 +2429,11 @@ def _ensure_pot_provider_impl(
                 with _managed_procs_lock:
                     if _managed_processes.get(provider) and _managed_processes[provider][1] is proc:
                         _managed_processes.pop(provider, None)
-                    epoch_changed = _pot_config_epoch != start_epoch
+                    epoch_changed = _pot_shutting_down or _pot_config_epoch != start_epoch
                 _terminate_proc(proc)
             else:
                 with _managed_procs_lock:
-                    epoch_changed = _pot_config_epoch != start_epoch
+                    epoch_changed = _pot_shutting_down or _pot_config_epoch != start_epoch
                 if not epoch_changed:
                     _stop_managed_processes()
             if not epoch_changed:
@@ -2470,17 +2510,26 @@ def _inspect_managed_pot_config(
 def reconcile_pot_provider_on_config_change(
     cfg: Optional[Dict[str, Any]] = None,
     tools_dir: Optional[Path] = None,
+    rev: Optional[int] = None,
 ) -> None:
     """Stop stale/disabled managed PO Token processes after config updates without downloading or spawning."""
-    global _pot_config_epoch
+    global _pot_config_epoch, _last_pot_reconcile_rev
     with _managed_procs_lock:
+        if rev is not None and rev < _last_pot_reconcile_rev:
+            return
         if not _managed_processes and not _in_flight_pot_configs:
+            if rev is not None and rev > _last_pot_reconcile_rev:
+                _last_pot_reconcile_rev = rev
             return
 
     new_sig, allowed_deno_norms = _inspect_managed_pot_config(cfg, tools_dir)
 
     to_stop: List[subprocess.Popen] = []
     with _managed_procs_lock:
+        if rev is not None and rev < _last_pot_reconcile_rev:
+            return
+        if rev is not None and rev > _last_pot_reconcile_rev:
+            _last_pot_reconcile_rev = rev
         if new_sig is None:
             for key, (_proc_key, proc) in list(_managed_processes.items()):
                 _managed_processes.pop(key, None)
