@@ -19,6 +19,12 @@ top = false
 - 🔧已修复的问题
 - ⚠️需要手动操作的更新信息
 
+## 1.3.1
+
+### Patch Changes
+
+- fix(web): upgrade @douyinfe/semi-ui to 2.105.2 and enable React 19 adapter (#44)
+
 ## 1.3.0
 
 ### Minor Changes
