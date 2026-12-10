@@ -187,3 +187,58 @@ def test_twitch_invalid_auth_token_backwards_compat_direct_call():
     config.data['user'] = {'twitch_cookie': 'cur_tok'}
     twitch_mod.TwitchUtils.invalid_auth_token()
     assert twitch_mod.TwitchUtils._invalid_auth_token == 'cur_tok'
+
+
+def test_twitch_post_gql_chunked_invalid_token_stops_sending_stale_auth(monkeypatch):
+    config.data['user'] = {'twitch_cookie': 'bad_tok'}
+    sent_auth = []
+
+    async def _fake_post(url, json=None, headers=None, timeout=None):
+        auth = (headers or {}).get('Authorization')
+        sent_auth.append(auth)
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        if auth == 'OAuth bad_tok':
+            resp.json.return_value = {'error': 'Unauthorized', 'status': 401}
+        else:
+            assert auth is None
+            resp.json.return_value = [{'data': {'id': item['id']}} for item in json]
+        return resp
+
+    monkeypatch.setattr(twitch_mod.client, 'post', _fake_post)
+
+    ops = [{'id': i} for i in range(35)]
+    result = asyncio.run(twitch_mod.TwitchUtils.post_gql(ops))
+    assert len(result) == 35
+    assert [r['data']['id'] for r in result] == list(range(35))
+    assert sent_auth == ['OAuth bad_tok', None, None]
+    assert twitch_mod.TwitchUtils._invalid_auth_token == 'bad_tok'
+
+
+def test_twitch_post_gql_chunked_concurrent_cookie_swap_uses_new_token_across_chunks(monkeypatch):
+    config.data['user'] = {'twitch_cookie': 'old_tok'}
+    sent_auth = []
+
+    async def _fake_post(url, json=None, headers=None, timeout=None):
+        auth = (headers or {}).get('Authorization')
+        sent_auth.append(auth)
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        if len(sent_auth) == 1:
+            assert auth == 'OAuth old_tok'
+            config.data['user']['twitch_cookie'] = 'new_tok'
+            resp.json.return_value = {'error': 'Unauthorized', 'status': 401}
+        else:
+            assert auth == 'OAuth new_tok'
+            resp.json.return_value = [{'data': {'id': item['id']}} for item in json]
+        return resp
+
+    monkeypatch.setattr(twitch_mod.client, 'post', _fake_post)
+
+    ops = [{'id': i} for i in range(35)]
+    result = asyncio.run(twitch_mod.TwitchUtils.post_gql(ops))
+    assert len(result) == 35
+    assert [r['data']['id'] for r in result] == list(range(35))
+    assert sent_auth == ['OAuth old_tok', 'OAuth new_tok', 'OAuth new_tok']
+    assert twitch_mod.TwitchUtils._invalid_auth_token is None
+

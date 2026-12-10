@@ -3383,13 +3383,22 @@ def test_main_sigterm_does_not_hang_on_blocked_event_manager_workers(tmp_path, m
 
     try:
         async def _run():
+            detector_started = asyncio.Event()
+
+            class SignaledDetector(DummyDetector):
+                async def astart(self):
+                    self.task = asyncio.create_task(asyncio.sleep(10))
+                    detector_started.set()
+                    await self.task
+
+            monkeypatch.setattr(main_mod, 'AutoReload', SignaledDetector)
             loop = asyncio.get_running_loop()
             registered = {}
             monkeypatch.setattr(loop, 'add_signal_handler', lambda sig, cb: registered.setdefault(sig, cb))
             monkeypatch.setattr(loop, 'remove_signal_handler', lambda sig: registered.pop(sig, None))
 
             task = asyncio.create_task(main_mod.main(SimpleNamespace(no_http=False)))
-            await asyncio.sleep(0.05)
+            await asyncio.wait_for(detector_started.wait(), timeout=2.0)
             sigterm = main_mod.signal.SIGTERM
             assert sigterm in registered
             # Trigger SIGTERM while worker thread is still blocked; cleanup must not stall
@@ -3653,6 +3662,7 @@ def test_autoreload_atimer_cancels_plugin_coroutines_before_watched(tmp_path, mo
             watched_observations.append(('cancelling' if active_task.cancelling() else 'not_cancelling'))
 
         reloader = reload_mod.AutoReload(_watched_cleanup, interval=0)
+        reloader.interval = 0
         reloader.triggered = True
         await reloader.atimer()
         assert watched_observations == ['cancelling']
@@ -3660,11 +3670,64 @@ def test_autoreload_atimer_cancels_plugin_coroutines_before_watched(tmp_path, mo
         # Also verify None PluginInfo / None coroutines do not raise
         monkeypatch.setitem(app_mod.context, 'PluginInfo', SimpleNamespace(coroutines=None))
         reloader2 = reload_mod.AutoReload(lambda: watched_observations.append('none_ok'), interval=0)
+        reloader2.interval = 0
         reloader2.triggered = True
         await reloader2.atimer()
         assert watched_observations == ['cancelling', 'none_ok']
 
         with pytest.raises(asyncio.CancelledError):
             await active_task
+
+    asyncio.run(_run())
+
+
+def test_autoreload_atimer_cancels_batch_check_timer_outer_and_inner_tasks(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import biliup.app as app_mod
+    import biliup.common.reload as reload_mod
+    from biliup.common.timer import Timer
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(reload_mod, 'is_docker', lambda: True)
+    monkeypatch.setattr(reload_mod.AutoReload, '_is_any_file_changed', lambda self: True)
+    monkeypatch.setattr(reload_mod.AutoReload, '_work_free', staticmethod(lambda: True))
+    monkeypatch.setattr(reload_mod, '_restart_process', lambda: None)
+
+    async def _run():
+        callback_calls = 0
+        first_tick = asyncio.Event()
+
+        async def _batch_probe():
+            nonlocal callback_calls
+            callback_calls += 1
+            first_tick.set()
+
+        timer = Timer(func=_batch_probe, interval=0.2)
+        outer_task = asyncio.create_task(timer.astart())
+        await asyncio.wait_for(first_tick.wait(), timeout=2.0)
+        assert timer.task is not None
+        assert callback_calls == 1
+
+        monkeypatch.setitem(app_mod.context, 'PluginInfo', SimpleNamespace(coroutines={'Twitch': outer_task}))
+        observations = []
+
+        async def _watched_cleanup():
+            observations.append((bool(outer_task.cancelling()), bool(timer.task.cancelling())))
+
+        reloader = reload_mod.AutoReload(_watched_cleanup, interval=0)
+        reloader.interval = 0
+        reloader.triggered = True
+        await reloader.atimer()
+
+        assert observations == [(True, True)]
+        with pytest.raises(asyncio.CancelledError):
+            await outer_task
+        assert outer_task.cancelled() is True
+        assert timer.task.cancelled() is True
+
+        # Wait past timer.interval to verify no subsequent batch probe callbacks fire
+        await asyncio.sleep(0.25)
+        assert callback_calls == 1
 
     asyncio.run(_run())

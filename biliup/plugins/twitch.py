@@ -240,24 +240,28 @@ class TwitchUtils:
 
     @staticmethod
     async def post_gql(ops):
-        headers = {
-            'Content-Type': 'text/plain;charset=UTF-8',
-            'Client-ID': _CLIENT_ID,
-        }
-        auth_token = TwitchUtils.get_auth_token()
-        if auth_token:
-            headers['Authorization'] = f'OAuth {auth_token}'
+        def _build_headers():
+            headers = {
+                'Content-Type': 'text/plain;charset=UTF-8',
+                'Client-ID': _CLIENT_ID,
+            }
+            token = TwitchUtils.get_auth_token()
+            if token:
+                headers['Authorization'] = f'OAuth {token}'
+            return headers, token
 
         if isinstance(ops, list):
             limit = 30
             ops_list = [ops[i:i + limit] for i in range(0, len(ops), limit)]
             data = []
             for __ops in ops_list:
+                headers, auth_token = _build_headers()
                 __data = await TwitchUtils.__post_gql(headers, __ops, auth_token=auth_token)
-                if __data: # 让检测不抛出异常
+                if __data:  # 让检测不抛出异常
                     data.extend(__data)
             return data
 
+        headers, auth_token = _build_headers()
         # 正常下载由上层方法处理
         return await TwitchUtils.__post_gql(headers, ops, auth_token=auth_token)
 
