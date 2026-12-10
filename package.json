@@ -14,7 +14,7 @@
     "version-packages": "changeset version && node .github/scripts/sync-version.mjs && npm install --package-lock-only --ignore-scripts"
   },
   "dependencies": {
-    "@douyinfe/semi-ui": "^2.75.0",
+    "@douyinfe/semi-ui": "^2.105.2",
     "artplayer": "^5.2.1",
     "mpegts.js": "^1.8.0",
     "next": "^15.5.29",

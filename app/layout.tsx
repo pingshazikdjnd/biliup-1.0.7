@@ -1,4 +1,5 @@
 'use client'
+import '@douyinfe/semi-ui/react19-adapter'
 import './globals.css'
 import { Layout as SeLayout } from '@douyinfe/semi-ui/lib/es/layout'
 import { AuthProvider } from './lib/auth-context'
