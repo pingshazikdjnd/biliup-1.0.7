@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Mapping
 import logging
 import subprocess
 import sys
@@ -30,11 +31,23 @@ class AutoReload(Timer):
         """Iterator to module's source filename of sys.modules (built-in
         excluded).
         """
+        yt_override_prefix = None
+        yt_tools = sys.modules.get('biliup.common.youtube_tools')
+        if yt_tools is not None and hasattr(yt_tools, '_get_yt_dlp_override_dir'):
+            try:
+                yt_override_prefix = os.path.normcase(str(yt_tools._get_yt_dlp_override_dir().resolve()))
+            except Exception:
+                yt_override_prefix = None
+
         for module in list(sys.modules.values()):
             filename = getattr(module, '__file__', None)
             if filename:
                 if filename[-4:] in ('.pyo', '.pyc'):
                     filename = filename[:-1]
+                if yt_override_prefix:
+                    norm = os.path.normcase(os.path.abspath(filename))
+                    if norm == yt_override_prefix or norm.startswith(yt_override_prefix + os.sep):
+                        continue
                 yield filename
 
     def _is_any_file_changed(self):
@@ -73,6 +86,9 @@ class AutoReload(Timer):
             with NamedLock('upload_filename'):
                 if context.get('upload_filename'):
                     return False
+            yt_tools = sys.modules.get('biliup.common.youtube_tools')
+            if yt_tools is not None and hasattr(yt_tools, 'has_active_yt_dlp_jobs') and yt_tools.has_active_yt_dlp_jobs():
+                return False
         except Exception:
             logger.exception('检查运行态任务空闲状态失败')
             return False
@@ -88,6 +104,23 @@ class AutoReload(Timer):
         while True:
             await asyncio.sleep(self.interval)
             if self._work_free():
+                try:
+                    from biliup.app import context
+                    plugin_info = context.get('PluginInfo') if hasattr(context, 'get') else None
+                    coroutines = getattr(plugin_info, 'coroutines', None) if plugin_info is not None else None
+                    if isinstance(coroutines, Mapping):
+                        for task in list(coroutines.values()):
+                            if task is None:
+                                continue
+                            try:
+                                if callable(getattr(task, 'done', None)) and task.done():
+                                    continue
+                                if callable(getattr(task, 'cancel', None)):
+                                    task.cancel()
+                            except Exception:
+                                logger.debug('重启清理阶段取消探活任务失败', exc_info=True)
+                except Exception:
+                    logger.warning('重启清理阶段清理 PluginInfo.coroutines 失败', exc_info=True)
                 for watched in self.watched:
                     if callable(watched):
                         if asyncio.iscoroutinefunction(watched):
@@ -155,6 +188,12 @@ def _restart_process():
             web_mod._shutdown_qr_pool()
         except Exception:
             logger.warning('关闭扫码进程池失败', exc_info=True)
+    yt_tools = sys.modules.get('biliup.common.youtube_tools')
+    if yt_tools is not None and hasattr(yt_tools, '_cleanup_managed_processes'):
+        try:
+            yt_tools._cleanup_managed_processes()
+        except Exception:
+            logger.warning('关闭 YouTube PO Token 托管服务失败', exc_info=True)
 
     _, has_start_subcmd = _normalize_restart_args(sys.argv[1:])
     cmd = _build_restart_cmd()

@@ -5,6 +5,8 @@ import asyncio
 import logging.config
 import platform
 import shutil
+import signal
+import sys
 
 import biliup.common.reload
 from biliup.config import config
@@ -133,6 +135,12 @@ def arg_parser():
 
 
 async def main(args):
+    try:
+        from biliup.common.youtube_tools import activate_yt_dlp_override
+        activate_yt_dlp_override()
+    except Exception:
+        logging.getLogger('biliup').warning('初始化 yt-dlp 本地版本覆盖失败', exc_info=True)
+
     from biliup.app import event_manager
     from biliup.engine.download import recover_stale_mesio_tmp
 
@@ -146,18 +154,72 @@ async def main(args):
     event_manager.start()
 
     interval = config.get('check_sourcecode', 15)
+    runner = None
+    detector = None
+    sigterm_received = False
+    sigterm_registered = False
+    loop = asyncio.get_running_loop()
+    main_task = asyncio.current_task()
+    sigterm = getattr(signal, 'SIGTERM', None)
 
-    if not args.no_http:
-        import biliup.web
-        runner = await biliup.web.service(args)
-        detector = AutoReload(event_manager, runner.cleanup, interval=interval)
-        biliup.common.reload.global_reloader = detector
-        await detector.astart()
-    else:
-        import biliup.common.reload
-        detector = AutoReload(event_manager, interval=interval)
-        biliup.common.reload.global_reloader = detector
-        await asyncio.gather(detector.astart())
+    def _on_sigterm():
+        nonlocal sigterm_received
+        if sigterm_received:
+            return
+        sigterm_received = True
+        if detector is not None and getattr(detector, 'task', None) is not None:
+            detector.stop()
+        elif main_task is not None:
+            main_task.cancel()
+
+    if sigterm is not None:
+        try:
+            loop.add_signal_handler(sigterm, _on_sigterm)
+            sigterm_registered = True
+        except (NotImplementedError, RuntimeError, ValueError):
+            pass
+
+    try:
+        if not args.no_http:
+            import biliup.web
+            runner = await biliup.web.service(args)
+            detector = AutoReload(event_manager, runner.cleanup, interval=interval)
+            biliup.common.reload.global_reloader = detector
+            await detector.astart()
+        else:
+            import biliup.common.reload
+            detector = AutoReload(event_manager, interval=interval)
+            biliup.common.reload.global_reloader = detector
+            await asyncio.gather(detector.astart())
+    except asyncio.CancelledError:
+        if not sigterm_received:
+            raise
+        if main_task is not None and hasattr(main_task, 'uncancel'):
+            while main_task.cancelling():
+                main_task.uncancel()
+    finally:
+        if sigterm_registered and sigterm is not None:
+            try:
+                loop.remove_signal_handler(sigterm)
+            except Exception:
+                pass
+        if detector is not None and getattr(detector, 'task', None) is not None and not detector.task.done():
+            detector.stop()
+        try:
+            event_manager.stop(wait=False)
+        except Exception:
+            pass
+        if runner is not None:
+            try:
+                await runner.cleanup()
+            except Exception:
+                logging.getLogger('biliup').warning('关闭 Web 服务清理失败', exc_info=True)
+        yt_tools = sys.modules.get('biliup.common.youtube_tools')
+        if yt_tools is not None and hasattr(yt_tools, '_cleanup_managed_processes'):
+            try:
+                yt_tools._cleanup_managed_processes()
+            except Exception:
+                logging.getLogger('biliup').warning('清理 YouTube PO Token 托管服务失败', exc_info=True)
 
 
 class GracefulExit(SystemExit):

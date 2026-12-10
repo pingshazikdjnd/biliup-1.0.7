@@ -1,3 +1,4 @@
+import asyncio
 import io
 import random
 import re
@@ -7,14 +8,23 @@ import time
 from typing import AsyncGenerator, List
 from urllib.parse import urlencode
 
-import yt_dlp
-
 from biliup.common.util import client
+from biliup.common.youtube_tools import get_yt_dlp, track_yt_dlp_job
 from biliup.config import config
 from biliup.Danmaku import DanmakuClient
 from . import logger
 from ..engine.decorators import Plugin
 from ..engine.download import DownloadBase, BatchCheck
+
+yt_dlp = get_yt_dlp()
+
+
+def _resolve_yt_dlp():
+    global yt_dlp
+    latest = get_yt_dlp()
+    if latest is not yt_dlp and getattr(yt_dlp, '__name__', None) == 'yt_dlp':
+        yt_dlp = latest
+    return yt_dlp
 
 VALID_URL_BASE = r'https?://(?:(?:www|go|m)\.)?twitch\.tv/(?P<id>[0-9_a-zA-Z]+)'
 VALID_URL_VIDEOS = r'https?://(?:(?:www|go|m)\.)?twitch\.tv/(?P<id>[^/]+)/(?:videos|profile|clips)'
@@ -28,7 +38,7 @@ class TwitchVideos(DownloadBase):
         self.is_download = True
         self.twitch_download_entry = None
 
-    async def acheck_stream(self, is_check=False):
+    def _check_stream_sync(self, is_check=False):
         while True:
             auth_token = TwitchUtils.get_auth_token()
             if auth_token:
@@ -38,32 +48,39 @@ class TwitchVideos(DownloadBase):
             else:
                 cookie = None
 
-            with yt_dlp.YoutubeDL({'download_archive': 'archive.txt', 'cookiefile': cookie}) as ydl:
-                try:
-                    info = ydl.extract_info(self.url, download=False, process=False)
-                    for entry in info['entries']:
-                        if ydl.in_download_archive(entry):
+            with track_yt_dlp_job():
+                ydl_mod = _resolve_yt_dlp()
+                with ydl_mod.YoutubeDL({'download_archive': 'archive.txt', 'cookiefile': cookie}) as ydl:
+                    try:
+                        info = ydl.extract_info(self.url, download=False, process=False)
+                        for entry in info['entries']:
+                            if ydl.in_download_archive(entry):
+                                continue
+                            if not is_check:
+                                download_info = ydl.extract_info(entry['url'], download=False)
+                                self.room_title = download_info['title']
+                                self.raw_stream_url = download_info['url']
+                                thumbnails = download_info.get('thumbnails')
+                                if type(thumbnails) is list and len(thumbnails) > 0:
+                                    self.live_cover_url = thumbnails[len(thumbnails) - 1].get('url')
+                                self.twitch_download_entry = entry
+                            return True
+                    except Exception as e:
+                        if 'Unauthorized' in str(e) and auth_token:
+                            TwitchUtils.invalid_auth_token(auth_token)
                             continue
-                        if not is_check:
-                            download_info = ydl.extract_info(entry['url'], download=False)
-                            self.room_title = download_info['title']
-                            self.raw_stream_url = download_info['url']
-                            thumbnails = download_info.get('thumbnails')
-                            if type(thumbnails) is list and len(thumbnails) > 0:
-                                self.live_cover_url = thumbnails[len(thumbnails) - 1].get('url')
-                            self.twitch_download_entry = entry
-                        return True
-                except Exception as e:
-                    if 'Unauthorized' in str(e):
-                        TwitchUtils.invalid_auth_token()
-                        continue
-                    else:
-                        logger.warning(f"{self.url}：获取错误", exc_info=True)
-                return False
+                        else:
+                            logger.warning(f"{self.url}：获取错误", exc_info=True)
+                    return False
+
+    async def acheck_stream(self, is_check=False):
+        return await asyncio.to_thread(self._check_stream_sync, is_check)
 
     def download_success_callback(self):
-        with yt_dlp.YoutubeDL({'download_archive': 'archive.txt'}) as ydl:
-            ydl.record_download_archive(self.twitch_download_entry)
+        with track_yt_dlp_job():
+            ydl_mod = _resolve_yt_dlp()
+            with ydl_mod.YoutubeDL({'download_archive': 'archive.txt'}) as ydl:
+                ydl.record_download_archive(self.twitch_download_entry)
 
 
 @Plugin.download(regexp=VALID_URL_BASE)
@@ -208,41 +225,48 @@ class TwitchUtils:
 
     @staticmethod
     def get_auth_token():
-        auth_token = config.get('user', {}).get('twitch_cookie')
-        if TwitchUtils._invalid_auth_token == auth_token:
+        auth_token = (config.get('user') or {}).get('twitch_cookie')
+        if not auth_token or TwitchUtils._invalid_auth_token == auth_token:
             return None
         return auth_token
 
     @staticmethod
-    def invalid_auth_token():
-        TwitchUtils._invalid_auth_token = config.get('user', {}).get('twitch_cookie')
-        logger.warning("Twitch Cookie已失效请及时更换，后续操作将忽略Twitch Cookie")
+    def invalid_auth_token(failed_token=None):
+        current_token = (config.get('user') or {}).get('twitch_cookie')
+        target = current_token if failed_token is None else failed_token
+        if target and current_token == target:
+            TwitchUtils._invalid_auth_token = target
+            logger.warning("Twitch Cookie已失效请及时更换，后续操作将忽略Twitch Cookie")
 
     @staticmethod
     async def post_gql(ops):
-        headers = {
-            'Content-Type': 'text/plain;charset=UTF-8',
-            'Client-ID': _CLIENT_ID,
-        }
-        auth_token = TwitchUtils.get_auth_token()
-        if auth_token:
-            headers['Authorization'] = f'OAuth {auth_token}'
+        def _build_headers():
+            headers = {
+                'Content-Type': 'text/plain;charset=UTF-8',
+                'Client-ID': _CLIENT_ID,
+            }
+            token = TwitchUtils.get_auth_token()
+            if token:
+                headers['Authorization'] = f'OAuth {token}'
+            return headers, token
 
         if isinstance(ops, list):
             limit = 30
             ops_list = [ops[i:i + limit] for i in range(0, len(ops), limit)]
             data = []
             for __ops in ops_list:
-                __data = await TwitchUtils.__post_gql(headers, __ops)
-                if __data: # 让检测不抛出异常
+                headers, auth_token = _build_headers()
+                __data = await TwitchUtils.__post_gql(headers, __ops, auth_token=auth_token)
+                if __data:  # 让检测不抛出异常
                     data.extend(__data)
             return data
 
+        headers, auth_token = _build_headers()
         # 正常下载由上层方法处理
-        return await TwitchUtils.__post_gql(headers, ops)
+        return await TwitchUtils.__post_gql(headers, ops, auth_token=auth_token)
 
     @staticmethod
-    async def __post_gql(headers, ops):
+    async def __post_gql(headers, ops, auth_token=None):
         try:
             _resp = await client.post(
                 'https://gql.twitch.tv/gql',
@@ -252,8 +276,11 @@ class TwitchUtils:
             _resp.raise_for_status()
             gql = _resp.json()
             if isinstance(gql, dict) and gql.get('error') == 'Unauthorized':
-                TwitchUtils.invalid_auth_token()
-                return await TwitchUtils.post_gql(ops)
+                if auth_token:
+                    TwitchUtils.invalid_auth_token(auth_token)
+                    return await TwitchUtils.post_gql(ops)
+                logger.warning(f"Twitch GQL 返回 Unauthorized（未使用有效 auth_token）: {ops}")
+                return {}
             return gql
         except:
             logger.exception(f"Twitch - post_gql: {ops}")
