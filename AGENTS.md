@@ -12,7 +12,7 @@
 |---|---|---|---|
 | **Web UI（前端）** | `app/`, `package.json`, `next.config.js` | Next.js 15 (App Router, `output: 'export'`), Semi Design (`@douyinfe/semi-ui`), SWR, TypeScript | 静态导出到 `out/`，再由 `ncp` 复制到 `biliup/web/public` 供 Python 后端托管 |
 | **Python 核心与后端** | `biliup/`, `pyproject.toml`, `tests/` | Python `>= 3.11`, `aiohttp`, SQLAlchemy 2 + SQLite (WAL) + Alembic, `yt-dlp`, `streamlink` | 录播调度引擎、平台插件、弹幕录制、上传器、YouTube Challenge/PO Token 工具链、Web API（默认端口 `19159`） |
-| **Rust Workspace** | `Cargo.toml`, `crates/` | Rust (`edition = "2024"`), PyO3 `0.30` (`abi3-py311`), Maturin | `crates/stream-gears` 编译为 Python 原生扩展（`pyproject.toml` 通过 Maturin 打包）；`crates/biliup` 与 `crates/biliup-cli` 为独立 Rust 核心库与 CLI/Server |
+| **Rust Workspace** | `Cargo.toml`, `crates/` | Rust（`crates/*` 使用 `edition = "2024"`，`tauri-app/src-tauri` 使用 `edition = "2021"`）, PyO3 `0.30` (`abi3-py311`), Maturin | `crates/stream-gears` 编译为 Python 原生扩展（`pyproject.toml` 通过 Maturin 打包）；`crates/biliup` 与 `crates/biliup-cli` 为独立 Rust 核心库与 CLI/Server |
 | **桌面端壳** | `tauri-app/` | Vite 6, React 18, TypeScript, Tauri v2 | 独立依赖树与构建链，与根目录 Next.js 前端隔离 |
 
 关键入口与边界文件：
@@ -65,14 +65,14 @@
 
 - **SQLite WAL 与进程 Fork 安全**：
   - 启动初始化访问数据库后，在 `daemon.start()` / `restart()` fork 前必须确保 `engine.dispose()` 释放连接池（参见 `biliup/__main__.py`），防止父子进程共享 SQLite WAL 句柄导致数据库损坏。
-  - 备份/替换 `data/data.sqlite3` 前必须完成 `PRAGMA wal_checkpoint(TRUNCATE)` 校验（参见 `biliup/database/db.py`）。
+  - 备份/替换 `data/data.sqlite3` 前必须确保无其他活跃写入进程，完成 `PRAGMA wal_checkpoint(TRUNCATE)` 并切回 `journal_mode=DELETE` 校验后再操作文件；如需在线热备份，应使用 SQLite Backup API（参见 `biliup/database/db.py`）。
   - 注意 `.gitignore` 忽略了 `biliup/database/migration/versions/*.py`，改动表结构或迁移脚本前先核对现有迁移机制。
 - **状态隔离与并发安全**：
   - 禁止将不可 JSON 序列化的对象（如 `set`、锁对象、文件句柄）塞入 `event_manager.context` 或 `config`，否则会导致 `/v1/status` 序列化 500 或配置重载丢失（参考 `biliup/app.py` 中模块级 `pending_download_urls` 做法）。
   - 下载派发与上传文件列表检查必须通过 `NamedLock` 串行化，且耗时/阻塞操作不得直接阻塞 `asyncio` 主事件循环（使用 `asyncio.to_thread` 或线程池）。
   - `biliup/web/__init__.py` 中处理 B 站请求必须使用单次请求隔离的 `_bili_client()`（带连接/读超时）与 `_load_cookies_from_file()`，禁止在并发请求中污染全局 `config.data['user']`。
 - **鉴权与安全边界**：
-  - 所有管理接口必须受 `basic_auth_middleware` 保护；`/static/` 媒体访问仅允许合法鉴权或未过期的单文件 HMAC-SHA256 签名令牌（`verify_static_token`），严禁引入路径穿越或鉴权绕过。
+  - 启用 `--password` 时，所有受保护管理接口（`/api/`、`/url-status`、`/v1/`、`/bili/`）必须受 `basic_auth_middleware` 保护，`/static/` 媒体访问仅允许合法鉴权或未过期的单文件 HMAC-SHA256 签名令牌（`verify_static_token`）；未设置密码时允许匿名访问（参见 `biliup/web/__init__.py`）。无论哪种模式，均严禁引入路径穿越、越权文件类型暴露或鉴权绕过。
   - 外部子进程（`ffmpeg`、`mesio`、PO Token 服务、`yt-dlp` 覆盖更新等）必须具备超时、退出清理与异常恢复逻辑，并兼容 Windows 与 Linux。
 
 ---
@@ -84,7 +84,7 @@
   - 根目录 `package.json`（`name: "biliup"`）是唯一 SemVer 版本源；`npm run version-packages` 会通过 `.github/scripts/sync-version.mjs` 自动同步 `crates/stream-gears/Cargo.toml`、`tauri-app/*`、`Cargo.lock`、`CHANGELOG.md`、`docs/content/docs/guide/CHANGELOG.md` 和 `app/changelog.generated.json`。
   - **禁止**在普通功能/修复 PR 中手改版本号或 `app/changelog.generated.json`；只需遵循 Conventional Commits（`feat:` / `fix:` / `chore:` 等）。
   - `crates/biliup` 与 `crates/biliup-cli` 保持独立版本号，不受根同步脚本管控。
-- **CI 触发注意点**：`.github/workflows/ci.yml` 默认**不会**在普通 PR 或分支 push 时自动执行（仅在合并发版 PR 打 `v*` tag 时由 `build-release.yml` 调用）。因此**合并 PR 前必须在本地跑完对应校验**，不能指望 PR CI 兜底。
+- **CI 触发注意点**：`.github/workflows/ci.yml` 默认**不会**在普通 PR 或分支 push 时自动执行，仅在合并发版 PR 打 `v*` tag 时由 `build-release.yml` 调用，或通过 `workflow_dispatch` 手动触发。因此**合并 PR 前必须在本地跑完对应校验**，不能指望 PR CI 兜底。
 
 ---
 
