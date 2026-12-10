@@ -72,7 +72,7 @@
   - 下载派发与上传文件列表检查必须通过 `NamedLock` 串行化，且耗时/阻塞操作不得直接阻塞 `asyncio` 主事件循环（使用 `asyncio.to_thread` 或线程池）。
   - `biliup/web/__init__.py` 中处理 B 站请求必须使用单次请求隔离的 `_bili_client()`（带连接/读超时）与 `_load_cookies_from_file()`，禁止在并发请求中污染全局 `config.data['user']`。
 - **鉴权与安全边界**：
-  - 启用 `--password` 时，所有受保护管理接口（`/api/`、`/url-status`、`/v1/`、`/bili/`）必须受 `basic_auth_middleware` 保护，`/static/` 媒体访问仅允许合法鉴权或未过期的单文件 HMAC-SHA256 签名令牌（`verify_static_token`）；未设置密码时允许匿名访问（参见 `biliup/web/__init__.py`）。无论哪种模式，均严禁引入路径穿越、越权文件类型暴露或鉴权绕过。
+  - 启用 `--password` 时，所有受保护管理接口（`/api/`、`/url-status`、`/v1/`、`/bili/`）必须受 `basic_auth_middleware` 保护，`/ws/logs` 必须保留独立的 Basic Auth 校验（支持 `Authorization` 请求头及 `?authorization=` 查询参数），`/static/` 媒体访问仅允许合法鉴权或未过期的单文件 HMAC-SHA256 签名令牌（`verify_static_token`）；未设置密码时允许匿名访问（参见 `biliup/web/__init__.py`）。无论哪种模式，均严禁引入路径穿越、越权文件类型暴露或鉴权绕过。
   - 外部子进程（`ffmpeg`、`mesio`、PO Token 服务、`yt-dlp` 覆盖更新等）必须具备超时、退出清理与异常恢复逻辑，并兼容 Windows 与 Linux。
 
 ---
@@ -84,7 +84,7 @@
   - 根目录 `package.json`（`name: "biliup"`）是唯一 SemVer 版本源；`npm run version-packages` 会通过 `.github/scripts/sync-version.mjs` 自动同步 `crates/stream-gears/Cargo.toml`、`tauri-app/*`、`Cargo.lock`、`CHANGELOG.md`、`docs/content/docs/guide/CHANGELOG.md` 和 `app/changelog.generated.json`。
   - **禁止**在普通功能/修复 PR 中手改版本号或 `app/changelog.generated.json`；只需遵循 Conventional Commits（`feat:` / `fix:` / `chore:` 等）。
   - `crates/biliup` 与 `crates/biliup-cli` 保持独立版本号，不受根同步脚本管控。
-- **CI 触发注意点**：`.github/workflows/ci.yml` 默认**不会**在普通 PR 或分支 push 时自动执行，仅在合并发版 PR 打 `v*` tag 时由 `build-release.yml` 调用，或通过 `workflow_dispatch` 手动触发。因此**合并 PR 前必须在本地跑完对应校验**，不能指望 PR CI 兜底。
+- **CI 触发注意点**：`.github/workflows/ci.yml` 默认**不会**在普通 PR 或分支 push 时自动执行，仅在推送匹配 `v*` 的 tag 时由 `build-release.yml` 调用（同时会触发桌面端打包与 GitHub Release 发布），或通过 `workflow_dispatch` 手动触发。因此**合并 PR 前必须在本地跑完对应校验**，不能指望 PR CI 兜底。
 
 ---
 
