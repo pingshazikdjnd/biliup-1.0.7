@@ -14,8 +14,18 @@ import ProtectedLayout from '../lib/protected-layout'
 import { proxy } from '../lib/api-streamer'
 
 const MAX_LOG_LINES = 2000
+const REPLAY_WINDOW_LINES = 50
 const INITIAL_RECONNECT_DELAY_MS = 1000
 const MAX_RECONNECT_DELAY_MS = 30000
+const MAX_RECONNECT_ATTEMPTS = 10
+
+type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'failed'
+
+interface ReplayDedupState {
+  tail: string[]
+  nextIndices: number[] | null
+  remainingWindow: number
+}
 
 const LOG_TABS: PlainTab[] = [
   { itemKey: 'ds_update', tab: '主程序运行日志' },
@@ -113,12 +123,13 @@ export default function LogViewer() {
 function LogViewerContent() {
   const { Header, Content } = Layout
   const [logs, setLogs] = useState<string[]>([])
-  const [isConnected, setIsConnected] = useState(false)
-  const [isReconnecting, setIsReconnecting] = useState(false)
+  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('connecting')
   const [isLoading, setIsLoading] = useState(true)
   const [activeTab, setActiveTab] = useState('ds_update')
 
   const wsRef = useRef<WebSocket | null>(null)
+  const logsRef = useRef<string[]>([])
+  const replayDedupRef = useRef<ReplayDedupState | null>(null)
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const reconnectAttemptRef = useRef(0)
   const isUnmountedRef = useRef(false)
@@ -147,10 +158,13 @@ function LogViewerContent() {
 
         if (!reconnectMode) {
           reconnectAttemptRef.current = 0
-          setIsConnected(false)
-          setIsReconnecting(false)
+          replayDedupRef.current = null
+          logsRef.current = []
+          setConnectionStatus('connecting')
           setIsLoading(true)
           setLogs([])
+        } else {
+          setConnectionStatus('reconnecting')
         }
 
         // 创建新的WebSocket连接
@@ -177,20 +191,76 @@ function LogViewerContent() {
             return
           }
           reconnectAttemptRef.current = 0
-          setIsConnected(true)
-          setIsReconnecting(false)
+          setConnectionStatus('connected')
           setIsLoading(false)
-          setLogs([])
+          if (reconnectMode) {
+            const tailSnapshot = logsRef.current.slice(-REPLAY_WINDOW_LINES)
+            replayDedupRef.current =
+              tailSnapshot.length > 0
+                ? {
+                    tail: tailSnapshot,
+                    nextIndices: null,
+                    remainingWindow: REPLAY_WINDOW_LINES,
+                  }
+                : null
+          } else {
+            replayDedupRef.current = null
+            logsRef.current = []
+            setLogs([])
+          }
           Toast.success(reconnectMode ? '日志连接已恢复' : '日志连接已建立')
         }
 
         ws.onmessage = event => {
           if (isUnmountedRef.current || wsRef.current !== ws) return
-          setLogs(prev => {
-            const next =
-              prev.length >= MAX_LOG_LINES ? prev.slice(prev.length - MAX_LOG_LINES + 1) : prev
-            return [...next, String(event.data)]
-          })
+          const line = String(event.data)
+          const dedup = replayDedupRef.current
+          if (dedup) {
+            if (dedup.remainingWindow <= 0) {
+              replayDedupRef.current = null
+            } else if (dedup.nextIndices === null) {
+              const matches: number[] = []
+              for (let i = 0; i < dedup.tail.length; i += 1) {
+                if (dedup.tail[i] === line) {
+                  matches.push(i + 1)
+                }
+              }
+              if (matches.length > 0) {
+                dedup.remainingWindow -= 1
+                const hasMore = matches.some(idx => idx < dedup.tail.length)
+                if (!hasMore || dedup.remainingWindow <= 0) {
+                  replayDedupRef.current = null
+                } else {
+                  dedup.nextIndices = matches
+                }
+                return
+              }
+              replayDedupRef.current = null
+            } else {
+              const nextMatches = dedup.nextIndices
+                .filter(idx => idx < dedup.tail.length && dedup.tail[idx] === line)
+                .map(idx => idx + 1)
+              if (nextMatches.length > 0) {
+                dedup.remainingWindow -= 1
+                const hasMore = nextMatches.some(idx => idx < dedup.tail.length)
+                if (!hasMore || dedup.remainingWindow <= 0) {
+                  replayDedupRef.current = null
+                } else {
+                  dedup.nextIndices = nextMatches
+                }
+                return
+              }
+              replayDedupRef.current = null
+            }
+          }
+
+          const prev = logsRef.current
+          const next =
+            prev.length >= MAX_LOG_LINES
+              ? [...prev.slice(prev.length - MAX_LOG_LINES + 1), line]
+              : [...prev, line]
+          logsRef.current = next
+          setLogs(next)
         }
 
         ws.onerror = error => {
@@ -205,10 +275,15 @@ function LogViewerContent() {
         ws.onclose = () => {
           if (isUnmountedRef.current || wsRef.current !== ws) return
           wsRef.current = null
-          setIsConnected(false)
           setIsLoading(false)
-          setIsReconnecting(true)
           const attempt = reconnectAttemptRef.current
+          if (attempt >= MAX_RECONNECT_ATTEMPTS) {
+            clearReconnectTimer()
+            setConnectionStatus('failed')
+            Toast.error('连接已中断，请检查服务状态或重新登录后点击刷新')
+            return
+          }
+          setConnectionStatus('reconnecting')
           const delay = Math.min(INITIAL_RECONNECT_DELAY_MS * 2 ** attempt, MAX_RECONNECT_DELAY_MS)
           reconnectAttemptRef.current = attempt + 1
           clearReconnectTimer()
@@ -243,6 +318,7 @@ function LogViewerContent() {
   }, [connectWebSocket, clearReconnectTimer, closeWebSocket])
 
   const handleFileChange = (value: string) => {
+    reconnectAttemptRef.current = 0
     setActiveTab(value)
   }
 
@@ -253,6 +329,8 @@ function LogViewerContent() {
   }
 
   const handleClear = () => {
+    replayDedupRef.current = null
+    logsRef.current = []
     setLogs([])
   }
 
@@ -368,10 +446,26 @@ function LogViewerContent() {
               </Button>
             </div>
             <Typography.Text
-              type={isConnected ? 'success' : isReconnecting ? 'warning' : 'danger'}
-              style={{ display: 'flex', alignItems: 'center', whiteSpace: 'nowrap' }}
+              type={
+                connectionStatus === 'connected'
+                  ? 'success'
+                  : connectionStatus === 'reconnecting' || connectionStatus === 'connecting'
+                    ? 'warning'
+                    : 'danger'
+              }
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                whiteSpace: connectionStatus === 'failed' ? 'normal' : 'nowrap',
+              }}
             >
-              {isConnected ? '已连接' : isReconnecting ? '已断开，重连中...' : '未连接'}
+              {connectionStatus === 'connected'
+                ? '已连接'
+                : connectionStatus === 'connecting'
+                  ? '连接中...'
+                  : connectionStatus === 'reconnecting'
+                    ? '已断开，重连中...'
+                    : '连接已中断，请检查服务状态或重新登录后点击刷新'}
             </Typography.Text>
           </div>
           <LogContent logs={logs} isLoading={isLoading} />

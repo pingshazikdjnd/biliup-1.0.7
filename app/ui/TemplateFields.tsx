@@ -40,8 +40,8 @@ const TemplateFields: React.FC<FormFCChild<StudioEntity & { isDtime: boolean }>>
     TextArea,
   } = Form
   const { Text } = Typography
-  const { biliUsers, hasUsers, usersLoading } = useBiliUsers()
-  const { typeTree, isError, isLoading } = useTypeTree(hasUsers === true)
+  const { biliUsers, hasUsers, usersLoading, isError: usersError } = useBiliUsers()
+  const { typeTree, isError, isLoading } = useTypeTree(hasUsers === true || Boolean(usersError))
   const { seasons, isLoading: seasonsLoading } = useSeasons(values.user_cookie)
   const seasonOptions = useMemo(() => {
     const list = seasons
@@ -214,6 +214,16 @@ const TemplateFields: React.FC<FormFCChild<StudioEntity & { isDtime: boolean }>>
   return (
     <>
       <Section text={'基本信息'}>
+        {!usersLoading && Boolean(usersError) && (
+          <Banner
+            type="danger"
+            fullMode={false}
+            bordered
+            closeIcon={null}
+            style={{ marginBottom: 16, maxWidth: 560 }}
+            description="加载投稿账号列表失败，请检查后端服务状态或刷新重试。"
+          />
+        )}
         {!usersLoading && hasUsers === false && (
           <Banner
             type="warning"
@@ -245,7 +255,11 @@ const TemplateFields: React.FC<FormFCChild<StudioEntity & { isDtime: boolean }>>
           style={{ width: 220 }}
           optionList={list}
           placeholder={
-            !usersLoading && hasUsers === false ? '暂无可用投稿账号，请先绑定' : '请选择投稿账号'
+            !usersLoading && Boolean(usersError)
+              ? '加载账号列表失败，请刷新重试'
+              : !usersLoading && hasUsers === false
+                ? '暂无可用投稿账号，请先绑定'
+                : '请选择投稿账号'
           }
           onChange={() => {
             formApi.setValue('section_id', undefined)
@@ -300,7 +314,9 @@ const TemplateFields: React.FC<FormFCChild<StudioEntity & { isDtime: boolean }>>
               : isLoading
                 ? '正在加载分区...'
                 : isError
-                  ? '获取分区失败，请检查账号 Cookie'
+                  ? usersError
+                    ? '账号列表加载失败，获取分区失败'
+                    : '获取分区失败，请检查账号 Cookie'
                   : '投稿分区'
           }
           dropdownStyle={{ maxWidth: 670 }}

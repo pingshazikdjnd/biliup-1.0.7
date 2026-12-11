@@ -23,9 +23,10 @@ const Edit = () => {
     fetcher
   )
   const router = useRouter()
-  const { hasUsers, usersLoading } = useBiliUsers()
+  const { hasUsers, usersLoading, isError: usersError } = useBiliUsers()
+  const shouldLoadTypeTree = hasUsers === true || Boolean(usersError)
   const { typeTree, isError: typeTreeError, isLoading: typeTreeLoading } = useTypeTree(
-    hasUsers === true
+    shouldLoadTypeTree
   )
   const api = useRef<FormApi>()
   const [labelPosition, setLabelPosition] = useState<'top' | 'left' | 'inset'>('inset')
@@ -52,7 +53,7 @@ const Edit = () => {
   }, [typeTreeError])
 
   if (error) return <div style={{ padding: 24 }}>加载模板失败：{error?.message || String(error)}</div>
-  if (isLoading || usersLoading || (hasUsers === true && typeTreeLoading && !typeTreeError))
+  if (isLoading || usersLoading || (shouldLoadTypeTree && typeTreeLoading && !typeTreeError))
     return <div style={{ padding: 24 }}>Loading...</div>
   if (!data) return null
   const parentTid = typeTree?.find((tt: BiliType) => {

@@ -91,9 +91,10 @@ export const useTheme = (mode: string, systemTheme: string) => {
 
 export const usePageTitle = (title: string) => {
   useEffect(() => {
+    const expectedTitle = title.replace(/[\t\n\f\r ]+/g, ' ').trim()
     const syncTitle = () => {
-      if (document.title !== title) {
-        document.title = title
+      if (document.title !== expectedTitle) {
+        document.title = expectedTitle
       }
     }
     syncTitle()
