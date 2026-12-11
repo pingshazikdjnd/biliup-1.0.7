@@ -19,6 +19,12 @@ top = false
 - 🔧已修复的问题
 - ⚠️需要手动操作的更新信息
 
+## 1.3.2
+
+### Patch Changes
+
+- fix: 修复 v1.3.1 录播引擎可靠性、优雅停机、API 校验与 WebUI 兼容问题 (#48)
+
 ## 1.3.1
 
 ### Patch Changes
