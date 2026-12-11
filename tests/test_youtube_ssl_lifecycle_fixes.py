@@ -233,6 +233,7 @@ def test_youtube_live_stream_gears_rejects_dash_only_formats(monkeypatch, isolat
 
     monkeypatch.setattr(youtube_mod, 'get_yt_dlp', lambda: SimpleNamespace(YoutubeDL=_FakeYDL))
     monkeypatch.setattr(youtube_mod, 'yt_dlp', SimpleNamespace(YoutubeDL=_FakeYDL))
+    monkeypatch.setattr(youtube_mod, 'build_youtube_ydl_opts', lambda opts, **kw: dict(opts))
 
     yt_sg = youtube_mod.YoutubeLive('yt_dash', 'https://www.youtube.com/@chan/live')
     yt_sg.downloader = 'stream-gears'
@@ -952,3 +953,82 @@ def test_downloaders_attach_pdeathsig_preexec_fn_when_provided(isolated_env, mon
         ('ffmpeg', sentinel_preexec),
         ('ytarchive', sentinel_preexec),
     ]
+
+
+def test_ytarchive_timeout_expired_cleans_zero_byte_fragment(isolated_env, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    zero_out = tmp_path / 'yt_timeout_zero.mp4'
+    nonzero_out = tmp_path / 'yt_timeout_small.mp4'
+
+    class _HangingYtarchiveProc:
+        def __init__(self, out_path, payload: bytes, trigger_disk_full: bool = False, yt_inst=None):
+            self._out_path = out_path
+            self._payload = payload
+            self._trigger_disk_full = trigger_disk_full
+            self._yt_inst = yt_inst
+            self.returncode = None
+            self.terminated = False
+            self.killed = False
+            self.stdout = self
+            self._wait_calls = 0
+
+        def readline(self):
+            # 模拟写出文件后 stdout 提前结束，随后 wait(timeout=20) 超时
+            with open(self._out_path, 'wb') as f:
+                f.write(self._payload)
+            if self._trigger_disk_full and self._yt_inst is not None:
+                self._yt_inst._disk_full_triggered = True
+            return b''
+
+        def close(self):
+            pass
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.terminated = True
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            self._wait_calls += 1
+            if self._wait_calls <= 2:
+                raise subprocess.TimeoutExpired(cmd='ytarchive', timeout=timeout or 20)
+            self.returncode = -9
+            return self.returncode
+
+    # Case 1: TimeoutExpired 后强杀进程，0 字节残片必须在 finally 中被清理
+    yt1 = youtube_mod.YoutubeLive('yt_to1', 'https://www.youtube.com/@chan/live', suffix='mp4')
+    yt1.downloader = 'ytarchive'
+    yt1._YoutubeLive__webpage_url = 'https://www.youtube.com/watch?v=to1'
+    yt1.gen_download_filename = lambda is_fmt=False: str(tmp_path / 'yt_timeout_zero')
+    proc1 = _HangingYtarchiveProc(zero_out, b'')
+
+    with patch.object(youtube_mod.subprocess, 'Popen', return_value=proc1):
+        ok1 = yt1.download()
+
+    assert ok1 is False
+    assert proc1.terminated is True
+    assert proc1.killed is True
+    assert not zero_out.exists()
+
+    # Case 2: 非满盘 TimeoutExpired 下的非空小文件不误删；满盘 TimeoutExpired 下小于阈值的残片被删除
+    yt2 = youtube_mod.YoutubeLive('yt_to2', 'https://www.youtube.com/@chan/live', suffix='mp4')
+    yt2.downloader = 'ytarchive'
+    yt2._YoutubeLive__webpage_url = 'https://www.youtube.com/watch?v=to2'
+    yt2.gen_download_filename = lambda is_fmt=False: str(tmp_path / 'yt_timeout_small')
+    proc2 = _HangingYtarchiveProc(nonzero_out, b'DATA' * 4, trigger_disk_full=False)
+
+    with patch.object(youtube_mod.subprocess, 'Popen', return_value=proc2):
+        ok2 = yt2.download()
+    assert ok2 is False
+    assert nonzero_out.exists()
+
+    proc3 = _HangingYtarchiveProc(nonzero_out, b'DATA' * 4, trigger_disk_full=True, yt_inst=yt2)
+    with patch.object(youtube_mod.subprocess, 'Popen', return_value=proc3):
+        ok3 = yt2.download()
+    assert ok3 is False
+    assert not nonzero_out.exists()

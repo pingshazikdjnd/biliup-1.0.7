@@ -29,6 +29,7 @@ const Edit = () => {
     shouldLoadTypeTree
   )
   const api = useRef<FormApi>()
+  const hasMountedFormRef = useRef(false)
   const [labelPosition, setLabelPosition] = useState<'top' | 'left' | 'inset'>('inset')
   useEffect(() => {
     const unRegister = registerMediaQuery(responsiveMap.lg, {
@@ -53,9 +54,10 @@ const Edit = () => {
   }, [typeTreeError])
 
   if (error) return <div style={{ padding: 24 }}>加载模板失败：{error?.message || String(error)}</div>
-  if (isLoading || usersLoading || (shouldLoadTypeTree && typeTreeLoading && !typeTreeError))
+  if (!hasMountedFormRef.current && (isLoading || usersLoading || (shouldLoadTypeTree && typeTreeLoading && !typeTreeError)))
     return <div style={{ padding: 24 }}>Loading...</div>
   if (!data) return null
+  hasMountedFormRef.current = true
   const parentTid = typeTree?.find((tt: BiliType) => {
     return tt.children?.some(ct => ct.id === data?.tid)
   })?.value

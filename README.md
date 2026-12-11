@@ -73,7 +73,7 @@ curl -fL https://github.com/hua0512/rust-srec/releases/download/mesio-v0.8.1/mes
 
 ### frontend
 
-1. 确保 Node.js 版本 ≥ 22.13（匹配 package.json 声明的开发依赖要求）
+1. 确保 Node.js 版本满足 `^22.13.0 || ^24.0.0 || >=26.0.0`（匹配 `package.json` 声明的开发依赖要求）
 2. 安装依赖：`npm i`
 3. 启动开发服务器：`npm run dev`
 4. 访问：`http://localhost:3000`

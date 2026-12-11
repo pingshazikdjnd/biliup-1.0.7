@@ -1190,10 +1190,10 @@ class TestEngineReliabilityFixes(unittest.TestCase):
 
         renamed = []
         callbacks = []
-        dl.download_file_rename = lambda old, new: renamed.append((old, new)) or True
         dl._DownloadBase__download_segment_callback = lambda fn: callbacks.append(fn)
 
-        with patch('biliup.engine.download.subprocess.Popen', side_effect=lambda a, **kw: _StopFinalSegProc(a, **kw)):
+        with patch('biliup.engine.download._rename_with_retry', side_effect=lambda old, new: renamed.append((old, new))), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=lambda a, **kw: _StopFinalSegProc(a, **kw)):
             ok = dl.ffmpeg_segment_download()
 
         self.assertFalse(ok)
@@ -1237,16 +1237,61 @@ class TestEngineReliabilityFixes(unittest.TestCase):
 
         tiny_renamed = []
         tiny_callbacks = []
-        dl_tiny.download_file_rename = lambda old, new: tiny_renamed.append((old, new)) or True
         dl_tiny._DownloadBase__download_segment_callback = lambda fn: tiny_callbacks.append(fn)
 
-        with patch('biliup.engine.download.subprocess.Popen', side_effect=lambda a, **kw: _DiskFullTinySegProc(a, **kw)):
+        with patch('biliup.engine.download._rename_with_retry', side_effect=lambda old, new: tiny_renamed.append((old, new))), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=lambda a, **kw: _DiskFullTinySegProc(a, **kw)):
             ok_tiny = dl_tiny.ffmpeg_segment_download()
 
         self.assertFalse(ok_tiny)
         self.assertEqual(tiny_renamed, [])
         self.assertEqual(tiny_callbacks, [])
         self.assertFalse(os.path.exists(tiny_seg_path))
+
+        # 3. rename 遇 ENOSPC 时标记 _disk_full_triggered、停止进程且不回调不存在的目标
+        dl_enospc = _DummySegDL('seg_enospc', 'https://example.test/seg_enospc', suffix='flv')
+        dl_enospc.raw_stream_url = 'https://cdn.example/live.flv'
+        enospc_seg_path = os.path.join(self._tmpdir.name, 'raw_enospc_0.flv')
+        with open(enospc_seg_path, 'wb') as f:
+            f.write(b'B' * 2048)
+
+        enospc_callbacks = []
+        dl_enospc._DownloadBase__download_segment_callback = lambda fn: enospc_callbacks.append(fn)
+
+        class _EnospcRenameProc:
+            def __init__(self, args, **kwargs):
+                self._lines = [f'{enospc_seg_path}\n'.encode('utf-8'), b'']
+                self.stdout = self
+                self.stderr = io.BytesIO(b'')
+                self.returncode = 0
+                self.stopped = False
+
+            def readline(self):
+                return self._lines.pop(0) if self._lines else b''
+
+            def poll(self):
+                return None if not self.stopped else 0
+
+            def terminate(self):
+                self.stopped = True
+
+            def wait(self, timeout=None):
+                self.stopped = True
+                return 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        with patch('biliup.engine.download._rename_with_retry', side_effect=OSError(errno.ENOSPC, 'No space left on device')), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=lambda a, **kw: _EnospcRenameProc(a, **kw)):
+            ok_enospc = dl_enospc.ffmpeg_segment_download()
+
+        self.assertFalse(ok_enospc)
+        self.assertTrue(dl_enospc._disk_full_triggered)
+        self.assertEqual(enospc_callbacks, [])
 
     def test_bili_webup_sync_distinguishes_normal_stop_queue_empty_and_explicit_abort(self):
         import biliup.plugins.bili_webup_sync as sync_up_mod
@@ -1400,6 +1445,204 @@ class TestEngineReliabilityFixes(unittest.TestCase):
         self.assertEqual(len(seg_records_3), 1)
         self.assertTrue(seg_records_3[0]['cancelled'])
         self.assertTrue(stop_ev_3.is_set())
+
+    def test_sync_downloader_reaps_streamlink_before_unregister(self):
+        import io
+        from biliup.engine.sync_downloader import SyncDownloader
+
+        events = []
+
+        class _MockStreamlinkProc:
+            def __init__(self):
+                self.stdout = self._CloseTracker()
+                self.stderr = io.BytesIO(b'')
+                self._alive = True
+
+            class _CloseTracker:
+                def close(self):
+                    events.append('sl.stdout.close')
+
+            def poll(self):
+                return None if self._alive else 0
+
+            def terminate(self):
+                events.append('sl.terminate')
+
+            def kill(self):
+                events.append('sl.kill')
+                self._alive = False
+
+            def wait(self, timeout=None):
+                events.append(f'sl.wait({timeout})')
+                if timeout == 3:
+                    raise subprocess.TimeoutExpired(cmd='streamlink', timeout=3)
+                self._alive = False
+                return 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                events.append('sl.__exit__')
+                return False
+
+        class _MockFFmpegProc:
+            def __init__(self):
+                self.stdout = io.BytesIO(b'chunkdata')
+                self.stderr = io.BytesIO(b'')
+
+            def wait(self, timeout=None):
+                events.append('ff.wait')
+                return 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                events.append('ff.__exit__')
+                return False
+
+        sl_proc = _MockStreamlinkProc()
+        ff_proc = _MockFFmpegProc()
+        procs = [sl_proc, ff_proc]
+
+        vq = queue.SimpleQueue()
+        sd = SyncDownloader(
+            stream_url='https://example.test/live',
+            headers={},
+            segment_duration=60,
+            max_file_size=10,
+            output_prefix='seg',
+            video_queue=vq,
+            register_proc=lambda p: events.append('reg:sl' if p is sl_proc else 'reg:ff'),
+            unregister_proc=lambda p: events.append('unreg:sl' if p is sl_proc else 'unreg:ff'),
+        )
+
+        with patch('biliup.engine.sync_downloader.subprocess.Popen', side_effect=lambda cmd, **kw: procs.pop(0)):
+            ok = sd.run_streamlink_with_ffmpeg(['streamlink'], ['ffmpeg'], '-')
+
+        self.assertTrue(ok)
+        self.assertLess(events.index('sl.terminate'), events.index('unreg:sl'))
+        self.assertLess(events.index('sl.kill'), events.index('unreg:sl'))
+        self.assertLess(events.index('sl.wait(2)'), events.index('unreg:sl'))
+        self.assertLess(events.index('unreg:sl'), events.index('sl.__exit__'))
+
+    def test_bili_webup_sync_upload_stream_rechecks_cancel_and_chunk_timeout(self):
+        import biliup.plugins.bili_webup_sync as sync_up_mod
+
+        bili = sync_up_mod.BiliBili(sync_up_mod.Data())
+        bili.database_row_id = 999
+        bili._auto_os = {'os': 'upos', 'query': 'upcdn=tx', 'probe_url': '//upos.test'}
+        cancel_ev = threading.Event()
+        stop_ev = threading.Event()
+        sync_up_mod.context['sync_downloader_map'] = {}
+
+        fake_pre_resp = MagicMock()
+        fake_pre_resp.json.return_value = {'chunk_size': 1024, 'endpoint': '//upos.test', 'endpoints': ['//upos.test']}
+
+        async def _upload_that_cancels(*args, **kwargs):
+            cancel_ev.set()
+            return {'title': 'seg1', 'filename': 'f1', 'desc': ''}
+
+        with patch.object(bili, '_BiliBili__session') as mock_sess, \
+                patch.object(bili, 'upos_stream', side_effect=_upload_that_cancels), \
+                patch.object(bili, 'submit') as mock_submit:
+            mock_sess.get.return_value = fake_pre_resp
+            bili.upload_stream(
+                stream_queue=queue.SimpleQueue(),
+                file_name='seg1.mkv',
+                total_size=1024,
+                stop_event=stop_ev,
+                cancel_event=cancel_ev,
+            )
+            mock_submit.assert_not_called()
+            self.assertNotIn('999', sync_up_mod.context['sync_downloader_map'])
+
+        # upload_chunk_thread 透传 timeout=(15, 60) 且 cancel_event 置位时在退避等待中立即返回 None
+        seen_timeouts = []
+        chunk_cancel = threading.Event()
+
+        def _fake_put(**kwargs):
+            seen_timeouts.append(kwargs.get('timeout'))
+            chunk_cancel.set()
+            return SimpleNamespace(status_code=500)
+
+        with patch.object(sync_up_mod.requests, 'put', side_effect=_fake_put):
+            res = bili.upload_chunk_thread(
+                url='https://upos.test/up',
+                chunk=b'abc',
+                params_clone={'chunk': 0},
+                headers={},
+                file_name='seg1.mkv',
+                max_retries=3,
+                backoff_factor=10,
+                cancel_event=chunk_cancel,
+            )
+        self.assertIsNone(res)
+        self.assertEqual(seen_timeouts, [(15, 60)])
+
+    def test_pre_processor_enqueues_gen_and_process_rejects_reassigned_url(self):
+        import biliup.app as app_mod
+        import biliup.handler as handler_mod
+
+        url_a = 'https://live.bilibili.com/9001'
+        url_b = 'https://live.bilibili.com/9002'
+        streamer_name = 'reassigned_streamer'
+        config.data['streamers'] = {streamer_name: {'url': url_a}}
+        old_pi = app_mod.context.get('PluginInfo')
+        fake_pi = SimpleNamespace(
+            url_status={url_a: 0, url_b: 0},
+            inverted_index={url_a: streamer_name},
+        )
+        app_mod.context['PluginInfo'] = fake_pi
+        try:
+            events = list(handler_mod.pre_processor.__wrapped__(streamer_name, url_a))
+            self.assertEqual(len(events), 1)
+            ev = events[0]
+            self.assertEqual(ev.type_, handler_mod.DOWNLOAD)
+            self.assertEqual(len(ev.args), 3)
+            self.assertEqual(ev.args[:2], (streamer_name, url_a))
+
+            # 主播配置改为 url_b 后，旧事件 (streamer_name, url_a, gen) 不得以 B 的配置开录 A
+            config.data['streamers'][streamer_name]['url'] = url_b
+            with patch.object(handler_mod, 'biliup_download') as mock_dl, \
+                    patch.object(handler_mod, 'check_timerange', return_value=True):
+                out_events = list(handler_mod.process.__wrapped__(*ev.args))
+            self.assertEqual(out_events, [])
+            mock_dl.assert_not_called()
+        finally:
+            if old_pi is None:
+                app_mod.context.pop('PluginInfo', None)
+            else:
+                app_mod.context['PluginInfo'] = old_pi
+
+    def test_bilibili_penalty_lock_captures_prev_ts_right_before_write(self):
+        room_id = '884422'
+        bilibili_mod._BILIUP_PENALTY_STATE.pop(room_id, None)
+        try:
+            b1 = bilibili_mod.Bililive('alias_1', f'https://live.bilibili.com/{room_id}')
+
+            async def _fake_get_stream(qn, proto, stype):
+                # 模拟 b1 在 await 期间，另一个别名已写入了更新的 last_time
+                with bilibili_mod._BILIUP_PENALTY_LOCK:
+                    bilibili_mod._BILIUP_PENALTY_STATE[room_id] = {'level': 0, 'last_time': 5000.0}
+                return {
+                    10000: {'tx': {'url': {'host': 'https://tx.cdn', 'base_url': '/live.flv?', 'extra': 'cdn=tx'}}}
+                }
+
+            with patch.object(bilibili_mod.wbi, 'sign'), \
+                    patch.object(bilibili_mod.wbi, 'key', 'test_wbi_key'), \
+                    patch.object(bilibili_mod.client, 'get', new=AsyncMock(return_value=_make_bili_room_resp(room_id=int(room_id)))), \
+                    patch.object(b1, 'update_wbi', new=AsyncMock()), \
+                    patch.object(b1, 'check_login_status', new=AsyncMock(return_value=1)), \
+                    patch.object(b1, 'aget_stream', side_effect=_fake_get_stream):
+                ok = asyncio.run(b1.acheck_stream(is_check=False))
+                self.assertTrue(ok)
+                # b1 写入前重新读取了 prev_last_time=5000.0（而非 await 前的 0），回滚后应恢复为 5000.0 而非 0
+                b1.on_non_upstream_abort()
+                self.assertEqual(bilibili_mod._BILIUP_PENALTY_STATE[room_id]['last_time'], 5000.0)
+        finally:
+            bilibili_mod._BILIUP_PENALTY_STATE.pop(room_id, None)
 
 
 if __name__ == '__main__':

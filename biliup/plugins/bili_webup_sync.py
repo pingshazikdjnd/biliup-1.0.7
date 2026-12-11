@@ -486,8 +486,9 @@ class BiliBili:
                 else:
                     logger.warning(f"选择的线路 {self._auto_os['os']} 没有返回对应 endpoint，不做修改")
         video_part = asyncio.run(upload(stream_queue, file_name, total_size, ret, cancel_event=cancel_event))
-        if video_part is None:
-            stop_event.set()
+        if video_part is None or (cancel_event is not None and cancel_event.is_set()):
+            if video_part is None:
+                stop_event.set()
             # print("异常流 直接退出")
             return
         video_part['title'] = video_part['title'][:80]
@@ -566,29 +567,41 @@ class BiliBili:
                 }
                 params_clone = params.copy()
                 semaphore.acquire()
-                future = executor.submit(self.upload_chunk_thread,
-                                         url, chunk, params_clone, headers, file_name)
+                future = executor.submit(
+                    self.upload_chunk_thread,
+                    url,
+                    chunk,
+                    params_clone,
+                    headers,
+                    file_name,
+                    cancel_event=cancel_event,
+                )
                 future.add_done_callback(lambda x: semaphore.release())
                 futures.append(future)
                 st = time.perf_counter()
 
                 for f in list(futures):
                     if f.done():
-                        if f.result() is None:
+                        if not f.cancelled() and f.result() is None:
                             chunk_failed = True
                         futures.remove(f)
 
                 # 等待所有分片上传完成，并检查失败分片
+            if cancel_event is not None and cancel_event.is_set():
+                for f in futures:
+                    f.cancel()
             for future in concurrent.futures.as_completed(futures):
+                if future.cancelled():
+                    continue
                 if future.result() is None:
                     chunk_failed = True
 
-            if chunk_failed:
-                logger.error(f"{file_name} 存在上传失败的分片，中止合并")
-                return None
-
             if cancel_event is not None and cancel_event.is_set():
                 logger.warning(f"{file_name} 上传已取消，中止合并分片")
+                return None
+
+            if chunk_failed:
+                logger.error(f"{file_name} 存在上传失败的分片，中止合并")
                 return None
 
             results = [{
@@ -622,12 +635,24 @@ class BiliBili:
                 time.sleep(10)
         pass
 
-    def upload_chunk_thread(self, url, chunk, params_clone, headers, file_name, max_retries=3, backoff_factor=1):
+    def upload_chunk_thread(
+        self,
+        url,
+        chunk,
+        params_clone,
+        headers,
+        file_name,
+        max_retries=3,
+        backoff_factor=1,
+        cancel_event: Optional[threading.Event] = None,
+    ):
         st = time.perf_counter()
         retries = 0
         while retries < max_retries:
+            if cancel_event is not None and cancel_event.is_set():
+                return None
             try:
-                r = requests.put(url=url, params=params_clone, data=chunk, headers=headers)
+                r = requests.put(url=url, params=params_clone, data=chunk, headers=headers, timeout=(15, 60))
 
                 # 如果上传成功，退出重试循环
                 if r.status_code == 200:
@@ -649,7 +674,11 @@ class BiliBili:
 
                     # 计算退避时间，逐步增加重试间隔
                     backoff_time = backoff_factor ** retries
-                    time.sleep(backoff_time)
+                    if cancel_event is not None:
+                        if cancel_event.wait(backoff_time):
+                            return None
+                    else:
+                        time.sleep(backoff_time)
 
             except Exception as e:
                 retries += 1
@@ -657,7 +686,11 @@ class BiliBili:
 
                 # 计算退避时间，逐步增加重试间隔
                 backoff_time = backoff_factor ** retries
-                time.sleep(backoff_time)
+                if cancel_event is not None:
+                    if cancel_event.wait(backoff_time):
+                        return None
+                else:
+                    time.sleep(backoff_time)
 
         # 如果重试了所有次数仍然失败，记录错误
         logger.error(f"{file_name} - chunks-{params_clone['chunk']} - Upload failed after {max_retries} attempts.")

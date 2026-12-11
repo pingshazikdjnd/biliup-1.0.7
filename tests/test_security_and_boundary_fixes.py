@@ -860,11 +860,18 @@ class TestDaemonShutdownAndApiValidationFixes(unittest.IsolatedAsyncioTestCase):
             for bad_timeout in [
                 {'stream_read_timeout': 0},
                 {'stream_read_timeout': -5},
+                {'stream_read_timeout': 0.5},
+                {'stream_read_timeout': '0.5'},
                 {'stream_read_timeout': 'inf'},
                 {'stream_read_timeout': True},
                 {'stream_stall_timeout': -1},
                 {'stream_stall_timeout': 'nan'},
                 {'stream_stall_timeout': False},
+                {'file_size': '1' * 4301},
+                {'pool1_size': '1' * 4301},
+                {'segment_time': '1' * 4301},
+                {'segment_time': ('1' * 4301) + ':00:00'},
+                {'stream_stall_timeout': '1' * 4301},
             ]:
                 r_bad = await client.put('/v1/configuration', json=bad_timeout)
                 self.assertEqual(r_bad.status, 400, f'Expected 400 for {bad_timeout}')
@@ -886,6 +893,8 @@ class TestDaemonShutdownAndApiValidationFixes(unittest.IsolatedAsyncioTestCase):
                 {'remark': '主播正常', 'url': 'https://live.bilibili.com/101', 'override': {'file_size': -10}},
                 {'remark': '主播正常', 'url': 'https://live.bilibili.com/101', 'override': {'segment_time': 'not-a-time'}},
                 {'remark': '主播正常', 'url': 'https://live.bilibili.com/101', 'override': {'stream_read_timeout': 0}},
+                {'remark': '主播正常', 'url': 'https://live.bilibili.com/101', 'override': {'stream_read_timeout': 0.5}},
+                {'remark': '主播正常', 'url': 'https://live.bilibili.com/101', 'override': {'file_size': '1' * 4301}},
                 {'remark': '主播正常', 'url': 'https://live.bilibili.com/101', 'override': {'stream_stall_timeout': -2}},
                 {'remark': '主播正常', 'url': 'https://live.bilibili.com/101', 'override': {'filename_prefix': '../bad:name'}},
             ]:
@@ -1008,6 +1017,20 @@ class TestDaemonShutdownAndApiValidationFixes(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r_changed.status, 200)
                 mock_stop_legacy.assert_called_once_with('https://live.bilibili.com/303')
 
+                # 历史库中含超长非法 override.file_size 时，PUT 修复为合法值不应 500
+                with self._TestSession() as db:
+                    rec = db.get(LiveStreamers, legacy_ov_id)
+                    rec.override = {'file_size': '1' * 4301}
+                    db.commit()
+
+                r_repair = await client.put('/v1/streamers', json={
+                    'id': legacy_ov_id,
+                    'remark': '历史分段主播_改名2',
+                    'url': 'https://live.bilibili.com/303',
+                    'override': {'file_size': 1024},
+                })
+                self.assertEqual(r_repair.status, 200)
+
             # 6. PUT 异步停录期间被并发 DELETE 时，不应将已删除主播重新加回 PluginInfo
             fake_pi.add.reset_mock()
 
@@ -1068,6 +1091,18 @@ class TestDaemonShutdownAndApiValidationFixes(unittest.IsolatedAsyncioTestCase):
             ]:
                 resp = await client.post('/v1/dump', json={'path': bad_path})
                 self.assertEqual(resp.status, 400, f'Expected 400 for dump path={bad_path!r}')
+
+            # 孤立代理项（lone surrogate）经 JSON 解码传入 /v1/dump 应返回 400 而非 500
+            with self.assertRaises(config_mod.DumpPathError) as surrogate_ctx:
+                config_mod.resolve_safe_dump_path('\ud800.toml')
+            self.assertEqual(surrogate_ctx.exception.status_code, 400)
+
+            resp_surrogate = await client.post(
+                '/v1/dump',
+                data=b'{"path": "\\ud800.toml"}',
+                headers={'Content-Type': 'application/json'},
+            )
+            self.assertEqual(resp_surrogate.status, 400)
 
             # config.dump 抛出 OS 级 ENAMETOOLONG 时映射为 HTTP 400 而非 500
             with patch.object(config, 'dump', side_effect=OSError(errno.ENAMETOOLONG, 'File name too long')):

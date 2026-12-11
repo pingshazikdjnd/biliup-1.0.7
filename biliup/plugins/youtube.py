@@ -264,15 +264,6 @@ class YoutubeLive(DownloadBase):
                 download_ok = (not self._stop_event.is_set()) and (not getattr(self, '_disk_full_triggered', False)) and proc is not None and proc.returncode == 0
                 if not download_ok and not self._stop_event.is_set() and not getattr(self, '_disk_full_triggered', False):
                     logger.error(f"{self.plugin_msg}: ytarchive 异常退出 (returncode={proc.returncode})")
-                if not download_ok:
-                    yta_out = yta_opts.get('output')
-                    if yta_out and os.path.isfile(yta_out):
-                        try:
-                            out_size = os.path.getsize(yta_out)
-                        except OSError:
-                            out_size = 0
-                        if out_size == 0 or out_size < max(0, int(MIN_VALID_MEDIA_BYTES)):
-                            self._remove_invalid_media_file(yta_out, out_size, reason='ytarchive 异常退出/磁盘满残片')
             except Exception as e:
                 download_ok = False
                 if _is_disk_full_error(e):
@@ -296,6 +287,17 @@ class YoutubeLive(DownloadBase):
                                 proc.wait()
                     except Exception as e:
                         logger.error(f"{self.plugin_msg}: 结束 ytarchive 进程失败 -> {e}")
+                if not download_ok:
+                    yta_out = yta_opts.get('output')
+                    if yta_out and os.path.isfile(yta_out):
+                        try:
+                            out_size = os.path.getsize(yta_out)
+                        except OSError:
+                            out_size = 0
+                        min_valid = max(0, int(MIN_VALID_MEDIA_BYTES))
+                        if out_size == 0 or (getattr(self, '_disk_full_triggered', False) and out_size < min_valid):
+                            reason = 'ytarchive 0 字节空文件' if out_size == 0 else 'ytarchive 磁盘满残片'
+                            self._remove_invalid_media_file(yta_out, out_size, reason=reason)
         else:
             try:
                 with track_yt_dlp_job():

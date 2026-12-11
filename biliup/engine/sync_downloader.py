@@ -189,8 +189,33 @@ class SyncDownloader:
                         if self._unregister_proc is not None:
                             self._unregister_proc(ffmpeg_proc)
             finally:
-                if self._unregister_proc is not None:
-                    self._unregister_proc(streamlink_proc)
+                try:
+                    if streamlink_proc.stdout is not None:
+                        try:
+                            streamlink_proc.stdout.close()
+                        except Exception:
+                            pass
+                    if streamlink_proc.poll() is None:
+                        try:
+                            streamlink_proc.terminate()
+                        except Exception:
+                            pass
+                        try:
+                            streamlink_proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                streamlink_proc.kill()
+                            except Exception:
+                                pass
+                            try:
+                                streamlink_proc.wait(timeout=2)
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+                finally:
+                    if self._unregister_proc is not None:
+                        self._unregister_proc(streamlink_proc)
         return not (self.abort_event is not None and self.abort_event.is_set())
 
     def build_ffmpeg_cmd(self, input_source, output_filename, headers, segment_duration):

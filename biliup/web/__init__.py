@@ -183,6 +183,13 @@ def _seconds_to_hhmmss(total_sec: int) -> str:
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
+def _parse_ascii_int(stripped: str, field_name: str, msg: str) -> int:
+    try:
+        return int(stripped)
+    except ValueError:
+        raise web.HTTPBadRequest(text=msg)
+
+
 def _validate_non_negative_int(val, field_name: str):
     if _is_unset_config_val(val):
         return val
@@ -195,7 +202,7 @@ def _validate_non_negative_int(val, field_name: str):
     if isinstance(val, str):
         stripped = val.strip()
         if stripped.isascii() and stripped.isdigit():
-            return int(stripped)
+            return _parse_ascii_int(stripped, field_name, f"{field_name} 必须为非负整数")
     raise web.HTTPBadRequest(text=f"{field_name} 必须为非负整数")
 
 
@@ -210,8 +217,10 @@ def _validate_positive_int(val, field_name: str):
         return val
     if isinstance(val, str):
         stripped = val.strip()
-        if stripped.isascii() and stripped.isdigit() and int(stripped) > 0:
-            return int(stripped)
+        if stripped.isascii() and stripped.isdigit():
+            ival = _parse_ascii_int(stripped, field_name, f"{field_name} 必须为正整数")
+            if ival > 0:
+                return ival
     raise web.HTTPBadRequest(text=f"{field_name} 必须为正整数")
 
 
@@ -232,10 +241,10 @@ def _validate_non_negative_number(val, field_name: str):
         stripped = val.strip()
         if stripped:
             if stripped.isascii() and stripped.isdigit():
-                return int(stripped)
+                return _parse_ascii_int(stripped, field_name, f"{field_name} 必须为非负数值")
             try:
                 num = float(stripped)
-            except ValueError:
+            except (ValueError, OverflowError):
                 num = None
             if num is not None and math.isfinite(num) and num >= 0:
                 return num
@@ -259,13 +268,13 @@ def _validate_positive_number(val, field_name: str):
         stripped = val.strip()
         if stripped:
             if stripped.isascii() and stripped.isdigit():
-                ival = int(stripped)
+                ival = _parse_ascii_int(stripped, field_name, f"{field_name} 必须为正数")
                 if ival > 0:
                     return ival
                 raise web.HTTPBadRequest(text=f"{field_name} 必须为正数")
             try:
                 num = float(stripped)
-            except ValueError:
+            except (ValueError, OverflowError):
                 num = None
             if num is not None and math.isfinite(num) and num > 0:
                 return num
@@ -273,6 +282,7 @@ def _validate_positive_number(val, field_name: str):
 
 
 def _validate_segment_time(val, field_name: str = 'segment_time'):
+    err_msg = f"{field_name} 格式无效，应为 HH:MM:SS（分/秒 00-59 且总时长 > 0）或正整数秒"
     if _is_unset_config_val(val):
         return val
     if isinstance(val, bool):
@@ -284,18 +294,18 @@ def _validate_segment_time(val, field_name: str = 'segment_time'):
     if isinstance(val, str):
         stripped = val.strip()
         if stripped.isascii() and stripped.isdigit():
-            total_sec = int(stripped)
+            total_sec = _parse_ascii_int(stripped, field_name, err_msg)
             if total_sec > 0:
                 return _seconds_to_hhmmss(total_sec)
             raise web.HTTPBadRequest(text=f"{field_name} 必须大于 0")
         parts = stripped.split(':')
         if len(parts) == 3 and all(p and p.isascii() and p.isdigit() for p in parts):
-            hours, minutes, seconds = int(parts[0]), int(parts[1]), int(parts[2])
+            hours = _parse_ascii_int(parts[0], field_name, err_msg)
+            minutes = _parse_ascii_int(parts[1], field_name, err_msg)
+            seconds = _parse_ascii_int(parts[2], field_name, err_msg)
             if minutes < 60 and seconds < 60 and (hours * 3600 + minutes * 60 + seconds) > 0:
                 return stripped
-    raise web.HTTPBadRequest(
-        text=f"{field_name} 格式无效，应为 HH:MM:SS（分/秒 00-59 且总时长 > 0）或正整数秒"
-    )
+    raise web.HTTPBadRequest(text=err_msg)
 
 
 def _validate_safe_filename_component(val, field_name: str = 'filename_prefix', *, allow_empty: bool = True) -> None:
@@ -343,7 +353,7 @@ def _validate_override_fields(override) -> None:
     if 'segment_time' in override:
         override['segment_time'] = _validate_segment_time(override['segment_time'], 'override.segment_time')
     if 'stream_read_timeout' in override:
-        override['stream_read_timeout'] = _validate_positive_number(
+        override['stream_read_timeout'] = _validate_positive_int(
             override['stream_read_timeout'], 'override.stream_read_timeout'
         )
     if 'stream_stall_timeout' in override:
@@ -365,7 +375,7 @@ def _validate_configuration_payload(data: dict) -> None:
         if key in data:
             data[key] = _validate_positive_int(data[key], key)
     if 'stream_read_timeout' in data:
-        data['stream_read_timeout'] = _validate_positive_number(
+        data['stream_read_timeout'] = _validate_positive_int(
             data['stream_read_timeout'], 'stream_read_timeout'
         )
     for key in (
@@ -944,7 +954,7 @@ def _normalize_override_value(val):
 _OVERRIDE_COMPARE_NORMALIZERS = (
     ('file_size', _validate_non_negative_int),
     ('segment_time', _validate_segment_time),
-    ('stream_read_timeout', _validate_positive_number),
+    ('stream_read_timeout', _validate_positive_int),
     ('stream_stall_timeout', _validate_non_negative_number),
 )
 
@@ -957,7 +967,7 @@ def _normalize_override_for_compare(override) -> dict:
         if key in normalized:
             try:
                 normalized[key] = validator(normalized[key], f'override.{key}')
-            except web.HTTPException:
+            except (web.HTTPException, ValueError, OverflowError):
                 pass
     return normalized
 

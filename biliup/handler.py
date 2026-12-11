@@ -186,6 +186,7 @@ def pre_processor(name, url):
             return
         url_status[url] = 1
         pending_download_urls.discard(url)
+        gen = get_url_generation(url)
 
     logger.debug(f"{name} - {url} 开播了准备下载")
     try:
@@ -201,7 +202,7 @@ def pre_processor(name, url):
             url_status[url] = 0 if check_timerange(name, url=url) else 2
             pending_download_urls.discard(url)
         raise
-    yield Event(DOWNLOAD, (name, url))
+    yield Event(DOWNLOAD, (name, url, gen))
 
 
 def _resolve_streamer_entry(name: str, url: str = None):
@@ -234,7 +235,7 @@ def _run_downloaded_processor(stream_info):
 
 
 @event_manager.register(DOWNLOAD, block='Asynchronous1')
-def process(name, url):
+def process(name, url, expected_gen=None):
     url_status = context['PluginInfo'].url_status
     upload_stream_info = None
     # 下载开始
@@ -242,10 +243,18 @@ def process(name, url):
         with NamedLock('download_dispatch'):
             url_status[url] = 1
             pending_download_urls.discard(url)
-        gen = get_url_generation(url)
+        gen = get_url_generation(url) if expected_gen is None else expected_gen
         _, streamer_cfg = resolve_streamer_entry(name, url)
         if streamer_cfg is None:
             logger.warning(f"主播配置不存在（可能已被删除），跳过下载: {name} - {url}")
+            return
+        cfg_url = streamer_cfg.get('url')
+        url_matches = (
+            cfg_url == url
+            or (isinstance(cfg_url, (list, tuple, set)) and url in cfg_url)
+        )
+        if not url_matches:
+            logger.warning(f"主播配置 URL 已变更（不再匹配 {url}），跳过下载: {name} - {url}")
             return
         download_cfg = streamer_cfg.copy()
         download_cfg['_expected_download_gen'] = gen

@@ -1301,9 +1301,17 @@ class DownloadBase(ABC):
                                     pass
                                 break
                         # 文件重命名
-                        self.download_file_rename(ffmpeg_file_name, f'{file_name}.{self.suffix}')
-                        self.__download_segment_callback(f'{file_name}.{self.suffix}')
-                        file_name = self.gen_download_filename(is_fmt=True)
+                        final_seg_path = f'{file_name}.{self.suffix}'
+                        try:
+                            _rename_with_retry(ffmpeg_file_name, final_seg_path)
+                            logger.info(f'更名 {ffmpeg_file_name} 为 {final_seg_path}')
+                        except OSError as rename_err:
+                            if _is_disk_full_error(rename_err):
+                                raise
+                            logger.error(f'更名 {ffmpeg_file_name} 为 {final_seg_path} 失败', exc_info=True)
+                        else:
+                            self.__download_segment_callback(final_seg_path)
+                            file_name = self.gen_download_filename(is_fmt=True)
                     except Exception as e:
                         if _is_disk_full_error(e):
                             self._disk_full_triggered = True

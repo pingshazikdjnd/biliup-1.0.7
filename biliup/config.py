@@ -46,7 +46,11 @@ def resolve_safe_dump_path(file_path, base_dir=None):
         raise DumpPathError("path 不能为空或包含首尾空白", status_code=400)
     if any(ord(ch) < 32 or ord(ch) == 127 or ch in '\u2028\u2029' for ch in file_path):
         raise DumpPathError("path 包含非法控制字符", status_code=400)
-    if len(file_path) > _MAX_DUMP_PATH_LENGTH or len(file_path.encode('utf-8')) > _MAX_DUMP_PATH_LENGTH:
+    try:
+        encoded_path = file_path.encode('utf-8')
+    except UnicodeEncodeError:
+        raise DumpPathError("path 包含非法 Unicode 字符", status_code=400)
+    if len(file_path) > _MAX_DUMP_PATH_LENGTH or len(encoded_path) > _MAX_DUMP_PATH_LENGTH:
         raise DumpPathError("导出路径长度超出限制", status_code=400)
     if file_path.endswith(('/', '\\')):
         raise DumpPathError("导出路径不能以路径分隔符结尾", status_code=400)
