@@ -135,6 +135,7 @@ const Edit = () => {
         </Button>
       </div>
       <Form
+        key={data.id}
         initValues={uploadStreamers}
         style={{ paddingLeft: 30, paddingBottom: 40 }}
         getFormApi={formApi => (api.current = formApi)}

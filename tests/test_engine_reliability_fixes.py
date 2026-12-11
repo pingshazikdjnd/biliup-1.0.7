@@ -1644,6 +1644,268 @@ class TestEngineReliabilityFixes(unittest.TestCase):
         finally:
             bilibili_mod._BILIUP_PENALTY_STATE.pop(room_id, None)
 
+    def test_ffmpeg_segment_download_advances_filename_on_rename_error_and_stops_on_enospc(self):
+        import io
+
+        class _DummySegDL(download_mod.DownloadBase):
+            async def acheck_stream(self, is_check=False):
+                return True
+
+        # 1. 首段非满盘 rename 失败（FileExistsError）不触发回调，但仍推进文件名使第二段成功
+        dl = _DummySegDL('seg_advance', 'https://example.test/seg_advance', suffix='flv')
+        dl.raw_stream_url = 'https://cdn.example/live.flv'
+        seg_0 = os.path.join(self._tmpdir.name, 'seg_0.flv')
+        seg_1 = os.path.join(self._tmpdir.name, 'seg_1.flv')
+        for seg_path in (seg_0, seg_1):
+            with open(seg_path, 'wb') as f:
+                f.write(b'A' * 2048)
+
+        class _TwoSegProc:
+            def __init__(self, args, **kwargs):
+                self._lines = [f'{seg_0}\n'.encode('utf-8'), f'{seg_1}\n'.encode('utf-8'), b'']
+                self.stdout = self
+                self.stderr = io.BytesIO(b'')
+                self.returncode = 0
+
+            def readline(self):
+                return self._lines.pop(0) if self._lines else b''
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        generated_calls = []
+        name_seq = [
+            os.path.join(self._tmpdir.name, 'out_0'),
+            os.path.join(self._tmpdir.name, 'out_1'),
+            os.path.join(self._tmpdir.name, 'out_2'),
+        ]
+
+        def _fake_gen_name(is_fmt=False):
+            generated_calls.append(is_fmt)
+            return name_seq[len(generated_calls) - 1]
+
+        rename_attempts = []
+
+        def _fake_rename(old, new):
+            rename_attempts.append((old, new))
+            if old == seg_0:
+                raise FileExistsError(f'Target already exists: {new}')
+
+        callbacks = []
+        dl._DownloadBase__download_segment_callback = lambda fn: callbacks.append(fn)
+
+        with patch.object(dl, 'gen_download_filename', side_effect=_fake_gen_name), \
+                patch.object(dl._stop_event, 'wait', return_value=False), \
+                patch('biliup.engine.download._rename_with_retry', side_effect=_fake_rename), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=lambda a, **kw: _TwoSegProc(a, **kw)):
+            ok = dl.ffmpeg_segment_download()
+
+        self.assertTrue(ok)
+        self.assertFalse(dl._disk_full_triggered)
+        self.assertEqual(generated_calls, [True, True, True])
+        self.assertEqual(
+            rename_attempts,
+            [
+                (seg_0, f"{os.path.join(self._tmpdir.name, 'out_0')}.flv"),
+                (seg_1, f"{os.path.join(self._tmpdir.name, 'out_1')}.flv"),
+            ],
+        )
+        self.assertEqual(callbacks, [f"{os.path.join(self._tmpdir.name, 'out_1')}.flv"])
+
+        # 2. rename 抛 ENOSPC 时标记 _disk_full_triggered、发送优雅停止、不回调且返回 False
+        dl_enospc = _DummySegDL('seg_enospc_stop', 'https://example.test/seg_enospc_stop', suffix='flv')
+        dl_enospc.raw_stream_url = 'https://cdn.example/live.flv'
+        seg_enospc = os.path.join(self._tmpdir.name, 'seg_enospc_stop.flv')
+        with open(seg_enospc, 'wb') as f:
+            f.write(b'B' * 2048)
+
+        enospc_procs = []
+
+        class _EnospcSegProc:
+            def __init__(self, args, **kwargs):
+                self._lines = [f'{seg_enospc}\n'.encode('utf-8'), b'']
+                self.stdout = self
+                self.stderr = io.BytesIO(b'')
+                self.returncode = 0
+                self.terminated = False
+                enospc_procs.append(self)
+
+            def readline(self):
+                return self._lines.pop(0) if self._lines else b''
+
+            def poll(self):
+                return None if not self.terminated else 0
+
+            def terminate(self):
+                self.terminated = True
+
+            def wait(self, timeout=None):
+                self.terminated = True
+                return 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        enospc_callbacks = []
+        dl_enospc._DownloadBase__download_segment_callback = lambda fn: enospc_callbacks.append(fn)
+
+        with patch.object(dl_enospc._stop_event, 'wait', return_value=False), \
+                patch.object(dl_enospc, '_send_proc_graceful_stop', wraps=dl_enospc._send_proc_graceful_stop) as mock_graceful, \
+                patch('biliup.engine.download._rename_with_retry', side_effect=OSError(errno.ENOSPC, 'No space left on device')), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=lambda a, **kw: _EnospcSegProc(a, **kw)):
+            ok_enospc = dl_enospc.ffmpeg_segment_download()
+
+        self.assertFalse(ok_enospc)
+        self.assertTrue(dl_enospc._disk_full_triggered)
+        self.assertEqual(enospc_callbacks, [])
+        mock_graceful.assert_called_once_with(enospc_procs[0])
+        self.assertTrue(enospc_procs[0].terminated)
+
+    def test_sync_downloader_streamlink_cleanup_isolation_and_warning_log(self):
+        import io
+        from biliup.engine.sync_downloader import SyncDownloader
+
+        # 1. streamlink_proc.stdout.close() 抛 OSError 时仍继续 terminate/wait/kill，并在回收后才注销
+        events_1 = []
+
+        class _CloseErrorStreamlinkProc:
+            def __init__(self):
+                self.stdout = self._FailingStdout()
+                self.stderr = io.BytesIO(b'')
+                self._alive = True
+
+            class _FailingStdout:
+                def close(self):
+                    events_1.append('sl.stdout.close')
+                    raise OSError('broken pipe on close')
+
+            def poll(self):
+                return None if self._alive else 0
+
+            def terminate(self):
+                events_1.append('sl.terminate')
+
+            def kill(self):
+                events_1.append('sl.kill')
+                self._alive = False
+
+            def wait(self, timeout=None):
+                events_1.append(f'sl.wait({timeout})')
+                if timeout == 3:
+                    raise subprocess.TimeoutExpired(cmd='streamlink', timeout=3)
+                self._alive = False
+                return 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                events_1.append('sl.__exit__')
+                return False
+
+        class _SimpleFFmpegProc:
+            def __init__(self, event_list):
+                self._events = event_list
+                self.stdout = io.BytesIO(b'chunkdata')
+                self.stderr = io.BytesIO(b'')
+
+            def wait(self, timeout=None):
+                self._events.append('ff.wait')
+                return 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                self._events.append('ff.__exit__')
+                return False
+
+        sl_1 = _CloseErrorStreamlinkProc()
+        ff_1 = _SimpleFFmpegProc(events_1)
+        procs_1 = [sl_1, ff_1]
+        sd_1 = SyncDownloader(
+            stream_url='https://example.test/live',
+            headers={},
+            segment_duration=60,
+            max_file_size=10,
+            output_prefix='seg',
+            video_queue=queue.SimpleQueue(),
+            register_proc=lambda p: events_1.append('reg:sl' if p is sl_1 else 'reg:ff'),
+            unregister_proc=lambda p: events_1.append('unreg:sl' if p is sl_1 else 'unreg:ff'),
+        )
+
+        with patch('biliup.engine.sync_downloader.subprocess.Popen', side_effect=lambda cmd, **kw: procs_1.pop(0)):
+            ok_1 = sd_1.run_streamlink_with_ffmpeg(['streamlink'], ['ffmpeg'], '-')
+
+        self.assertTrue(ok_1)
+        self.assertLess(events_1.index('sl.stdout.close'), events_1.index('sl.terminate'))
+        self.assertLess(events_1.index('sl.terminate'), events_1.index('sl.wait(3)'))
+        self.assertLess(events_1.index('sl.wait(3)'), events_1.index('sl.kill'))
+        self.assertLess(events_1.index('sl.kill'), events_1.index('sl.wait(2)'))
+        self.assertLess(events_1.index('sl.wait(2)'), events_1.index('unreg:sl'))
+        self.assertLess(events_1.index('unreg:sl'), events_1.index('sl.__exit__'))
+
+        # 2. streamlink_proc.terminate() 抛异常时记录 WARNING 日志且 finally 仍执行 _unregister_proc
+        events_2 = []
+
+        class _TerminateErrorStreamlinkProc:
+            def __init__(self):
+                self.stdout = io.BytesIO(b'')
+                self.stderr = io.BytesIO(b'')
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                events_2.append('sl.terminate')
+                raise OSError('terminate failed')
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                events_2.append('sl.__exit__')
+                return False
+
+        sl_2 = _TerminateErrorStreamlinkProc()
+        ff_2 = _SimpleFFmpegProc(events_2)
+        procs_2 = [sl_2, ff_2]
+        sd_2 = SyncDownloader(
+            stream_url='https://example.test/live',
+            headers={},
+            segment_duration=60,
+            max_file_size=10,
+            output_prefix='seg',
+            video_queue=queue.SimpleQueue(),
+            register_proc=lambda p: events_2.append('reg:sl' if p is sl_2 else 'reg:ff'),
+            unregister_proc=lambda p: events_2.append('unreg:sl' if p is sl_2 else 'unreg:ff'),
+        )
+
+        with self.assertLogs('biliup.engine.sync_downloader', level='WARNING') as log_cm, \
+                patch('biliup.engine.sync_downloader.subprocess.Popen', side_effect=lambda cmd, **kw: procs_2.pop(0)):
+            ok_2 = sd_2.run_streamlink_with_ffmpeg(['streamlink'], ['ffmpeg'], '-')
+
+        self.assertTrue(ok_2)
+        self.assertTrue(any('清理 streamlink 进程失败' in msg for msg in log_cm.output))
+        self.assertIn('unreg:sl', events_2)
+        self.assertLess(events_2.index('sl.terminate'), events_2.index('unreg:sl'))
+        self.assertLess(events_2.index('unreg:sl'), events_2.index('sl.__exit__'))
+
 
 if __name__ == '__main__':
     unittest.main()
