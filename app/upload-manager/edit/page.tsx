@@ -54,7 +54,7 @@ const Edit = () => {
   }, [typeTreeError])
 
   if (error) return <div style={{ padding: 24 }}>加载模板失败：{error?.message || String(error)}</div>
-  if (!hasMountedFormRef.current && (isLoading || usersLoading || (shouldLoadTypeTree && typeTreeLoading && !typeTreeError)))
+  if ((!hasMountedFormRef.current || !data) && (isLoading || usersLoading || (shouldLoadTypeTree && typeTreeLoading && !typeTreeError)))
     return <div style={{ padding: 24 }}>Loading...</div>
   if (!data) return null
   hasMountedFormRef.current = true

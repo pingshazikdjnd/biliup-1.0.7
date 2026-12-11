@@ -1311,7 +1311,7 @@ class DownloadBase(ABC):
                             logger.error(f'更名 {ffmpeg_file_name} 为 {final_seg_path} 失败', exc_info=True)
                         else:
                             self.__download_segment_callback(final_seg_path)
-                            file_name = self.gen_download_filename(is_fmt=True)
+                        file_name = self.gen_download_filename(is_fmt=True)
                     except Exception as e:
                         if _is_disk_full_error(e):
                             self._disk_full_triggered = True

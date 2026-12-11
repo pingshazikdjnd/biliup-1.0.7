@@ -238,6 +238,7 @@ const Global: React.FC = () => {
           placeholder="默认 20 (ffmpeg) / 30 (mesio)"
           suffix="s"
           min={1}
+          precision={0}
           step={5}
           style={{ width: '100%' }}
           fieldStyle={{

@@ -409,6 +409,7 @@ const OverrideModalContent: React.FC<OverrideModalContentProps> = ({
         placeholder="默认 20s / 30s"
         suffix={'s'}
         min={1}
+        precision={0}
         step={5}
         style={{ width: '100%' }}
         fieldStyle={{

@@ -189,30 +189,21 @@ class SyncDownloader:
                         if self._unregister_proc is not None:
                             self._unregister_proc(ffmpeg_proc)
             finally:
+                if streamlink_proc.stdout is not None:
+                    try:
+                        streamlink_proc.stdout.close()
+                    except Exception:
+                        logger.debug("[run] 关闭 streamlink stdout 失败", exc_info=True)
                 try:
-                    if streamlink_proc.stdout is not None:
-                        try:
-                            streamlink_proc.stdout.close()
-                        except Exception:
-                            pass
                     if streamlink_proc.poll() is None:
-                        try:
-                            streamlink_proc.terminate()
-                        except Exception:
-                            pass
+                        streamlink_proc.terminate()
                         try:
                             streamlink_proc.wait(timeout=3)
                         except subprocess.TimeoutExpired:
-                            try:
-                                streamlink_proc.kill()
-                            except Exception:
-                                pass
-                            try:
-                                streamlink_proc.wait(timeout=2)
-                            except Exception:
-                                pass
+                            streamlink_proc.kill()
+                            streamlink_proc.wait(timeout=2)
                 except Exception:
-                    pass
+                    logger.warning("[run] 清理 streamlink 进程失败", exc_info=True)
                 finally:
                     if self._unregister_proc is not None:
                         self._unregister_proc(streamlink_proc)
