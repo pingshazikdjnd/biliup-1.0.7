@@ -3,20 +3,14 @@
 import React, { Suspense, useEffect, useRef, useState } from 'react'
 import { Button, Form, Notification, Toast, Typography } from '@douyinfe/semi-ui'
 import { IconPlusCircle } from '@douyinfe/semi-icons'
-import {
-  BiliType,
-  fetcher,
-  LiveStreamerEntity,
-  sendRequest,
-  StudioEntity,
-} from '@/app/lib/api-streamer'
+import { BiliType, fetcher, sendRequest, StudioEntity } from '@/app/lib/api-streamer'
 import TemplateFields from '@/app/ui/TemplateFields'
 import { registerMediaQuery, responsiveMap } from '@/app/lib/utils'
 import useSWRMutation from 'swr/mutation'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { FormApi } from '@douyinfe/semi-ui/lib/es/form'
 import useSWR from 'swr'
-import { useTypeTree } from '@/app/lib/use-streamers'
+import { useBiliUsers, useTypeTree } from '@/app/lib/use-streamers'
 import { AuthGuard } from '@/app/lib/auth-guard'
 import ProtectedLayout from '@/app/lib/protected-layout'
 
@@ -29,7 +23,10 @@ const Edit = () => {
     fetcher
   )
   const router = useRouter()
-  const { typeTree, isError: typeTreeError, isLoading: typeTreeLoading } = useTypeTree()
+  const { hasUsers, usersLoading } = useBiliUsers()
+  const { typeTree, isError: typeTreeError, isLoading: typeTreeLoading } = useTypeTree(
+    hasUsers === true
+  )
   const api = useRef<FormApi>()
   const [labelPosition, setLabelPosition] = useState<'top' | 'left' | 'inset'>('inset')
   useEffect(() => {
@@ -55,7 +52,8 @@ const Edit = () => {
   }, [typeTreeError])
 
   if (error) return <div style={{ padding: 24 }}>加载模板失败：{error?.message || String(error)}</div>
-  if (isLoading || (typeTreeLoading && !typeTreeError)) return <div style={{ padding: 24 }}>Loading...</div>
+  if (isLoading || usersLoading || (hasUsers === true && typeTreeLoading && !typeTreeError))
+    return <div style={{ padding: 24 }}>Loading...</div>
   if (!data) return null
   const parentTid = typeTree?.find((tt: BiliType) => {
     return tt.children?.some(ct => ct.id === data?.tid)

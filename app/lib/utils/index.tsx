@@ -88,3 +88,28 @@ export const useTheme = (mode: string, systemTheme: string) => {
     }
   }, [mode, systemTheme])
 }
+
+export const usePageTitle = (title: string) => {
+  useEffect(() => {
+    const syncTitle = () => {
+      if (document.title !== title) {
+        document.title = title
+      }
+    }
+    syncTitle()
+    if (typeof MutationObserver === 'undefined' || !document.head) {
+      return
+    }
+    // Next.js 15 App Router + React 19 会在首屏或水合期间异步提交根布局 metadata 的 <title>，
+    // 监听 <head> 变更并在标题被覆写时同步恢复当前路由标题。
+    const observer = new MutationObserver(() => {
+      syncTitle()
+    })
+    observer.observe(document.head, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    })
+    return () => observer.disconnect()
+  }, [title])
+}

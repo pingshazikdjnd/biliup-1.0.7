@@ -1,7 +1,8 @@
 'use client'
 
-import { useEffect, useState, useRef } from 'react'
-import { Layout, Nav, Spin, Typography, Select, Card, Button, Toast, Tabs, TabPane } from '@douyinfe/semi-ui'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Layout, Nav, Spin, Typography, Card, Button, Toast, Tabs } from '@douyinfe/semi-ui'
+import type { PlainTab } from '@douyinfe/semi-ui/lib/es/tabs'
 import {
   IconCustomerSupport,
   IconRefresh,
@@ -13,11 +14,20 @@ import ProtectedLayout from '../lib/protected-layout'
 import { proxy } from '../lib/api-streamer'
 
 const MAX_LOG_LINES = 2000
+const INITIAL_RECONNECT_DELAY_MS = 1000
+const MAX_RECONNECT_DELAY_MS = 30000
+
+const LOG_TABS: PlainTab[] = [
+  { itemKey: 'ds_update', tab: '主程序运行日志' },
+  { itemKey: 'download', tab: 'stream-gears下载日志' },
+  { itemKey: 'mesio', tab: 'mesio下载日志' },
+  { itemKey: 'upload', tab: 'biliup-rs上传日志' },
+]
 
 // 日志内容组件
 interface LogContentProps {
-  logs: string[];
-  isLoading: boolean;
+  logs: string[]
+  isLoading: boolean
 }
 
 const LogContent = ({ logs, isLoading }: LogContentProps) => {
@@ -32,11 +42,7 @@ const LogContent = ({ logs, isLoading }: LogContentProps) => {
   }
 
   useEffect(() => {
-    if (isLoading) {
-      autoScrollRef.current = true
-      return
-    }
-    if (logs.length === 0) {
+    if (isLoading || logs.length === 0) {
       autoScrollRef.current = true
       return
     }
@@ -49,7 +55,15 @@ const LogContent = ({ logs, isLoading }: LogContentProps) => {
 
   if (isLoading) {
     return (
-      <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100%' }}>
+      <div
+        style={{
+          flex: 1,
+          minHeight: 0,
+          display: 'flex',
+          justifyContent: 'center',
+          alignItems: 'center',
+        }}
+      >
         <Spin size="large" />
       </div>
     )
@@ -61,19 +75,21 @@ const LogContent = ({ logs, isLoading }: LogContentProps) => {
       ref={logContainerRef}
       onScroll={handleScroll}
       style={{
-        height: 'calc(100% - 40px)', // 减去 tabs 的高度
-        maxHeight: 'calc(100vh - 180px)', // 设置最大高度
+        flex: 1,
+        minHeight: 0,
         overflow: 'auto',
         padding: 12,
         backgroundColor: 'var(--semi-color-bg-1)',
         borderRadius: 4,
         whiteSpace: 'pre-wrap',
-        wordBreak: 'break-all'
+        wordBreak: 'break-all',
       }}
     >
       {logs.length > 0 ? (
         logs.map((log, index) => (
-          <div key={index} style={{ marginBottom: 2 }}>{log}</div>
+          <div key={index} style={{ marginBottom: 2 }}>
+            {log}
+          </div>
         ))
       ) : (
         <div style={{ color: 'var(--semi-color-text-2)', textAlign: 'center', marginTop: 20 }}>
@@ -85,113 +101,155 @@ const LogContent = ({ logs, isLoading }: LogContentProps) => {
 }
 
 export default function LogViewer() {
-  const { Header, Content } = Layout
-  const [logs, setLogs] = useState<string[]>([])
-  const [isConnected, setIsConnected] = useState(false)
-  const [isLoading, setIsLoading] = useState(true)
-  const [activeTab, setActiveTab] = useState('ds_update')
-  const wsRef = useRef<WebSocket | null>(null);
-
   return (
     <AuthGuard>
       <ProtectedLayout>
-        <LogViewerContent 
-          logs={logs}
-          setLogs={setLogs}
-          isConnected={isConnected}
-          setIsConnected={setIsConnected}
-          isLoading={isLoading}
-          setIsLoading={setIsLoading}
-          activeTab={activeTab}
-          setActiveTab={setActiveTab}
-          wsRef={wsRef}
-        />
+        <LogViewerContent />
       </ProtectedLayout>
     </AuthGuard>
   )
 }
 
-function LogViewerContent({ logs, setLogs, isConnected, setIsConnected, isLoading, setIsLoading, activeTab, setActiveTab, wsRef }: any) {
+function LogViewerContent() {
   const { Header, Content } = Layout
+  const [logs, setLogs] = useState<string[]>([])
+  const [isConnected, setIsConnected] = useState(false)
+  const [isReconnecting, setIsReconnecting] = useState(false)
+  const [isLoading, setIsLoading] = useState(true)
+  const [activeTab, setActiveTab] = useState('ds_update')
 
-  const connectWebSocket = () => {
-    setIsLoading(true)
-    setLogs([])
+  const wsRef = useRef<WebSocket | null>(null)
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const reconnectAttemptRef = useRef(0)
+  const isUnmountedRef = useRef(false)
 
-    // 关闭现有连接
+  const clearReconnectTimer = useCallback(() => {
+    if (reconnectTimerRef.current !== null) {
+      clearTimeout(reconnectTimerRef.current)
+      reconnectTimerRef.current = null
+    }
+  }, [])
+
+  const closeWebSocket = useCallback(() => {
     if (wsRef.current) {
       const prevWs = wsRef.current
       wsRef.current = null
       prevWs.close()
     }
+  }, [])
 
-    // 创建新的WebSocket连接
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const configuredApi = process.env.NEXT_PUBLIC_API_SERVER?.trim();
-    const server = configuredApi
-      ? configuredApi.replace(/^http/i, 'ws').replace(/\/+$/, '')
-      : `${protocol}//${window.location.host}`;
-    
-    // 获取认证信息
-    const auth = typeof window !== 'undefined' ? localStorage.getItem('auth') : null;
-    // 由于WebSocket API不支持自定义头部，我们将认证信息作为URL参数传递
-    // 注意：这不是最佳安全实践，但在当前架构下是可行的解决方案（默认 access log 可能记录查询参数）
-    const wsUrl = auth 
-      ? `${server}/ws/logs?file=${activeTab}.log&authorization=Basic%20${encodeURIComponent(auth)}`
-      : `${server}/ws/logs?file=${activeTab}.log`;
+  const connectWebSocket = useCallback(
+    (isReconnect = false) => {
+      const openSocket = (reconnectMode: boolean) => {
+        if (isUnmountedRef.current) return
+        clearReconnectTimer()
+        closeWebSocket()
 
-    const ws = new WebSocket(wsUrl)
-    wsRef.current = ws
+        if (!reconnectMode) {
+          reconnectAttemptRef.current = 0
+          setIsConnected(false)
+          setIsReconnecting(false)
+          setIsLoading(true)
+          setLogs([])
+        }
 
-    ws.onopen = () => {
-      if (wsRef.current !== ws) return
-      setIsConnected(true)
-      setIsLoading(false)
-      Toast.success('日志连接已建立')
-    }
+        // 创建新的WebSocket连接
+        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+        const configuredApi = process.env.NEXT_PUBLIC_API_SERVER?.trim()
+        const server = configuredApi
+          ? configuredApi.replace(/^http/i, 'ws').replace(/\/+$/, '')
+          : `${protocol}//${window.location.host}`
 
-    ws.onmessage = (event) => {
-      if (wsRef.current !== ws) return
-      setLogs((prev: string[]) => {
-        const next = prev.length >= MAX_LOG_LINES ? prev.slice(prev.length - MAX_LOG_LINES + 1) : prev
-        return [...next, event.data]
-      })
-    }
+        // 获取认证信息
+        const auth = typeof window !== 'undefined' ? localStorage.getItem('auth') : null
+        // 由于WebSocket API不支持自定义头部，我们将认证信息作为URL参数传递
+        // 注意：这不是最佳安全实践，但在当前架构下是可行的解决方案（默认 access log 可能记录查询参数）
+        const wsUrl = auth
+          ? `${server}/ws/logs?file=${activeTab}.log&authorization=Basic%20${encodeURIComponent(auth)}`
+          : `${server}/ws/logs?file=${activeTab}.log`
 
-    ws.onerror = (error) => {
-      if (wsRef.current !== ws) return
-      console.error('WebSocket错误:', error)
-      Toast.error('连接错误，请重试')
-      setIsLoading(false)
-    }
+        const ws = new WebSocket(wsUrl)
+        wsRef.current = ws
 
-    ws.onclose = () => {
-      if (wsRef.current !== ws) return
-      setIsConnected(false)
-      console.log('WebSocket连接已关闭')
-    }
-  }
+        ws.onopen = () => {
+          if (isUnmountedRef.current || wsRef.current !== ws) {
+            ws.close()
+            return
+          }
+          reconnectAttemptRef.current = 0
+          setIsConnected(true)
+          setIsReconnecting(false)
+          setIsLoading(false)
+          setLogs([])
+          Toast.success(reconnectMode ? '日志连接已恢复' : '日志连接已建立')
+        }
+
+        ws.onmessage = event => {
+          if (isUnmountedRef.current || wsRef.current !== ws) return
+          setLogs(prev => {
+            const next =
+              prev.length >= MAX_LOG_LINES ? prev.slice(prev.length - MAX_LOG_LINES + 1) : prev
+            return [...next, String(event.data)]
+          })
+        }
+
+        ws.onerror = error => {
+          if (isUnmountedRef.current || wsRef.current !== ws) return
+          console.error('WebSocket错误:', error)
+          if (!reconnectMode && reconnectAttemptRef.current === 0) {
+            Toast.error('连接错误，正在重试')
+          }
+          setIsLoading(false)
+        }
+
+        ws.onclose = () => {
+          if (isUnmountedRef.current || wsRef.current !== ws) return
+          wsRef.current = null
+          setIsConnected(false)
+          setIsLoading(false)
+          setIsReconnecting(true)
+          const attempt = reconnectAttemptRef.current
+          const delay = Math.min(INITIAL_RECONNECT_DELAY_MS * 2 ** attempt, MAX_RECONNECT_DELAY_MS)
+          reconnectAttemptRef.current = attempt + 1
+          clearReconnectTimer()
+          reconnectTimerRef.current = setTimeout(() => {
+            reconnectTimerRef.current = null
+            openSocket(true)
+          }, delay)
+        }
+      }
+
+      openSocket(isReconnect)
+    },
+    [activeTab, clearReconnectTimer, closeWebSocket]
+  )
 
   useEffect(() => {
-    connectWebSocket()
+    isUnmountedRef.current = false
+    return () => {
+      isUnmountedRef.current = true
+      clearReconnectTimer()
+      closeWebSocket()
+    }
+  }, [clearReconnectTimer, closeWebSocket])
+
+  useEffect(() => {
+    connectWebSocket(false)
 
     return () => {
-      // 组件卸载时关闭WebSocket连接
-      if (wsRef.current) {
-        console.log('主动关闭WebSocket连接')
-        const prevWs = wsRef.current
-        wsRef.current = null
-        prevWs.close()
-      }
+      clearReconnectTimer()
+      closeWebSocket()
     }
-  }, [activeTab])
+  }, [connectWebSocket, clearReconnectTimer, closeWebSocket])
 
   const handleFileChange = (value: string) => {
     setActiveTab(value)
   }
 
   const handleRefresh = () => {
-    connectWebSocket()
+    clearReconnectTimer()
+    reconnectAttemptRef.current = 0
+    connectWebSocket(false)
   }
 
   const handleClear = () => {
@@ -210,14 +268,15 @@ function LogViewerContent({ logs, setLogs, isConnected, setIsConnected, isLoadin
       a.click()
       document.body.removeChild(a)
       setTimeout(() => URL.revokeObjectURL(url), 1000)
-    } catch (e: any) {
-      Toast.error(`下载日志失败: ${e?.message || '未知错误'}`)
+    } catch (e: unknown) {
+      const message = e instanceof Error ? e.message : '未知错误'
+      Toast.error(`下载日志失败: ${message}`)
     }
   }
 
   return (
     <>
-      <Header style={{ backgroundColor: 'var(--semi-color-bg-1)' }}>
+      <Header style={{ backgroundColor: 'var(--semi-color-bg-1)', flexShrink: 0 }}>
         <Nav
           style={{ border: 'none' }}
           header={
@@ -241,75 +300,81 @@ function LogViewerContent({ logs, setLogs, isConnected, setIsConnected, isLoadin
       </Header>
       <Content
         style={{
+          flex: 1,
+          minHeight: 0,
+          minWidth: 0,
           padding: 12,
           backgroundColor: 'var(--semi-color-bg-0)',
-          height: 'calc(100vh - 60px)',
           display: 'flex',
           flexDirection: 'column',
+          overflow: 'hidden',
         }}
       >
         <Card
-          style={{ flex: 1, overflow: 'hidden' }}
-          bodyStyle={{ height: '100%', overflow: 'hidden', boxSizing: 'border-box' }}
+          style={{
+            flex: 1,
+            minHeight: 0,
+            minWidth: 0,
+            display: 'flex',
+            flexDirection: 'column',
+            overflow: 'hidden',
+          }}
+          bodyStyle={{
+            flex: 1,
+            minHeight: 0,
+            minWidth: 0,
+            display: 'flex',
+            flexDirection: 'column',
+            overflow: 'hidden',
+            boxSizing: 'border-box',
+            padding: 16,
+          }}
         >
           <Tabs
             type="line"
-            keepDOM={false}
-            style={{
-              marginTop: -20,
-              marginBottom: -20
-            }}
+            collapsible="auto"
+            tabList={LOG_TABS}
             activeKey={activeTab}
             onChange={handleFileChange}
-            tabBarExtraContent={
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center'}}>
-                <Button
-                  icon={<IconSave />}
-                  onClick={handleDownloadLog}
-                  type="primary"
-                  theme="solid"
-                  size="small"
-                >
-                  下载
-                </Button>
-                <Button
-                  icon={<IconRefresh />}
-                  onClick={handleRefresh}
-                  theme="light"
-                  size="small"
-                >
-                  刷新
-                </Button>
-                <Button
-                  icon={<IconClear />}
-                  onClick={handleClear}
-                  theme="light"
-                  size="small"
-                >
-                  清空
-                </Button>
-                <Typography.Text
-                  type={isConnected ? 'success' : 'danger'}
-                  style={{ marginLeft: 8, display: 'flex', alignItems: 'center' }}
-                >
-                  {isConnected ? '已连接' : '未连接'}
-                </Typography.Text>
-              </div>
-            }
+            contentStyle={{ display: 'none' }}
+            style={{ flexShrink: 0 }}
+          />
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: 8,
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              padding: '10px 0',
+              flexShrink: 0,
+            }}
           >
-            <TabPane tab="主程序运行日志" itemKey="ds_update">
-              <LogContent logs={logs} isLoading={isLoading} />
-            </TabPane>
-            <TabPane tab="stream-gears下载日志" itemKey="download">
-              <LogContent logs={logs} isLoading={isLoading} />
-            </TabPane>
-            <TabPane tab="mesio下载日志" itemKey="mesio">
-              <LogContent logs={logs} isLoading={isLoading} />
-            </TabPane>
-            <TabPane tab="biliup-rs上传日志" itemKey="upload">
-              <LogContent logs={logs} isLoading={isLoading} />
-            </TabPane>
-          </Tabs>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+              <Button
+                icon={<IconSave />}
+                onClick={handleDownloadLog}
+                type="primary"
+                theme="solid"
+                size="small"
+              >
+                下载
+              </Button>
+              <Button icon={<IconRefresh />} onClick={handleRefresh} theme="light" size="small">
+                刷新
+              </Button>
+              <Button icon={<IconClear />} onClick={handleClear} theme="light" size="small">
+                清空
+              </Button>
+            </div>
+            <Typography.Text
+              type={isConnected ? 'success' : isReconnecting ? 'warning' : 'danger'}
+              style={{ display: 'flex', alignItems: 'center', whiteSpace: 'nowrap' }}
+            >
+              {isConnected ? '已连接' : isReconnecting ? '已断开，重连中...' : '未连接'}
+            </Typography.Text>
+          </div>
+          <LogContent logs={logs} isLoading={isLoading} />
         </Card>
       </Content>
     </>

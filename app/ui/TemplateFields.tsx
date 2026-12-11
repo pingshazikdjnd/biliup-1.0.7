@@ -8,37 +8,30 @@ import {
 } from '@douyinfe/semi-icons'
 import {
   Avatar,
+  Banner,
   Button,
   Collapsible,
   Form,
   InputGroup,
-  Space,
   Typography,
   ArrayField,
   Notification,
   ScrollList,
   ScrollItem,
-  // TextArea,
-  useFormState,
 } from '@douyinfe/semi-ui'
-import useSWR from 'swr'
-import { BiliType, fetcher, StudioEntity } from '../lib/api-streamer'
+import Link from 'next/link'
+import { BiliType, StudioEntity } from '../lib/api-streamer'
 import { useBiliUsers, useSeasons, useTypeTree } from '../lib/use-streamers'
 
 const TemplateFields: React.FC<FormFCChild<StudioEntity & { isDtime: boolean }>> = ({
-  formState,
   formApi,
   values,
 }) => {
   const {
     Section,
     Input,
-    DatePicker,
-    TimePicker,
     Select,
     Switch,
-    InputNumber,
-    Checkbox,
     CheckboxGroup,
     RadioGroup,
     Radio,
@@ -47,7 +40,8 @@ const TemplateFields: React.FC<FormFCChild<StudioEntity & { isDtime: boolean }>>
     TextArea,
   } = Form
   const { Text } = Typography
-  const { typeTree, isError, isLoading } = useTypeTree()
+  const { biliUsers, hasUsers, usersLoading } = useBiliUsers()
+  const { typeTree, isError, isLoading } = useTypeTree(hasUsers === true)
   const { seasons, isLoading: seasonsLoading } = useSeasons(values.user_cookie)
   const seasonOptions = useMemo(() => {
     const list = seasons
@@ -168,7 +162,6 @@ const TemplateFields: React.FC<FormFCChild<StudioEntity & { isDtime: boolean }>>
     </>
   )
   const [isOpen, setOpen] = useState(false)
-  const { biliUsers } = useBiliUsers()
   const list = biliUsers?.map(item => {
     return {
       value: item.value,
@@ -221,6 +214,24 @@ const TemplateFields: React.FC<FormFCChild<StudioEntity & { isDtime: boolean }>>
   return (
     <>
       <Section text={'基本信息'}>
+        {!usersLoading && hasUsers === false && (
+          <Banner
+            type="warning"
+            fullMode={false}
+            bordered
+            closeIcon={null}
+            style={{ marginBottom: 16, maxWidth: 560 }}
+            description={
+              <span>
+                尚未绑定 B 站投稿账号，无法获取账号列表与投稿分区。请先前往{' '}
+                <Link href="/upload-manager" style={{ color: 'var(--semi-color-link)' }}>
+                  投稿管理
+                </Link>{' '}
+                页面右上角点击用户图标绑定账号。
+              </span>
+            }
+          />
+        )}
         <Input
           rules={[{ required: true }]}
           field="template_name"
@@ -231,8 +242,11 @@ const TemplateFields: React.FC<FormFCChild<StudioEntity & { isDtime: boolean }>>
           rules={[{ required: true }]}
           field="user_cookie"
           label={{ text: '投稿账号' }}
-          style={{ width: 176 }}
+          style={{ width: 220 }}
           optionList={list}
+          placeholder={
+            !usersLoading && hasUsers === false ? '暂无可用投稿账号，请先绑定' : '请选择投稿账号'
+          }
           onChange={() => {
             formApi.setValue('section_id', undefined)
           }}
@@ -280,7 +294,15 @@ const TemplateFields: React.FC<FormFCChild<StudioEntity & { isDtime: boolean }>>
           label="分区"
           style={{ width: 272 }}
           treeData={treeData}
-          placeholder="投稿分区"
+          placeholder={
+            !usersLoading && hasUsers === false
+              ? '绑定账号后可加载分区'
+              : isLoading
+                ? '正在加载分区...'
+                : isError
+                  ? '获取分区失败，请检查账号 Cookie'
+                  : '投稿分区'
+          }
           dropdownStyle={{ maxWidth: 670 }}
           rules={[{ required: true }]}
         />

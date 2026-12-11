@@ -3,6 +3,7 @@
 import { Form, Button, Card, Toast, Typography } from "@douyinfe/semi-ui";
 import { IconUser, IconLock } from "@douyinfe/semi-icons";
 import { checkBasicAuth, useAuth } from '../lib/auth-context';
+import { usePageTitle } from '../lib/utils';
 import { useRouter } from "next/navigation";
 import { useState, useEffect } from "react";
 
@@ -10,6 +11,8 @@ export default function LoginPage() {
   const { login } = useAuth();
   const router = useRouter();
   const [loading, setLoading] = useState(false);
+
+  usePageTitle('登录 - biliup');
   
   useEffect(() => {
     let active = true;
