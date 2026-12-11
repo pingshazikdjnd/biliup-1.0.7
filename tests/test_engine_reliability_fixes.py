@@ -1116,7 +1116,8 @@ class TestEngineReliabilityFixes(unittest.TestCase):
             u.upload(total_size=1024, stop_event=up_stop, output_prefix='p')
         fake_bili.upload_stream.assert_not_called()
 
-        # BiliWebAsync.upload on queue.Empty sends None + sets cancel_event and breaks outer loop
+        # BiliWebAsync.upload on queue.Empty WITHOUT abort_event when data_size == 0
+        # forwards None without setting cancel_event, and exits via data_size < 100
         class _EmptyQueue:
             def get(self, timeout=None):
                 raise queue.Empty()
@@ -1141,8 +1142,264 @@ class TestEngineReliabilityFixes(unittest.TestCase):
             u2.upload(total_size=1024, stop_event=up_stop2, output_prefix='p')
         fake_bili2.upload_stream.assert_called_once()
         self.assertIsNone(captured_upload['sentinel'])
-        self.assertTrue(captured_upload['cancelled'])
+        self.assertFalse(captured_upload['cancelled'])
         self.assertTrue(up_stop2.is_set())
+
+    def test_ffmpeg_segment_download_keeps_final_segment_on_stop_and_drops_tiny_disk_full_fragment(self):
+        import io
+
+        class _DummySegDL(download_mod.DownloadBase):
+            async def acheck_stream(self, is_check=False):
+                return True
+
+        # 1. _stop_event 触发后，FFmpeg 刷出的最后一个分段仍会被重命名并触发回调
+        dl = _DummySegDL('seg_final', 'https://example.test/seg_final', suffix='flv')
+        dl.raw_stream_url = 'https://cdn.example/live.flv'
+        final_seg_path = os.path.join(self._tmpdir.name, 'raw_final_0.flv')
+        with open(final_seg_path, 'wb') as f:
+            f.write(b'A' * 2048)
+
+        class _StopFinalSegProc:
+            def __init__(self, args, **kwargs):
+                self.args = args
+                self._lines = [f'{final_seg_path}\n'.encode('utf-8'), b'']
+                self.stdout = self
+                self.stderr = io.BytesIO(b'')
+                self.returncode = 0
+
+            def readline(self):
+                if len(self._lines) == 2:
+                    # 模拟停机信号在 FFmpeg 刷出末段行时已置位
+                    dl._stop_event.set()
+                return self._lines.pop(0) if self._lines else b''
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        renamed = []
+        callbacks = []
+        dl.download_file_rename = lambda old, new: renamed.append((old, new)) or True
+        dl._DownloadBase__download_segment_callback = lambda fn: callbacks.append(fn)
+
+        with patch('biliup.engine.download.subprocess.Popen', side_effect=lambda a, **kw: _StopFinalSegProc(a, **kw)):
+            ok = dl.ffmpeg_segment_download()
+
+        self.assertFalse(ok)
+        self.assertEqual(len(renamed), 1)
+        self.assertEqual(renamed[0][0], final_seg_path)
+        self.assertEqual(len(callbacks), 1)
+
+        # 2. _disk_full_triggered 时，小于 MIN_VALID_MEDIA_BYTES 的残片直接删除不重命名
+        dl_tiny = _DummySegDL('seg_tiny', 'https://example.test/seg_tiny', suffix='flv')
+        dl_tiny.raw_stream_url = 'https://cdn.example/live.flv'
+        tiny_seg_path = os.path.join(self._tmpdir.name, 'raw_tiny_0.flv')
+        with open(tiny_seg_path, 'wb') as f:
+            f.write(b'X' * 16)
+
+        class _DiskFullTinySegProc:
+            def __init__(self, args, **kwargs):
+                self._lines = [f'{tiny_seg_path}\n'.encode('utf-8'), b'']
+                self.stdout = self
+                self.stderr = io.BytesIO(b'')
+                self.returncode = 1
+
+            def readline(self):
+                if len(self._lines) == 2:
+                    dl_tiny._disk_full_triggered = True
+                return self._lines.pop(0) if self._lines else b''
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        tiny_renamed = []
+        tiny_callbacks = []
+        dl_tiny.download_file_rename = lambda old, new: tiny_renamed.append((old, new)) or True
+        dl_tiny._DownloadBase__download_segment_callback = lambda fn: tiny_callbacks.append(fn)
+
+        with patch('biliup.engine.download.subprocess.Popen', side_effect=lambda a, **kw: _DiskFullTinySegProc(a, **kw)):
+            ok_tiny = dl_tiny.ffmpeg_segment_download()
+
+        self.assertFalse(ok_tiny)
+        self.assertEqual(tiny_renamed, [])
+        self.assertEqual(tiny_callbacks, [])
+        self.assertFalse(os.path.exists(tiny_seg_path))
+
+    def test_bili_webup_sync_distinguishes_normal_stop_queue_empty_and_explicit_abort(self):
+        import biliup.plugins.bili_webup_sync as sync_up_mod
+
+        # Case 1: 正常结束（stop_event 在尾部数据读完前已置位，但 abort_event 未置位）
+        # 末段必须完整消费、不被 cancel_event 取消，且 queue_reader_generator 正常补零产出全部块
+        stop_ev_1 = threading.Event()
+        abort_ev_1 = threading.Event()
+        consumed_chunks_1 = []
+        cancelled_1 = []
+
+        class _TrailingStopQueue:
+            def __init__(self):
+                self._items = [b'A' * 64, b'B' * 64, None]
+
+            def get(self, timeout=None):
+                item = self._items.pop(0)
+                if len(self._items) == 2:
+                    # 模拟 SyncDownloader 在放入尾部后于 finally 设置 stop_event
+                    stop_ev_1.set()
+                return item
+
+        real_bili_cls = sync_up_mod.BiliBili
+
+        def _fake_upload_stream_1(vq_arg, *_args, cancel_event=None, **_kwargs):
+            bili_helper = real_bili_cls(sync_up_mod.Data())
+            bili_helper.save_dir = None
+            chunks = list(bili_helper.queue_reader_generator(vq_arg, chunk_size=64, max_size=256, cancel_event=cancel_event))
+            consumed_chunks_1.extend(chunks)
+            cancelled_1.append(bool(cancel_event and cancel_event.is_set()))
+
+        fake_bili_1 = MagicMock()
+        fake_bili_1.upload_stream.side_effect = _fake_upload_stream_1
+        with patch.object(sync_up_mod, 'BiliBili', return_value=fake_bili_1):
+            u1 = sync_up_mod.BiliWebAsync(
+                principal='',
+                data={'title': 't', 'format_title': 't', 'name': 'n', 'url': 'https://cdn.example/live.flv'},
+                video_queue=_TrailingStopQueue(),
+                submit_api='client',
+                lines='AUTO',
+            )
+            u1.upload(total_size=256, stop_event=stop_ev_1, output_prefix='seg1', abort_event=abort_ev_1)
+
+        fake_bili_1.upload_stream.assert_called_once()
+        self.assertEqual(cancelled_1, [False])
+        # 2 个真实数据块 + 2 个 0x00 补齐块 + 终止 None
+        self.assertEqual(len(consumed_chunks_1), 5)
+        self.assertEqual(consumed_chunks_1[0], b'A' * 64)
+        self.assertEqual(consumed_chunks_1[1], b'B' * 64)
+        self.assertEqual(consumed_chunks_1[2], b'\x00' * 64)
+        self.assertEqual(consumed_chunks_1[3], b'\x00' * 64)
+        self.assertIsNone(consumed_chunks_1[4])
+
+        # Case 2: 10s queue.Empty（非 abort_event）且 data_size >= 100 时，
+        # 不设置 cancel_event 也不设置 stop_event，并继续下一段
+        stop_ev_2 = threading.Event()
+        abort_ev_2 = threading.Event()
+        seg_records_2 = []
+
+        class _TransientEmptyQueue:
+            def __init__(self):
+                self._events = [
+                    b'C' * 120,
+                    queue.Empty(),
+                    b'D' * 120,
+                    None,
+                ]
+
+            def get(self, timeout=None):
+                ev = self._events.pop(0)
+                if isinstance(ev, Exception):
+                    raise ev
+                if ev is None:
+                    stop_ev_2.set()
+                return ev
+
+        def _fake_upload_stream_2(vq_arg, file_name, *_args, cancel_event=None, **_kwargs):
+            items = []
+            while True:
+                item = vq_arg.get(timeout=2)
+                items.append(item)
+                if item is None:
+                    break
+            seg_records_2.append({
+                'file_name': file_name,
+                'items': items,
+                'cancelled': bool(cancel_event and cancel_event.is_set()),
+                'stop_set_after_seg1': stop_ev_2.is_set() if len(seg_records_2) == 0 else None,
+            })
+
+        fake_bili_2 = MagicMock()
+        fake_bili_2.upload_stream.side_effect = _fake_upload_stream_2
+        with patch.object(sync_up_mod, 'BiliBili', return_value=fake_bili_2):
+            u2 = sync_up_mod.BiliWebAsync(
+                principal='',
+                data={'title': 't', 'format_title': 't', 'name': 'n', 'url': 'https://cdn.example/live.flv'},
+                video_queue=_TransientEmptyQueue(),
+                submit_api='client',
+                lines='AUTO',
+            )
+            u2.upload(total_size=256, stop_event=stop_ev_2, output_prefix='seg2', abort_event=abort_ev_2)
+
+        self.assertEqual(len(seg_records_2), 2)
+        self.assertEqual(seg_records_2[0]['file_name'], 'seg2_1.mkv')
+        self.assertEqual(seg_records_2[0]['items'], [b'C' * 120, None])
+        self.assertFalse(seg_records_2[0]['cancelled'])
+        self.assertEqual(seg_records_2[1]['file_name'], 'seg2_2.mkv')
+        self.assertEqual(seg_records_2[1]['items'], [b'D' * 120, None])
+        self.assertFalse(seg_records_2[1]['cancelled'])
+
+        # Case 3: 显式 abort_event 置位时，置位 segment_cancel_event 放弃合并并立即退出
+        stop_ev_3 = threading.Event()
+        abort_ev_3 = threading.Event()
+        seg_records_3 = []
+
+        class _AbortMidStreamQueue:
+            def __init__(self):
+                self._step = 0
+
+            def get(self, timeout=None):
+                self._step += 1
+                if self._step == 1:
+                    return b'E' * 120
+                abort_ev_3.set()
+                raise queue.Empty()
+
+        def _fake_upload_stream_3(vq_arg, *_args, cancel_event=None, **_kwargs):
+            items = []
+            while True:
+                item = vq_arg.get(timeout=2)
+                items.append(item)
+                if item is None:
+                    break
+            seg_records_3.append({
+                'items': items,
+                'cancelled': bool(cancel_event and cancel_event.is_set()),
+            })
+
+        fake_bili_3 = MagicMock()
+        fake_bili_3.upload_stream.side_effect = _fake_upload_stream_3
+        with patch.object(sync_up_mod, 'BiliBili', return_value=fake_bili_3):
+            u3 = sync_up_mod.BiliWebAsync(
+                principal='',
+                data={'title': 't', 'format_title': 't', 'name': 'n', 'url': 'https://cdn.example/live.flv'},
+                video_queue=_AbortMidStreamQueue(),
+                submit_api='client',
+                lines='AUTO',
+            )
+            u3.upload(total_size=256, stop_event=stop_ev_3, output_prefix='seg3', abort_event=abort_ev_3)
+
+        self.assertEqual(len(seg_records_3), 1)
+        self.assertTrue(seg_records_3[0]['cancelled'])
+        self.assertTrue(stop_ev_3.is_set())
 
 
 if __name__ == '__main__':

@@ -1280,11 +1280,26 @@ class DownloadBase(ABC):
                 stderr_thread.start()
             try:
                 for line in iter(proc.stdout.readline, b''):  # b'\n'-separated lines
-                    if self._disk_full_triggered or self._stop_event.is_set():
-                        break
                     try:
-                        ffmpeg_file_name = line.rstrip().decode(errors='ignore')
-                        self._stop_event.wait(1)
+                        ffmpeg_file_name = line.rstrip().decode(errors='ignore').strip()
+                        if not ffmpeg_file_name:
+                            if self._stop_event.is_set() or self._disk_full_triggered:
+                                break
+                            continue
+                        if not self._disk_full_triggered:
+                            self._stop_event.wait(1)
+                        if self._disk_full_triggered and os.path.exists(ffmpeg_file_name):
+                            min_valid = max(0, int(MIN_VALID_MEDIA_BYTES))
+                            seg_size = os.path.getsize(ffmpeg_file_name)
+                            if seg_size == 0 or seg_size < min_valid:
+                                logger.warning(
+                                    f"{self.plugin_msg}: 磁盘写满期间丢弃无效分段残片 {ffmpeg_file_name} ({seg_size} bytes)"
+                                )
+                                try:
+                                    os.remove(ffmpeg_file_name)
+                                except OSError:
+                                    pass
+                                break
                         # 文件重命名
                         self.download_file_rename(ffmpeg_file_name, f'{file_name}.{self.suffix}')
                         self.__download_segment_callback(f'{file_name}.{self.suffix}')
@@ -2619,7 +2634,8 @@ def sync_download(stream_url, headers, segment_duration=60, max_file_size=100, o
         uploader = BiliWebAsync(**filtered_info, video_queue=video_queue)
         uploader.upload(total_size=max_file_size * 1024 * 1024,
                         stop_event=stop_event, output_prefix=output_prefix,
-                        file_name_callback=file_name_callback, database_row_id=database_row_id)
+                        file_name_callback=file_name_callback, database_row_id=database_row_id,
+                        abort_event=abort_event)
         # print("上传器结束")
         logger.info(f"{stream_info['name']} 上传器结束")
         # video_queue = queue.SimpleQueue()

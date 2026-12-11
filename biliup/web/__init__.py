@@ -1,6 +1,7 @@
 import asyncio
 import atexit
 import contextlib
+import errno
 import hashlib
 import hmac
 import math
@@ -940,6 +941,27 @@ def _normalize_override_value(val):
     return val
 
 
+_OVERRIDE_COMPARE_NORMALIZERS = (
+    ('file_size', _validate_non_negative_int),
+    ('segment_time', _validate_segment_time),
+    ('stream_read_timeout', _validate_positive_number),
+    ('stream_stall_timeout', _validate_non_negative_number),
+)
+
+
+def _normalize_override_for_compare(override) -> dict:
+    if not isinstance(override, dict):
+        return {}
+    normalized = dict(override)
+    for key, validator in _OVERRIDE_COMPARE_NORMALIZERS:
+        if key in normalized:
+            try:
+                normalized[key] = validator(normalized[key], f'override.{key}')
+            except web.HTTPException:
+                pass
+    return normalized
+
+
 def _should_stop_active_download_on_update(old_snapshot: dict, new_data: dict) -> bool:
     if old_snapshot.get('url') != new_data.get('url'):
         return True
@@ -949,10 +971,8 @@ def _should_stop_active_download_on_update(old_snapshot: dict, new_data: dict) -
         return True
     if (old_snapshot.get('time_range') or None) != (new_data.get('time_range') or None):
         return True
-    old_override = old_snapshot.get('override')
-    new_override = new_data.get('override')
-    old_ov = old_override if isinstance(old_override, dict) else {}
-    new_ov = new_override if isinstance(new_override, dict) else {}
+    old_ov = _normalize_override_for_compare(old_snapshot.get('override'))
+    new_ov = _normalize_override_for_compare(new_data.get('override'))
     for key in _STREAM_AFFECTING_OVERRIDE_KEYS:
         if _normalize_override_value(old_ov.get(key)) != _normalize_override_value(new_ov.get(key)):
             return True
@@ -1273,7 +1293,16 @@ async def dump_config(request):
         raise web.HTTPBadRequest(text=str(exc))
     with SessionLocal() as db:
         config.load_from_db(db)
-    file = config.dump(safe_path)
+    try:
+        file = config.dump(safe_path)
+    except DumpPathError as exc:
+        if exc.status_code == 403:
+            raise web.HTTPForbidden(text=str(exc))
+        raise web.HTTPBadRequest(text=str(exc))
+    except OSError as exc:
+        if exc.errno == errno.ENAMETOOLONG:
+            raise web.HTTPBadRequest(text="导出文件路径或文件名过长")
+        raise
     return web.json_response({'path': file})
 
 

@@ -951,7 +951,64 @@ class TestDaemonShutdownAndApiValidationFixes(unittest.IsolatedAsyncioTestCase):
             })
             self.assertEqual(bad_legacy_rename.status, 400)
 
-            # 5. PUT 异步停录期间被并发 DELETE 时，不应将已删除主播重新加回 PluginInfo
+            # 5. 数据库历史 override（如 segment_time=3600 / "3600"、file_size="1024"）仅改备注保存时，
+            # 归一化后等价，不应误判变更而触发 stop_active_download
+            with self._TestSession() as db:
+                legacy_ov = LiveStreamers(
+                    remark='历史分段主播',
+                    url='https://live.bilibili.com/303',
+                    override={
+                        'segment_time': 3600,
+                        'file_size': '1024',
+                        'stream_read_timeout': '30',
+                        'stream_stall_timeout': '60',
+                    },
+                )
+                db.add(legacy_ov)
+                db.commit()
+                legacy_ov_id = legacy_ov.id
+
+            with patch('biliup.downloader.stop_active_download') as mock_stop_legacy:
+                r_same_int = await client.put('/v1/streamers', json={
+                    'id': legacy_ov_id,
+                    'remark': '历史分段主播_改名1',
+                    'url': 'https://live.bilibili.com/303',
+                    'override': {
+                        'segment_time': 3600,
+                        'file_size': '1024',
+                        'stream_read_timeout': 30,
+                        'stream_stall_timeout': 60,
+                    },
+                })
+                self.assertEqual(r_same_int.status, 200)
+                mock_stop_legacy.assert_not_called()
+
+                # 把数据库重新写成字符串秒 "3600" 再验证等价归一化
+                with self._TestSession() as db:
+                    rec = db.get(LiveStreamers, legacy_ov_id)
+                    rec.override = {'segment_time': '3600'}
+                    db.commit()
+
+                r_same_str = await client.put('/v1/streamers', json={
+                    'id': legacy_ov_id,
+                    'remark': '历史分段主播_改名2',
+                    'url': 'https://live.bilibili.com/303',
+                    'override': {'segment_time': '01:00:00'},
+                })
+                self.assertEqual(r_same_str.status, 200)
+                mock_stop_legacy.assert_not_called()
+
+                # 真正改变 segment_time 时仍触发 stop_active_download
+                r_changed = await client.put('/v1/streamers', json={
+                    'id': legacy_ov_id,
+                    'remark': '历史分段主播_改名2',
+                    'url': 'https://live.bilibili.com/303',
+                    'override': {'segment_time': 1800},
+                })
+                self.assertEqual(r_changed.status, 200)
+                mock_stop_legacy.assert_called_once_with('https://live.bilibili.com/303')
+
+            # 6. PUT 异步停录期间被并发 DELETE 时，不应将已删除主播重新加回 PluginInfo
             fake_pi.add.reset_mock()
 
             def _delete_during_stop(_url):
@@ -1005,9 +1062,17 @@ class TestDaemonShutdownAndApiValidationFixes(unittest.IsolatedAsyncioTestCase):
                 'config.toml/', 'config.toml\\',
                 ('a/' * 35) + 'deep.toml',
                 'x' * 520 + '.toml',
+                '测' * 100 + '.toml',
+                '测' * 80 + '.toml',
+                ('/'.join(['测' * 40] * 5)) + '/a.toml',
             ]:
                 resp = await client.post('/v1/dump', json={'path': bad_path})
                 self.assertEqual(resp.status, 400, f'Expected 400 for dump path={bad_path!r}')
+
+            # config.dump 抛出 OS 级 ENAMETOOLONG 时映射为 HTTP 400 而非 500
+            with patch.object(config, 'dump', side_effect=OSError(errno.ENAMETOOLONG, 'File name too long')):
+                resp_long = await client.post('/v1/dump', json={'path': 'ok_name.toml'})
+                self.assertEqual(resp_long.status, 400)
 
             # 越界 / 穿越 / 绝对路径 -> 400/403
             for traversal_path in [

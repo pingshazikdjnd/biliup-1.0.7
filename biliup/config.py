@@ -10,6 +10,8 @@ from sqlalchemy import select
 _DUMP_ALLOWED_EXTENSIONS = frozenset({'.toml', '.yaml', '.yml'})
 _MAX_DUMP_PATH_LENGTH = 512
 _MAX_DUMP_PATH_DEPTH = 32
+_MAX_DUMP_COMPONENT_BYTES = 255
+_MAX_DUMP_BASENAME_BYTES = 220
 
 
 class DumpPathError(ValueError):
@@ -44,7 +46,7 @@ def resolve_safe_dump_path(file_path, base_dir=None):
         raise DumpPathError("path 不能为空或包含首尾空白", status_code=400)
     if any(ord(ch) < 32 or ord(ch) == 127 or ch in '\u2028\u2029' for ch in file_path):
         raise DumpPathError("path 包含非法控制字符", status_code=400)
-    if len(file_path) > _MAX_DUMP_PATH_LENGTH:
+    if len(file_path) > _MAX_DUMP_PATH_LENGTH or len(file_path.encode('utf-8')) > _MAX_DUMP_PATH_LENGTH:
         raise DumpPathError("导出路径长度超出限制", status_code=400)
     if file_path.endswith(('/', '\\')):
         raise DumpPathError("导出路径不能以路径分隔符结尾", status_code=400)
@@ -58,9 +60,14 @@ def resolve_safe_dump_path(file_path, base_dir=None):
         raise DumpPathError("导出路径目录层级过深", status_code=400)
     if not parts or '..' in parts:
         raise DumpPathError("禁止路径穿越（..）", status_code=403)
+    for part in parts:
+        if len(part.encode('utf-8')) > _MAX_DUMP_COMPONENT_BYTES:
+            raise DumpPathError("导出路径组件字节长度超出限制", status_code=400)
     basename = parts[-1]
     if basename in {'.', '..'}:
         raise DumpPathError("非法导出文件名", status_code=400)
+    if len(basename.encode('utf-8')) > _MAX_DUMP_BASENAME_BYTES:
+        raise DumpPathError("导出文件名过长", status_code=400)
     _, ext = os.path.splitext(basename)
     if ext.lower() not in _DUMP_ALLOWED_EXTENSIONS or len(basename) <= len(ext):
         raise DumpPathError("导出文件扩展名仅支持 .toml / .yaml / .yml", status_code=400)

@@ -16,7 +16,7 @@ import urllib.parse
 from dataclasses import asdict, dataclass, field, InitVar
 from json import JSONDecodeError
 from os.path import splitext, basename
-from typing import Callable, Dict, Union, Any, List
+from typing import Callable, Dict, Union, Any, List, Optional
 from urllib import parse
 from urllib.parse import quote
 
@@ -77,7 +77,15 @@ class BiliWebAsync(UploadBase):
         self.user_cookie = user_cookie
         self.video_queue: queue.SimpleQueue = video_queue
 
-    def upload(self, total_size: int, stop_event: threading.Event, output_prefix: str, file_name_callback: Callable[[str], None] = None, database_row_id=0) -> List[UploadBase.FileInfo]:
+    def upload(
+            self,
+            total_size: int,
+            stop_event: threading.Event,
+            output_prefix: str,
+            file_name_callback: Callable[[str], None] = None,
+            database_row_id=0,
+            abort_event: Optional[threading.Event] = None,
+    ) -> List[UploadBase.FileInfo]:
         # print("开始同步上传")
         logger.info(f"开始同步上传 {database_row_id}")
         file_index = 1
@@ -115,9 +123,12 @@ class BiliWebAsync(UploadBase):
         videos.is_only_self = self.is_only_self
         videos.charging_pay = self.charging_pay
 
+        def _is_aborted() -> bool:
+            return abort_event is not None and abort_event.is_set()
+
         thread_list = []
         while True:
-            if stop_event.is_set():
+            if _is_aborted() or stop_event.is_set():
                 break
 
             file_name = f"{output_prefix}_{file_index}.mkv"
@@ -147,7 +158,7 @@ class BiliWebAsync(UploadBase):
 
             aborted = False
             while True:
-                if stop_event.is_set():
+                if _is_aborted():
                     segment_cancel_event.set()
                     video_upload_queue.put(None)
                     aborted = True
@@ -155,17 +166,23 @@ class BiliWebAsync(UploadBase):
                 try:
                     data = self.video_queue.get(timeout=10)
                 except queue.Empty:
-                    segment_cancel_event.set()
-                    video_upload_queue.put(None)
-                    stop_event.set()
-                    aborted = True
-                    break
-
-                if data is None:
-                    if stop_event.is_set():
+                    if _is_aborted():
                         segment_cancel_event.set()
                         aborted = True
                     video_upload_queue.put(None)
+                    break
+
+                if data is None:
+                    if _is_aborted():
+                        segment_cancel_event.set()
+                        aborted = True
+                    video_upload_queue.put(None)
+                    break
+
+                if _is_aborted():
+                    segment_cancel_event.set()
+                    video_upload_queue.put(None)
+                    aborted = True
                     break
 
                 video_upload_queue.put(data)
@@ -173,7 +190,7 @@ class BiliWebAsync(UploadBase):
             logger.info(f"[consumer] 读取 {file_name} {data_size} 字节")
             file_index += 1
             logger.info(f"[consumer] bili.video.videos {bili.video.videos}")
-            if aborted or stop_event.is_set() or data_size < 100:
+            if aborted or _is_aborted() or stop_event.is_set() or data_size < 100:
                 logger.info(f"[consumer] 停止下载回调")
                 stop_event.set()
                 break
