@@ -133,7 +133,7 @@ class TestPR2WebAuth(unittest.IsolatedAsyncioTestCase):
         dots_name_resp = await client.get(f'/v1/static-token?file={quote("直播...mp4")}', headers={'Authorization': auth_header})
         self.assertEqual(dots_name_resp.status, 200)
         dots_token = (await dots_name_resp.json())['token']
-        self.assertTrue(web_mod.verify_static_token(client.app['static_token_secret'], '直播...mp4', dots_token))
+        self.assertTrue(web_mod.verify_static_token(client.app[web_mod.APP_STATIC_TOKEN_SECRET_KEY], '直播...mp4', dots_token))
 
         token_resp = await client.get('/v1/static-token?file=ds_update.log', headers={'Authorization': auth_header})
         self.assertEqual(token_resp.status, 200)
@@ -152,7 +152,7 @@ class TestPR2WebAuth(unittest.IsolatedAsyncioTestCase):
         other_file_resp = await client.get(f'/static/other.log?token={quote(static_token)}')
         self.assertEqual(other_file_resp.status, 401)
 
-        expired_token = web_mod.generate_static_token(client.app['static_token_secret'], 'ds_update.log', ttl=-10)
+        expired_token = web_mod.generate_static_token(client.app[web_mod.APP_STATIC_TOKEN_SECRET_KEY], 'ds_update.log', ttl=-10)
         expired_resp = await client.get(f'/static/ds_update.log?token={quote(expired_token)}')
         self.assertEqual(expired_resp.status, 401)
 

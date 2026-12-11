@@ -2681,6 +2681,8 @@ def test_plugins_to_thread_no_preexec_fn_and_main_sigterm_cleanup(tmp_path, monk
     asyncio.run(_run_main_with_sigterm())
     assert runner_cleaned == [True]
     assert cleaned_pot == [True]
+    if 'biliup.handler' in sys.modules:
+        sys.modules['biliup.handler'].reset_upload_shutdown()
 
 
 def test_atomic_replace_dir_and_stage_dir_fail_fast_without_shutil_fallback(tmp_path, monkeypatch):
@@ -3293,6 +3295,8 @@ def test_main_cleans_up_if_cancelled_during_web_startup(tmp_path, monkeypatch, s
     event_manager.stop.assert_called_once_with(wait=False)
     cleanup.assert_called_once_with()
     detector.assert_not_called()
+    if 'biliup.handler' in sys.modules:
+        sys.modules['biliup.handler'].reset_upload_shutdown()
 
 
 @pytest.mark.parametrize('operation', ['check', 'update'])
@@ -3413,6 +3417,8 @@ def test_main_sigterm_does_not_hang_on_blocked_event_manager_workers(tmp_path, m
     finally:
         release_worker.set()
         blocked_future.result(timeout=3.0)
+        if 'biliup.handler' in sys.modules:
+            sys.modules['biliup.handler'].reset_upload_shutdown()
 
     # EventManager.stop(wait=...) also falls back cleanly if a custom pool rejects cancel_futures
     legacy_calls = []

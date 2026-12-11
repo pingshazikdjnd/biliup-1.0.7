@@ -402,6 +402,36 @@ const OverrideModalContent: React.FC<OverrideModalContentProps> = ({
         }}
         showClear={true}
       />
+
+      <Form.InputNumber
+        field="stream_read_timeout"
+        label="拉流读取超时（stream_read_timeout）"
+        placeholder="默认 20s / 30s"
+        suffix={'s'}
+        min={1}
+        step={5}
+        style={{ width: '100%' }}
+        fieldStyle={{
+          alignSelf: 'stretch',
+          padding: 0,
+        }}
+        showClear={true}
+      />
+
+      <Form.InputNumber
+        field="stream_stall_timeout"
+        label="假死流看门狗超时（stream_stall_timeout）"
+        placeholder="60（0 关闭）"
+        suffix={'s'}
+        min={0}
+        step={5}
+        style={{ width: '100%' }}
+        fieldStyle={{
+          alignSelf: 'stretch',
+          padding: 0,
+        }}
+        showClear={true}
+      />
     </Collapse.Panel>
   )
 

@@ -9,6 +9,8 @@ import subprocess
 import time
 from urllib.parse import urlparse
 
+from biliup.common.tools import _build_pdeathsig_preexec_fn
+
 
 logger = logging.getLogger('biliup.engine.sync_downloader')
 
@@ -45,7 +47,10 @@ class SyncDownloader:
                  segment_duration=10,
                  max_file_size=100,
                  output_prefix="segment_",
-                 video_queue=None):
+                 video_queue=None,
+                 abort_event=None,
+                 register_proc=None,
+                 unregister_proc=None):
         """
         :param stream_url:   拉流地址
 
@@ -64,74 +69,103 @@ class SyncDownloader:
 
         self.video_queue: queue.SimpleQueue = video_queue
         self.stop_event = threading.Event()
+        self.abort_event = abort_event
+        self._register_proc = register_proc
+        self._unregister_proc = unregister_proc
 
     def run_ffmpeg_with_url(self, ffmpeg_cmd, output_filename):
-        with subprocess.Popen(ffmpeg_cmd, stderr=subprocess.PIPE, stdout=subprocess.PIPE) as ffmpeg_proc:
-            logger.info("[run] 启动 ffmpeg...")
-            if output_filename == "-":
-                data = ffmpeg_proc.stdout.read(self.read_block_size)  # 读取第一个 data
-                if not data:  # 如果第一个 data 为空
-                    logger.info("[run] ffmpeg 没有输出数据，返回 False")
-                    err = ffmpeg_proc.stderr.read()
-                    if err:
-                        logger.error("[run] ffmpeg err " + err.decode("utf-8", errors="replace"))
-                    return False
-                self.video_queue.put(data)  # 将第一个数据放入队列
-                while True:
-                    data = ffmpeg_proc.stdout.read(self.read_block_size)
-                    if not data:
-                        logger.info("[run] ffmpeg stdout 已到达 EOF。结束本段写入。")
-                        break
-                    self.video_queue.put(data)
-            ffmpeg_proc.wait()
-            # 输出 ffmpeg 的错误信息（如果有的话）
-            # err = ffmpeg_proc.stderr.read()
-            # if err:
-            #     logger.error("[run] ffmpeg err " + err.decode("utf-8", errors="replace"))
-        return True  # 如果正常执行，返回 True
-
-    def run_streamlink_with_ffmpeg(self, streamlink_cmd, ffmpeg_cmd, output_filename):
-        with subprocess.Popen(streamlink_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as streamlink_proc:
-            logger.info("[run] 启动 streamlink...")
-            with subprocess.Popen(ffmpeg_cmd, stdin=streamlink_proc.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as ffmpeg_proc:
+        if self.abort_event is not None and self.abort_event.is_set():
+            return False
+        popen_kwargs = {'stderr': subprocess.PIPE, 'stdout': subprocess.PIPE}
+        preexec_fn = _build_pdeathsig_preexec_fn()
+        if preexec_fn is not None:
+            popen_kwargs['preexec_fn'] = preexec_fn
+        with subprocess.Popen(ffmpeg_cmd, **popen_kwargs) as ffmpeg_proc:
+            if self._register_proc is not None:
+                self._register_proc(ffmpeg_proc)
+            try:
                 logger.info("[run] 启动 ffmpeg...")
                 if output_filename == "-":
-                    logger.info("[run] 读取 ffmpeg stdout...")
-                    # 读取第一个数据
-                    data = ffmpeg_proc.stdout.read(self.read_block_size)
-                    if not data:  # 如果第一个数据为空
+                    data = ffmpeg_proc.stdout.read(self.read_block_size)  # 读取第一个 data
+                    if not data:  # 如果第一个 data 为空
                         logger.info("[run] ffmpeg 没有输出数据，返回 False")
-                        streamlink_proc.kill()  # 终止 streamlink 进程
-                        ffmpeg_proc.kill()  # 终止 ffmpeg 进程
-                        # 打印错误输出
-                        ffmpeg_err = ffmpeg_proc.stderr.read()
-                        if ffmpeg_err:
-                            logger.error("[run] ffmpeg err " + ffmpeg_err.decode("utf-8", errors="replace"))
-                        streamlink_err = streamlink_proc.stderr.read()
-                        if streamlink_err:
-                            logger.error("[run] streamlink err " + streamlink_err.decode("utf-8", errors="replace"))
+                        err = ffmpeg_proc.stderr.read()
+                        if err:
+                            logger.error("[run] ffmpeg err " + err.decode("utf-8", errors="replace"))
                         return False
-
                     self.video_queue.put(data)  # 将第一个数据放入队列
-                    # 继续读取剩余数据
                     while True:
+                        if self.abort_event is not None and self.abort_event.is_set():
+                            break
                         data = ffmpeg_proc.stdout.read(self.read_block_size)
                         if not data:
                             logger.info("[run] ffmpeg stdout 已到达 EOF。结束本段写入。")
                             break
                         self.video_queue.put(data)
-
                 ffmpeg_proc.wait()
-                logger.info("[run] ffmpeg 已到达输出大小并退出。结束本段写入。")
-                # 打印 ffmpeg 子进程的错误输出
-                # ffmpeg_err = ffmpeg_proc.stderr.read()
-                # if ffmpeg_err:
-                # logger.error("[run] ffmpeg err " + ffmpeg_err.decode("utf-8", errors="replace"))
-            # 打印 streamlink 子进程的错误输出
-            # streamlink_err = streamlink_proc.stderr.read()
-            # if streamlink_err:
-            #     logger.error("[run] streamlink err " + streamlink_err.decode("utf-8", errors="replace"))
-        return True  # 如果一切正常，返回 True
+            finally:
+                if self._unregister_proc is not None:
+                    self._unregister_proc(ffmpeg_proc)
+        return not (self.abort_event is not None and self.abort_event.is_set())
+
+    def run_streamlink_with_ffmpeg(self, streamlink_cmd, ffmpeg_cmd, output_filename):
+        if self.abort_event is not None and self.abort_event.is_set():
+            return False
+        sl_kwargs = {'stdout': subprocess.PIPE, 'stderr': subprocess.PIPE}
+        sl_preexec = _build_pdeathsig_preexec_fn()
+        if sl_preexec is not None:
+            sl_kwargs['preexec_fn'] = sl_preexec
+        with subprocess.Popen(streamlink_cmd, **sl_kwargs) as streamlink_proc:
+            if self._register_proc is not None:
+                self._register_proc(streamlink_proc)
+            try:
+                logger.info("[run] 启动 streamlink...")
+                ff_kwargs = {'stdin': streamlink_proc.stdout, 'stdout': subprocess.PIPE, 'stderr': subprocess.PIPE}
+                ff_preexec = _build_pdeathsig_preexec_fn()
+                if ff_preexec is not None:
+                    ff_kwargs['preexec_fn'] = ff_preexec
+                with subprocess.Popen(ffmpeg_cmd, **ff_kwargs) as ffmpeg_proc:
+                    if self._register_proc is not None:
+                        self._register_proc(ffmpeg_proc)
+                    try:
+                        logger.info("[run] 启动 ffmpeg...")
+                        if output_filename == "-":
+                            logger.info("[run] 读取 ffmpeg stdout...")
+                            # 读取第一个数据
+                            data = ffmpeg_proc.stdout.read(self.read_block_size)
+                            if not data:  # 如果第一个数据为空
+                                logger.info("[run] ffmpeg 没有输出数据，返回 False")
+                                streamlink_proc.kill()  # 终止 streamlink 进程
+                                ffmpeg_proc.kill()  # 终止 ffmpeg 进程
+                                # 打印错误输出
+                                ffmpeg_err = ffmpeg_proc.stderr.read()
+                                if ffmpeg_err:
+                                    logger.error("[run] ffmpeg err " + ffmpeg_err.decode("utf-8", errors="replace"))
+                                streamlink_err = streamlink_proc.stderr.read()
+                                if streamlink_err:
+                                    logger.error("[run] streamlink err " + streamlink_err.decode("utf-8", errors="replace"))
+                                return False
+
+                            self.video_queue.put(data)  # 将第一个数据放入队列
+                            # 继续读取剩余数据
+                            while True:
+                                if self.abort_event is not None and self.abort_event.is_set():
+                                    break
+                                data = ffmpeg_proc.stdout.read(self.read_block_size)
+                                if not data:
+                                    logger.info("[run] ffmpeg stdout 已到达 EOF。结束本段写入。")
+                                    break
+                                self.video_queue.put(data)
+
+                        ffmpeg_proc.wait()
+                        logger.info("[run] ffmpeg 已到达输出大小并退出。结束本段写入。")
+                    finally:
+                        if self._unregister_proc is not None:
+                            self._unregister_proc(ffmpeg_proc)
+            finally:
+                if self._unregister_proc is not None:
+                    self._unregister_proc(streamlink_proc)
+        return not (self.abort_event is not None and self.abort_event.is_set())
 
     def build_ffmpeg_cmd(self, input_source, output_filename, headers, segment_duration):
         cmd = [
@@ -172,7 +206,7 @@ class SyncDownloader:
         file_index = 1
         retry_count = 0
         while True:
-            if self.stop_event.is_set():
+            if self.stop_event.is_set() or (self.abort_event is not None and self.abort_event.is_set()):
                 break
             if retry_count >= 5:
                 logger.info("这个直播流已经失效，停止下载器")
@@ -191,7 +225,11 @@ class SyncDownloader:
                                                    self.headers, self.segment_duration)
                 if not self.run_ffmpeg_with_url(ffmpeg_cmd, output_filename):
                     retry_count += 1
-                    time.sleep(1)
+                    if self.abort_event is not None:
+                        if self.abort_event.wait(1):
+                            break
+                    else:
+                        time.sleep(1)
                     continue
             else:
                 # print("[run] 输入源是 HLS 地址，将使用 streamlink + ffmpeg 进行录制。")
@@ -214,7 +252,11 @@ class SyncDownloader:
                 ffmpeg_cmd = self.build_ffmpeg_cmd("pipe:0", output_filename, None, self.segment_duration)
                 if not self.run_streamlink_with_ffmpeg(streamlink_cmd, ffmpeg_cmd, output_filename):
                     retry_count += 1
-                    time.sleep(1)
+                    if self.abort_event is not None:
+                        if self.abort_event.wait(1):
+                            break
+                    else:
+                        time.sleep(1)
                     continue
 
             # 6. 进入下一段

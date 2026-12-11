@@ -1,12 +1,40 @@
+import ctypes
 import logging
 import os
 import platform
+import signal
 import subprocess
 import sys
 import threading
 from typing import Optional
 
 logger = logging.getLogger('biliup')
+
+_PR_SET_PDEATHSIG = 1
+
+
+def _build_pdeathsig_preexec_fn(sig: int = signal.SIGTERM):
+    """Linux 下构建子进程 PR_SET_PDEATHSIG preexec_fn；非 Linux 安全返回 None。"""
+    if not sys.platform.startswith('linux'):
+        return None
+    try:
+        libc = ctypes.CDLL(None)
+        prctl = libc.prctl
+        prctl.argtypes = (ctypes.c_int, ctypes.c_ulong)
+        prctl.restype = ctypes.c_int
+    except Exception:
+        return None
+
+    parent_pid = os.getpid()
+    target_sig = int(sig)
+
+    def _preexec() -> None:
+        # 严格禁止在 fork 后的 preexec_fn 中写日志或获取锁，避免多线程 fork 死锁
+        prctl(_PR_SET_PDEATHSIG, target_sig)
+        if os.getppid() != parent_pid:
+            os.kill(os.getpid(), target_sig)
+
+    return _preexec
 
 
 class NamedLock:

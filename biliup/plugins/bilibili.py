@@ -48,10 +48,22 @@ class Bililive(DownloadBase):
         self.bili_wait_transcode = config.get('bili_wait_transcode', False)
         self.bili_transcode_fallback_ffmpeg = config.get('bili_transcode_fallback_ffmpeg', False)
         self._transcode_recheck_count = 0
+        self._penalty_rollback_info = None
         try:
             self.bili_wait_transcode_timeout = max(0, int(config.get('bili_wait_transcode_timeout', 120)))
         except (ValueError, TypeError):
             self.bili_wait_transcode_timeout = 120
+
+    def on_non_upstream_abort(self):
+        """本地磁盘写满或外部主动停录退出时，回滚本次拉流打卡时间戳，避免误算为上游 600s 内断流。"""
+        info = getattr(self, '_penalty_rollback_info', None)
+        if not info:
+            return
+        self._penalty_rollback_info = None
+        room_id_str, prev_last_time = info
+        state = _BILIUP_PENALTY_STATE.get(room_id_str)
+        if isinstance(state, dict):
+            state['last_time'] = prev_last_time
 
     def _select_target_qn(self, stream_urls: dict):
         """根据期望画质选择实际目标画质键；bili_qn == 0 时选择当前可用的最低画质。"""
@@ -208,6 +220,7 @@ class Bililive(DownloadBase):
             return True
         else:
             self.__login_mid = await self.check_login_status()
+            self._penalty_rollback_info = None
 
         # 复用原画 m3u8 流
         if  self.raw_stream_url is not None \
@@ -218,7 +231,11 @@ class Bililive(DownloadBase):
             if url is not None:
                 logger.debug(f"{self.plugin_msg}: 复用 {url}")
                 self.raw_stream_url = url
-                _BILIUP_PENALTY_STATE.setdefault(str(self.__real_room_id), {'level': 0, 'last_time': 0})['last_time'] = time.time()
+                room_id_str = str(self.__real_room_id)
+                state = _BILIUP_PENALTY_STATE.setdefault(room_id_str, {'level': 0, 'last_time': 0})
+                prev_last_time = state.get('last_time', 0)
+                state['last_time'] = time.time()
+                self._penalty_rollback_info = (room_id_str, prev_last_time)
                 self.live_start_time = live_start_time
                 self._transcode_recheck_count = 0
                 return True
@@ -228,6 +245,7 @@ class Bililive(DownloadBase):
         # ================= 新增：状态机分级惩罚与600秒自愈窗口判定 =================
         room_id_str = str(self.__real_room_id)
         state = _BILIUP_PENALTY_STATE.setdefault(room_id_str, {'level': 0, 'last_time': 0})
+        prev_last_time = state.get('last_time', 0)
         if not getattr(self, '_skip_penalty_update', False):
             current_time = time.time()
             last_time = state['last_time']
@@ -388,7 +406,9 @@ class Bililive(DownloadBase):
             self._transcode_recheck_count = 0
 
         # ================= 新增：成功拉流全局打卡更新时间戳 =================
-        _BILIUP_PENALTY_STATE[str(self.__real_room_id)]['last_time'] = time.time()
+        state = _BILIUP_PENALTY_STATE.setdefault(room_id_str, {'level': 0, 'last_time': 0})
+        state['last_time'] = time.time()
+        self._penalty_rollback_info = (room_id_str, prev_last_time)
         self.live_start_time = live_start_time
         # ====================================================================
 

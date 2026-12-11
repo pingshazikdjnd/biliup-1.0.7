@@ -1,0 +1,959 @@
+import asyncio
+import copy
+import errno
+import os
+import queue
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from biliup.config import config
+from biliup.database.models import BaseModel
+
+
+def _bootstrap_biliup():
+    orig_get_running_loop = asyncio.get_running_loop
+    temp_loop = asyncio.new_event_loop()
+
+    def _safe_get_running_loop():
+        try:
+            return orig_get_running_loop()
+        except RuntimeError:
+            return temp_loop
+
+    asyncio.get_running_loop = _safe_get_running_loop
+    try:
+        if 'streamers' not in config:
+            config['streamers'] = {}
+        import biliup.app as app_mod
+        import biliup.database.db as db_mod
+        import biliup.downloader as downloader_mod
+        import biliup.engine.download as download_mod
+        import biliup.handler as handler_mod
+        import biliup.plugins.bilibili as bilibili_mod
+        import biliup.plugins.youtube as youtube_mod
+        import biliup.web as web_mod
+        from biliup.common.notify import clear_cooldown as clear_notify_cooldown
+        from biliup.engine.event import Event
+        from biliup.engine.upload import UploadBase
+
+        return (
+            app_mod,
+            db_mod,
+            downloader_mod,
+            download_mod,
+            handler_mod,
+            bilibili_mod,
+            youtube_mod,
+            web_mod,
+            clear_notify_cooldown,
+            Event,
+            UploadBase,
+        )
+    finally:
+        asyncio.get_running_loop = orig_get_running_loop
+        temp_loop.close()
+
+
+(
+    app_mod,
+    db_mod,
+    downloader_mod,
+    download_mod,
+    handler_mod,
+    bilibili_mod,
+    youtube_mod,
+    web_mod,
+    clear_notify_cooldown,
+    Event,
+    UploadBase,
+) = _bootstrap_biliup()
+
+
+class _FakeStdout:
+    def __init__(self, on_eof=None):
+        self._queue = queue.Queue()
+        self.closed = False
+        self._on_eof = on_eof
+        self.eof_reached = False
+
+    def push(self, data: bytes):
+        self._queue.put(data)
+
+    def push_eof(self):
+        self._queue.put(b'')
+
+    def readline(self):
+        if self.closed:
+            return b''
+        item = self._queue.get()
+        if item is None or item == b'':
+            self.eof_reached = True
+            if self._on_eof is not None:
+                self._on_eof()
+            return b''
+        return item
+
+    def close(self):
+        self.closed = True
+        self._queue.put(b'')
+
+
+class _FakeSubprocess:
+    def __init__(self, cmd, *, returncode=0, on_poll=None, on_terminate=None, on_kill=None, on_signal=None):
+        self.cmd = list(cmd)
+        self.returncode = None
+        self._final_returncode = returncode
+        self._on_poll = on_poll
+        self._on_terminate = on_terminate
+        self._on_kill = on_kill
+        self._on_signal = on_signal
+        self.terminated = False
+        self.killed = False
+        self.signals = []
+        self.pid = 45678
+        self.stdout = _FakeStdout(on_eof=self._handle_stdout_eof)
+
+    def _handle_stdout_eof(self):
+        if self._on_poll is None and self.returncode is None:
+            self.returncode = self._final_returncode
+
+    def poll(self):
+        if self._on_poll is not None:
+            res = self._on_poll(self)
+            if res is not None:
+                self.returncode = res
+        elif self.stdout.eof_reached and self.returncode is None:
+            self.returncode = self._final_returncode
+        return self.returncode
+
+    def send_signal(self, sig):
+        self.signals.append(sig)
+        if self._on_signal is not None:
+            self._on_signal(self, sig)
+
+    def terminate(self):
+        self.terminated = True
+        if self._on_terminate is not None:
+            self._on_terminate(self)
+        elif self.returncode is None:
+            self.returncode = self._final_returncode
+            self.stdout.push_eof()
+
+    def kill(self):
+        self.killed = True
+        if self._on_kill is not None:
+            self._on_kill(self)
+        elif self.returncode is None:
+            self.returncode = -9
+            self.stdout.push_eof()
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            self.returncode = self._final_returncode
+        return self.returncode
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return False
+
+
+def _make_bili_room_resp(live_status=1, room_id=88001, live_start_time=1000):
+    resp = MagicMock()
+    resp.raise_for_status = MagicMock()
+    resp.json.return_value = {
+        'code': 0,
+        'data': {
+            'room_info': {
+                'live_status': live_status,
+                'cover': 'https://img.example/cover.jpg',
+                'title': '测试直播间标题',
+                'room_id': room_id,
+                'uid': 42,
+                'live_start_time': live_start_time,
+                'special_type': 0,
+            }
+        },
+    }
+    return resp
+
+
+class TestEngineReliabilityFixes(unittest.TestCase):
+    def setUp(self):
+        self._orig_cwd = os.getcwd()
+        self._tmpdir = tempfile.TemporaryDirectory()
+        os.chdir(self._tmpdir.name)
+        self._config_snapshot = {
+            k: (v if k == 'PluginInfo' else copy.deepcopy(v))
+            for k, v in config.data.items()
+        }
+        self._penalty_snapshot = copy.deepcopy(bilibili_mod._BILIUP_PENALTY_STATE)
+        self._plugin_info_snapshot = app_mod.context.get('PluginInfo')
+        self._url_upload_snapshot = copy.deepcopy(app_mod.context.get('url_upload_count', {}))
+        self._file_upload_snapshot = copy.deepcopy(app_mod.context.get('file_upload_count', {}))
+
+        download_mod.clear_disk_full_cooldown()
+        clear_notify_cooldown()
+        handler_mod.clear_pending_soft_upload_urls()
+        UploadBase.reset_last_claimed_videos()
+        bilibili_mod._BILIUP_PENALTY_STATE.clear()
+        config.data.clear()
+        config.data.update({
+            'streamers': {},
+            'url_upload_count': {},
+            'upload_filename': [],
+            'file_upload_count': {},
+            'sync_downloader_map': {},
+        })
+        app_mod.context['url_upload_count'] = {}
+        app_mod.context['file_upload_count'] = {}
+
+        db_file = os.path.join(self._tmpdir.name, 'test_reliability.sqlite3')
+        self._engine = create_engine(f'sqlite:///{db_file}', connect_args={'check_same_thread': False})
+        BaseModel.metadata.create_all(self._engine)
+        self._TestSession = sessionmaker(bind=self._engine, autocommit=False)
+
+    def tearDown(self):
+        download_mod.clear_disk_full_cooldown()
+        clear_notify_cooldown()
+        handler_mod.clear_pending_soft_upload_urls()
+        UploadBase.reset_last_claimed_videos()
+        self._engine.dispose()
+        os.chdir(self._orig_cwd)
+        self._tmpdir.cleanup()
+        bilibili_mod._BILIUP_PENALTY_STATE.clear()
+        bilibili_mod._BILIUP_PENALTY_STATE.update(self._penalty_snapshot)
+        if self._plugin_info_snapshot is not None:
+            app_mod.context['PluginInfo'] = self._plugin_info_snapshot
+        else:
+            app_mod.context.pop('PluginInfo', None)
+        app_mod.context['url_upload_count'] = self._url_upload_snapshot
+        app_mod.context['file_upload_count'] = self._file_upload_snapshot
+        config.data.clear()
+        config.data.update(self._config_snapshot)
+
+    def _run_with_bg_loop(self, fn):
+        bg_loop = asyncio.new_event_loop()
+        bg_thread = threading.Thread(target=bg_loop.run_forever, daemon=True)
+        bg_thread.start()
+        try:
+            with patch.object(download_mod, 'loop', bg_loop), \
+                    patch('biliup.engine.download.SessionLocal', self._TestSession):
+                return fn()
+        finally:
+            bg_loop.call_soon_threadsafe(bg_loop.stop)
+            bg_thread.join(timeout=2)
+            bg_loop.close()
+
+    # ------------------------------------------------------------------
+    # 问题 #10：磁盘写满（ENOSPC / EFBIG）立即止损、不升级惩罚期、残片过滤、冷却期
+    # ------------------------------------------------------------------
+    def test_is_disk_full_error_detection_matrix(self):
+        for msg in (
+            'av_interleaved_write_frame(): No space left on device',
+            'ERROR writing trailer: File too large',
+            'writer failed with ENOSPC while flushing segment',
+            'write failed: EFBIG',
+            'There is not enough space on the disk.',
+            'DISK FULL during write',
+        ):
+            self.assertTrue(download_mod._is_disk_full_error(msg), f'expected True for {msg!r}')
+
+        self.assertTrue(download_mod._is_disk_full_error(OSError(errno.ENOSPC, 'no space')))
+        self.assertTrue(download_mod._is_disk_full_error(OSError(errno.EFBIG, 'file too large')))
+        wrapped = RuntimeError('outer failure')
+        wrapped.__cause__ = OSError(errno.ENOSPC, 'inner enospc')
+        self.assertTrue(download_mod._is_disk_full_error(wrapped))
+
+        self.assertFalse(download_mod._is_disk_full_error(None))
+        self.assertFalse(download_mod._is_disk_full_error('502 Bad Gateway'))
+        self.assertFalse(download_mod._is_disk_full_error(PermissionError(errno.EACCES, 'denied')))
+
+    def test_ffmpeg_disk_full_stop_loss_penalty_isolation_fragment_filter_and_cooldown(self):
+        # 场景 A：No space left on device + 极小残片 (200B < MIN_VALID_MEDIA_BYTES)
+        # 验证：不重试、删除极小残片不入库、发 disk_full_write_error 告警、disk_soft_triggered=True、
+        # 会话内与跨会话均不升级 B 站惩罚期、冷却期内 should_record() 返回 False
+        stream_ok = {
+            10000: {'tx': {'url': {'host': 'https://tx.cdn', 'base_url': '/live.flv?', 'extra': 'cdn=tx'}}}
+        }
+        bili = bilibili_mod.Bililive('bili_enospc', 'https://live.bilibili.com/88001')
+        bili.downloader = 'ffmpeg'
+        bili.filename_prefix = 'enospc_small'
+        bili.danmaku = MagicMock()
+
+        def fake_ffmpeg_enospc(cmd, **kwargs):
+            part_path = cmd[-1]
+            with open(part_path, 'wb') as f:
+                f.write(b'X' * 200)  # < 1024B 无效残片
+            proc = _FakeSubprocess(cmd, returncode=1)
+            proc.stdout.push(b'av_interleaved_write_frame(): No space left on device\n')
+            proc.stdout.push_eof()
+            return proc
+
+        get_mock = AsyncMock(return_value=_make_bili_room_resp(room_id=88001))
+        with patch.object(bilibili_mod.wbi, 'sign'), \
+                patch.object(bilibili_mod.wbi, 'key', 'test_wbi_key'), \
+                patch.object(bilibili_mod.client, 'get', new=get_mock), \
+                patch.object(bili, 'update_wbi', new=AsyncMock()), \
+                patch.object(bili, 'check_login_status', new=AsyncMock(return_value=1)), \
+                patch.object(bili, 'aget_stream', new=AsyncMock(return_value=stream_ok)) as mock_aget, \
+                patch('biliup.engine.download.shutil.which', return_value='/usr/bin/ffmpeg'), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=fake_ffmpeg_enospc), \
+                patch('biliup.common.notify.send_notification') as mock_notify, \
+                patch.object(bili._stop_event, 'wait', return_value=False) as mock_wait:
+            stream_info = self._run_with_bg_loop(bili.start)
+
+        # 不进入 4 次会话内重试
+        self.assertEqual(mock_aget.await_count, 1)
+        mock_wait.assert_not_called()
+        self.assertFalse(bili._retryable_failure)
+        self.assertTrue(stream_info['disk_soft_triggered'])
+
+        # 极小残片与 .part 被清理，未更名也不入库
+        self.assertFalse(os.path.exists('enospc_small.flv.part'))
+        self.assertFalse(os.path.exists('enospc_small.flv'))
+        with self._TestSession() as db:
+            self.assertEqual(db_mod.get_file_list(db, bili.database_row_id), [])
+
+        # 发送磁盘满专属告警
+        mock_notify.assert_called_once()
+        self.assertEqual(mock_notify.call_args.kwargs['error_type'], 'disk_full_write_error')
+
+        # 惩罚期时间戳被回滚，level 保持 0
+        self.assertEqual(bilibili_mod._BILIUP_PENALTY_STATE['88001']['level'], 0)
+        self.assertEqual(bilibili_mod._BILIUP_PENALTY_STATE['88001']['last_time'], 0)
+
+        # 冷却期内 should_record() 返回 False，防止外层轮询立刻复录
+        self.assertFalse(bili.should_record())
+
+        # 跨会话验证：即使新建 Bililive 实例并在 600s 内发起下一轮拉流，惩罚等级仍保持 Level 0
+        download_mod.clear_disk_full_cooldown()
+        self.assertTrue(bili.should_record())
+        bili_next = bilibili_mod.Bililive('bili_enospc', 'https://live.bilibili.com/88001')
+        with patch.object(bilibili_mod.wbi, 'sign'), \
+                patch.object(bilibili_mod.wbi, 'key', 'test_wbi_key'), \
+                patch.object(bilibili_mod.client, 'get', new=AsyncMock(return_value=_make_bili_room_resp(room_id=88001))), \
+                patch.object(bili_next, 'update_wbi', new=AsyncMock()), \
+                patch.object(bili_next, 'check_login_status', new=AsyncMock(return_value=1)), \
+                patch.object(bili_next, 'aget_stream', new=AsyncMock(return_value=stream_ok)):
+            ok_next = asyncio.run(bili_next.acheck_stream(is_check=False))
+        self.assertTrue(ok_next)
+        self.assertEqual(bilibili_mod._BILIUP_PENALTY_STATE['88001']['level'], 0)
+
+        # 场景 B：File too large (EFBIG) 且已写入 >= MIN_VALID_MEDIA_BYTES (2048B)
+        # 验证：保留正常截断视频并入库、回滚历史 last_time、经 handler 穿透 delay 立即上传
+        download_mod.clear_disk_full_cooldown()
+        old_last_time = time.time() - 1200.0
+        bilibili_mod._BILIUP_PENALTY_STATE['88002'] = {'level': 0, 'last_time': old_last_time}
+
+        bili_efbig = bilibili_mod.Bililive('bili_efbig', 'https://live.bilibili.com/88002')
+        bili_efbig.downloader = 'ffmpeg'
+        bili_efbig.filename_prefix = 'efbig_valid'
+
+        def fake_ffmpeg_efbig(cmd, **kwargs):
+            part_path = cmd[-1]
+            with open(part_path, 'wb') as f:
+                f.write(b'V' * 2048)  # >= 1024B 有效截断视频
+            proc = _FakeSubprocess(cmd, returncode=1)
+            proc.stdout.push(b'Error writing frame: File too large\n')
+            proc.stdout.push_eof()
+            return proc
+
+        with patch.object(bilibili_mod.wbi, 'sign'), \
+                patch.object(bilibili_mod.wbi, 'key', 'test_wbi_key'), \
+                patch.object(bilibili_mod.client, 'get', new=AsyncMock(return_value=_make_bili_room_resp(room_id=88002))), \
+                patch.object(bili_efbig, 'update_wbi', new=AsyncMock()), \
+                patch.object(bili_efbig, 'check_login_status', new=AsyncMock(return_value=1)), \
+                patch.object(bili_efbig, 'aget_stream', new=AsyncMock(return_value=stream_ok)), \
+                patch('biliup.engine.download.shutil.which', return_value='/usr/bin/ffmpeg'), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=fake_ffmpeg_efbig), \
+                patch('biliup.common.notify.send_notification') as mock_notify_efbig:
+            efbig_info = self._run_with_bg_loop(bili_efbig.start)
+
+        for t in bili_efbig.segment_processor_thread:
+            t.join(timeout=5)
+
+        self.assertTrue(efbig_info['disk_soft_triggered'])
+        self.assertFalse(os.path.exists('efbig_valid.flv.part'))
+        self.assertTrue(os.path.isfile('efbig_valid.flv'))
+        with self._TestSession() as db:
+            self.assertEqual(db_mod.get_file_list(db, bili_efbig.database_row_id), ['efbig_valid.flv'])
+        self.assertEqual(mock_notify_efbig.call_args.kwargs['error_type'], 'disk_full_write_error')
+        self.assertEqual(bilibili_mod._BILIUP_PENALTY_STATE['88002']['level'], 0)
+        self.assertEqual(bilibili_mod._BILIUP_PENALTY_STATE['88002']['last_time'], old_last_time)
+
+        # 验证 handler.process_upload 收到 disk_soft_triggered=True 穿透 delay 立即上传清理
+        config['delay'] = 300
+        app_mod.context['PluginInfo'] = SimpleNamespace(url_status={bili_efbig.url: 0}, inverted_index={})
+        mock_file = UploadBase.FileInfo(video='efbig_valid.flv', danmaku=None)
+        with patch('biliup.handler.UploadBase.file_list', return_value=[mock_file]), \
+                patch('biliup.handler.UploadBase.get_max_upload_count', return_value=0), \
+                patch('biliup.handler.upload', return_value=[mock_file]) as mock_up, \
+                patch('biliup.handler.uploaded') as mock_uploaded, \
+                patch('biliup.handler._wait_upload_delay') as mock_delay:
+            handler_mod.process_upload(Event(handler_mod.UPLOAD, (efbig_info,)))
+        mock_delay.assert_not_called()
+        mock_up.assert_called_once()
+        mock_uploaded.assert_called_once()
+
+    def test_mesio_disk_full_drops_zero_and_tiny_fragments_keeps_valid_and_no_ffmpeg_fallback(self):
+        stream_ok = {
+            10000: {'tx': {'url': {'host': 'https://tx.cdn', 'base_url': '/live.flv?', 'extra': 'cdn=tx'}}}
+        }
+        bili = bilibili_mod.Bililive('mesio_enospc', 'https://live.bilibili.com/88003')
+        bili.downloader = 'mesio'
+        bili.filename_prefix = 'mesio_disk'
+
+        def fake_mesio_enospc(cmd, **kwargs):
+            sdir = cmd[cmd.index('-o') + 1]
+            # seg_000 达到阈值 (300B when MIN_VALID_MEDIA_BYTES=256), seg_001 为极小残片 (100B), seg_002 为 0B
+            with open(os.path.join(sdir, 'seg_000.flv'), 'wb') as f:
+                f.write(b'M' * 300)
+            with open(os.path.join(sdir, 'seg_001.flv'), 'wb') as f:
+                f.write(b'T' * 100)
+            with open(os.path.join(sdir, 'seg_002.flv'), 'wb') as f:
+                pass
+            proc = _FakeSubprocess(cmd, returncode=2)  # 即便返回 exit code 2 也绝不能回退 ffmpeg
+            proc.stdout.push(f'Closed segment path={os.path.join(sdir, "seg_000.flv")} index=0\n'.encode('utf-8'))
+            proc.stdout.push(b'ERROR writing segment: No space left on device (os error 28)\n')
+            proc.stdout.push_eof()
+            return proc
+
+        with patch('biliup.engine.download.MIN_VALID_MEDIA_BYTES', 256), \
+                patch('biliup.engine.download._MESIO_POLL_INTERVAL', 0.02), \
+                patch('biliup.engine.download._resolve_mesio_binary', return_value='/usr/bin/mesio'), \
+                patch('biliup.engine.download.shutil.which', return_value='/usr/bin/ffmpeg'), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=fake_mesio_enospc), \
+                patch.object(bili, 'ffmpeg_download') as mock_ffmpeg_fb, \
+                patch.object(bilibili_mod.wbi, 'sign'), \
+                patch.object(bilibili_mod.wbi, 'key', 'test_wbi_key'), \
+                patch.object(bilibili_mod.client, 'get', new=AsyncMock(return_value=_make_bili_room_resp(room_id=88003))), \
+                patch.object(bili, 'update_wbi', new=AsyncMock()), \
+                patch.object(bili, 'check_login_status', new=AsyncMock(return_value=1)), \
+                patch.object(bili, 'aget_stream', new=AsyncMock(return_value=stream_ok)) as mock_aget, \
+                patch('biliup.common.notify.send_notification') as mock_notify:
+            info = self._run_with_bg_loop(bili.start)
+
+        for t in bili.segment_processor_thread:
+            t.join(timeout=5)
+
+        self.assertEqual(mock_aget.await_count, 1)
+        mock_ffmpeg_fb.assert_not_called()
+        self.assertTrue(info['disk_soft_triggered'])
+        self.assertTrue(os.path.isfile('mesio_disk.flv'))
+        self.assertFalse(os.path.exists('mesio_disk_p001.flv'))
+        self.assertFalse(os.path.exists('.mesio_tmp'))
+        with self._TestSession() as db:
+            self.assertEqual(db_mod.get_file_list(db, bili.database_row_id), ['mesio_disk.flv'])
+        self.assertEqual(mock_notify.call_args.kwargs['error_type'], 'disk_full_write_error')
+        self.assertEqual(bilibili_mod._BILIUP_PENALTY_STATE['88003']['last_time'], 0)
+        self.assertEqual(bilibili_mod._BILIUP_PENALTY_STATE['88003']['level'], 0)
+
+        # 验证遇到 EFBIG/File too large 后，即便随后在 final=False 阶段收到该小残片的 Closed 日志也不会泄漏发布
+        download_mod.clear_disk_full_cooldown()
+        bili2 = bilibili_mod.Bililive('mesio_tiny_closed', 'https://live.bilibili.com/88004')
+        bili2.downloader = 'mesio'
+        bili2.filename_prefix = 'mesio_tiny'
+        bili2.raw_stream_url = 'https://tx.cdn/live.flv'
+
+        def fake_mesio_tiny_closed(cmd, **kwargs):
+            sdir = cmd[cmd.index('-o') + 1]
+            with open(os.path.join(sdir, 'seg_000.flv'), 'wb') as f:
+                f.write(b'S' * 128)  # < 1024B
+            proc = _FakeSubprocess(cmd, returncode=1)
+            proc.stdout.push(b'File too large\n')
+            proc.stdout.push(f'Closed segment path={os.path.join(sdir, "seg_000.flv")} index=0\n'.encode('utf-8'))
+            proc.stdout.push_eof()
+            return proc
+
+        with patch('biliup.engine.download._MESIO_POLL_INTERVAL', 0.02), \
+                patch('biliup.engine.download.SessionLocal', self._TestSession), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=fake_mesio_tiny_closed):
+            ret2 = bili2.mesio_download('/usr/bin/mesio')
+        self.assertFalse(ret2)
+        self.assertTrue(bili2._disk_full_triggered)
+        self.assertFalse(os.path.exists('mesio_tiny.flv'))
+
+    # ------------------------------------------------------------------
+    # 问题 #13：stream_read_timeout 参数化 + ffmpeg / mesio 黑洞流看门狗
+    # ------------------------------------------------------------------
+    def test_stream_read_timeout_parameterization_and_defaults(self):
+        class _StubDL(download_mod.DownloadBase):
+            async def acheck_stream(self, is_check=False):
+                return True
+
+        # 默认值兼容：ffmpeg=20s (20000000), mesio=30s
+        dl_default = _StubDL('u', 'https://example.com/1', suffix='flv')
+        dl_default.raw_stream_url = 'https://cdn.example/live.flv'
+        dl_default.stream_stall_timeout = 0
+
+        captured_ff = []
+        captured_mesio = []
+
+        def cap_ff(cmd, **kwargs):
+            captured_ff.append(list(cmd))
+            proc = _FakeSubprocess(cmd, returncode=0)
+            proc.stdout.push_eof()
+            return proc
+
+        def cap_mesio(cmd, **kwargs):
+            captured_mesio.append(list(cmd))
+            proc = _FakeSubprocess(cmd, returncode=1)
+            proc.stdout.push_eof()
+            return proc
+
+        with patch('biliup.engine.download.SessionLocal', self._TestSession), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=cap_ff):
+            dl_default.ffmpeg_download()
+        self.assertEqual(captured_ff[-1][captured_ff[-1].index('-rw_timeout') + 1], '20000000')
+
+        with patch('biliup.engine.download.SessionLocal', self._TestSession), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=cap_mesio):
+            dl_default.mesio_download('/usr/bin/mesio')
+        m_cmd = captured_mesio[-1]
+        self.assertEqual(m_cmd[m_cmd.index('--connect-timeout') + 1], '20')
+        self.assertEqual(m_cmd[m_cmd.index('--read-timeout') + 1], '30')
+
+        # 显式全局配置 + 单主播 override 覆盖
+        config['stream_read_timeout'] = 45
+        dl_custom = _StubDL('u2', 'https://example.com/2', suffix='flv')
+        dl_custom.raw_stream_url = 'https://cdn.example/live.m3u8'
+        dl_custom.stream_stall_timeout = 0
+        dl_custom.stream_read_timeout = 12  # 模拟 override 注入
+
+        captured_sl = []
+
+        def cap_sl_ff(cmd, **kwargs):
+            captured_sl.append(list(cmd))
+            proc = _FakeSubprocess(cmd, returncode=0)
+            proc.stdout.push_eof()
+            return proc
+
+        with patch('biliup.engine.download.SessionLocal', self._TestSession), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=cap_sl_ff):
+            dl_custom.ffmpeg_download(use_streamlink=True)
+        sl_cmd = captured_sl[0]
+        self.assertEqual(sl_cmd[sl_cmd.index('--http-timeout') + 1], '12')
+        self.assertEqual(sl_cmd[sl_cmd.index('--stream-timeout') + 1], '12')
+
+        with patch('biliup.engine.download.SessionLocal', self._TestSession), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=cap_ff):
+            dl_custom.ffmpeg_download(use_streamlink=False)
+        self.assertEqual(captured_ff[-1][captured_ff[-1].index('-rw_timeout') + 1], '12000000')
+
+        with patch('biliup.engine.download.SessionLocal', self._TestSession), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=cap_mesio):
+            dl_custom.mesio_download('/usr/bin/mesio')
+        m_cmd2 = captured_mesio[-1]
+        self.assertEqual(m_cmd2[m_cmd2.index('--read-timeout') + 1], '12')
+
+    def test_ffmpeg_and_streamlink_stall_watchdog_reconnect_and_disable(self):
+        class _WatchdogDL(download_mod.DownloadBase):
+            def __init__(self):
+                super().__init__('wd_up', 'https://example.com/live', suffix='flv')
+                self.downloader = 'streamlink'
+                self.raw_stream_url = 'https://cdn.example/hung.m3u8'
+                self.round = 0
+
+            async def acheck_stream(self, is_check=False):
+                self.round += 1
+                self.raw_stream_url = f'https://cdn.example/round_{self.round}.m3u8'
+                return True
+
+        dl = _WatchdogDL()
+        dl.filename_prefix = 'wd_seg'
+        dl.stream_stall_timeout = 0.15
+
+        attempts = {'count': 0, 'procs': []}
+
+        def fake_popen(cmd, **kwargs):
+            attempts['count'] += 1
+            if cmd[0] == 'streamlink':
+                sl_proc = _FakeSubprocess(cmd, returncode=0)
+                attempts['procs'].append(('streamlink', sl_proc))
+                return sl_proc
+            # ffmpeg 进程：第 1 次拉流写 2048B 后假死不动；第 2 次正常写完退出
+            part_path = cmd[-1]
+            if attempts['count'] <= 2:
+                with open(part_path, 'wb') as f:
+                    f.write(b'G' * 2048)
+                # 即使 terminate 返回 0，看门狗仍须令 ffmpeg_download 返回 False 触发重连
+                ff_proc = _FakeSubprocess(cmd, returncode=0)
+                attempts['procs'].append(('ffmpeg_stall', ff_proc))
+                return ff_proc
+            else:
+                with open(part_path, 'wb') as f:
+                    f.write(b'K' * 2048)
+                ff_proc = _FakeSubprocess(cmd, returncode=0)
+                ff_proc.stdout.push_eof()
+                attempts['procs'].append(('ffmpeg_ok', ff_proc))
+                return ff_proc
+
+        # 第 1 轮 run() 因黑洞流停滞返回 False 并置 _retryable_failure=True；第 2 轮重连成功
+        with patch('biliup.engine.download.shutil.which', return_value='/usr/bin/ffmpeg'), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=fake_popen):
+            with self.assertLogs('biliup', level='WARNING') as wd_logs:
+                ok1 = self._run_with_bg_loop(dl.run)
+            self.assertFalse(ok1)
+            self.assertTrue(dl._retryable_failure)
+            self.assertIsNone(dl.raw_stream_url)
+            self.assertTrue(os.path.isfile('wd_seg.flv'))
+            self.assertTrue(any('假死' in msg or '黑洞' in msg for msg in wd_logs.output))
+
+            ok2 = self._run_with_bg_loop(dl.run)
+            self.assertTrue(ok2)
+
+        # 看门狗被触发时 streamlink_proc 和 ffmpeg proc 均被终止
+        self.assertTrue(attempts['procs'][0][1].terminated)
+        self.assertTrue(attempts['procs'][1][1].terminated)
+
+        # 确认 stream_stall_timeout <= 0 关闭看门狗（即使短暂未创建文件也不启动看门狗）
+        dl_off = _WatchdogDL()
+        dl_off.stream_stall_timeout = 0
+        dl_off.filename_prefix = 'wd_off'
+
+        def fake_popen_fast(cmd, **kwargs):
+            p = _FakeSubprocess(cmd, returncode=0)
+            if cmd[0] != 'streamlink':
+                p.stdout.push_eof()
+            return p
+
+        with patch('biliup.engine.download.subprocess.Popen', side_effect=fake_popen_fast):
+            self.assertTrue(dl_off.ffmpeg_download(use_streamlink=True))
+
+        # 验证 terminate 挂起时看门狗会 wait(timeout=5) -> kill() 兜底
+        dl_kill = _WatchdogDL()
+        dl_kill.stream_stall_timeout = 0.08
+        dl_kill.filename_prefix = 'wd_kill'
+        hung_holder = {}
+
+        def fake_popen_hung(cmd, **kwargs):
+            def hung_terminate(p):
+                p.terminated = True
+                # 忽略 terminate，继续阻塞直到 kill()
+
+            def hung_wait(timeout=None):
+                if hung_holder.get('killed') or timeout is None or timeout < 3:
+                    p.returncode = -9
+                    return -9
+                raise subprocess.TimeoutExpired(cmd, timeout)
+
+            p = _FakeSubprocess(cmd, returncode=-9, on_terminate=hung_terminate)
+            p.wait = hung_wait
+            def on_kill_hook(proc):
+                hung_holder['killed'] = True
+                proc.returncode = -9
+                proc.stdout.push_eof()
+            p._on_kill = on_kill_hook
+            hung_holder['proc'] = p
+            return p
+
+        with patch('biliup.engine.download.subprocess.Popen', side_effect=fake_popen_hung):
+            ret_kill = dl_kill.ffmpeg_download(use_streamlink=False)
+        self.assertFalse(ret_kill)
+        self.assertTrue(hung_holder['proc'].terminated)
+        self.assertTrue(hung_holder['proc'].killed)
+
+    def test_mesio_stall_watchdog_triggers_on_freeze_and_ignores_segment_rotation(self):
+        class _MesioWD(download_mod.DownloadBase):
+            async def acheck_stream(self, is_check=False):
+                return True
+
+        # 1. 正常切分段（seg_000 移出导致 session_tmp_dir 总字节下降，但 segments_moved 增加）不得误触发！
+        dl_ok = _MesioWD('mesio_rot', 'https://live.bilibili.com/9001', suffix='flv')
+        dl_ok.downloader = 'mesio'
+        dl_ok.raw_stream_url = 'https://tx.cdn/live.flv'
+        dl_ok.filename_prefix = 'rot_ok'
+        dl_ok.stream_stall_timeout = 10.0
+
+        rot_clock = {'now': 100.0}
+        rot_state = {'step': 0}
+
+        def fake_mesio_rotation(cmd, **kwargs):
+            sdir = cmd[cmd.index('-o') + 1]
+            seg0 = os.path.join(sdir, 'seg_000.flv')
+            seg1 = os.path.join(sdir, 'seg_001.flv')
+            with open(seg0, 'wb') as f:
+                f.write(b'R' * 4096)
+
+            def on_poll(p):
+                rot_state['step'] += 1
+                step = rot_state['step']
+                if step == 1:
+                    # 推送 Closed segment 并在 8 秒时移出 seg_000（目录字节从 4096 -> 0）
+                    rot_clock['now'] = 108.0
+                    p.stdout.push(f'Closed segment path={seg0} index=0\n'.encode('utf-8'))
+                elif step == 3:
+                    # t=115 (> 10s since start=100!): seg_001 写入 500B，因为 t=108 已因 segments_moved 刷新，不该超时！
+                    self.assertEqual(p.signals, [])
+                    self.assertFalse(p.killed)
+                    rot_clock['now'] = 115.0
+                    with open(seg1, 'wb') as f:
+                        f.write(b'S' * 1500)
+                elif step == 4:
+                    # t=122 (> 10s since t=108!): 因 t=115 字节增长刷新过，仍不该超时！
+                    self.assertEqual(p.signals, [])
+                    self.assertFalse(p.killed)
+                    rot_clock['now'] = 122.0
+                    p.stdout.push_eof()
+                    return 0
+                return None
+
+            return _FakeSubprocess(cmd, returncode=0, on_poll=on_poll)
+
+        with patch('biliup.engine.download._MESIO_POLL_INTERVAL', 0.01), \
+                patch('biliup.engine.download.SessionLocal', self._TestSession), \
+                patch('biliup.engine.download.time.monotonic', side_effect=lambda: rot_clock['now']), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=fake_mesio_rotation):
+            ret_rot = dl_ok.mesio_download('/usr/bin/mesio')
+
+        for t in dl_ok.segment_processor_thread:
+            t.join(timeout=5)
+        self.assertTrue(ret_rot)
+        self.assertTrue(os.path.isfile('rot_ok.flv'))
+        self.assertTrue(os.path.isfile('rot_ok_p001.flv'))
+
+        # 2. 黑洞流停滞超阈值：发优雅停机信号，且 run() 标记 _retryable_failure=True
+        dl_stall = _MesioWD('mesio_stall', 'https://live.bilibili.com/9002', suffix='flv')
+        dl_stall.downloader = 'mesio'
+        dl_stall.raw_stream_url = 'https://tx.cdn/live.flv'
+        dl_stall.filename_prefix = 'mesio_stalled'
+        dl_stall.stream_stall_timeout = 10.0
+
+        stall_clock = {'now': 200.0}
+        stall_holder = {}
+
+        def fake_mesio_stall(cmd, **kwargs):
+            sdir = cmd[cmd.index('-o') + 1]
+            with open(os.path.join(sdir, 'seg_000.flv'), 'wb') as f:
+                f.write(b'Z' * 1500)
+
+            def on_poll(p):
+                if not stall_holder.get('bumped'):
+                    stall_holder['bumped'] = True
+                    return None
+                # 时钟推进超过 10s 阈值且无任何增长或新移出
+                stall_clock['now'] = 212.0
+                return None
+
+            def on_sig(p, sig):
+                stall_holder['sig'] = sig
+                p.returncode = 0
+                p.stdout.push_eof()
+
+            proc = _FakeSubprocess(cmd, returncode=0, on_poll=on_poll, on_signal=on_sig)
+            stall_holder['proc'] = proc
+            return proc
+
+        with patch('biliup.engine.download._MESIO_POLL_INTERVAL', 0.01), \
+                patch('biliup.engine.download._resolve_mesio_binary', return_value='/usr/bin/mesio'), \
+                patch('biliup.engine.download.time.monotonic', side_effect=lambda: stall_clock['now']), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=fake_mesio_stall):
+            with self.assertLogs('biliup', level='WARNING') as mesio_logs:
+                ok_run = self._run_with_bg_loop(dl_stall.run)
+
+        self.assertFalse(ok_run)
+        self.assertTrue(dl_stall._retryable_failure)
+        self.assertIsNone(dl_stall.raw_stream_url)
+        self.assertIn('sig', stall_holder)
+        self.assertTrue(any('假死' in msg or '黑洞' in msg for msg in mesio_logs.output))
+
+    # ------------------------------------------------------------------
+    # 问题 #14：控制字符清理 + UTF-8 安全字节截断（保留时间戳、杜绝 Errno 36）
+    # ------------------------------------------------------------------
+    def test_get_valid_filename_and_utf8_truncation_safety(self):
+        cleaned = download_mod.get_valid_filename('\n\r\t 主播\r\n测试\t标题\x00\x1f\u2028...\n ')
+        self.assertEqual(cleaned, '主播 测试 标题')
+        for bad in ('\r', '\n', '\t', '\x00', '\u2028', '\u2029'):
+            self.assertNotIn(bad, cleaned)
+
+        with self.assertRaises(RuntimeError):
+            download_mod.get_valid_filename('\r\n\t ...  ')
+
+        # 多字节 UTF-8 安全截断：绝不截出半个字符，不产生孤立 %
+        text_cn = '测试中文标题' * 30  # 540 bytes
+        cut_cn = download_mod._truncate_utf8_bytes(text_cn, 200)
+        self.assertLessEqual(len(cut_cn.encode('utf-8')), 200)
+        cut_cn.encode('utf-8').decode('utf-8')  # 合法 UTF-8
+
+        pct_cut = download_mod._truncate_utf8_bytes('abc100%%', 7, preserve_percent_pairs=True)
+        self.assertEqual(pct_cut, 'abc100')
+        pct_even = download_mod._truncate_utf8_bytes('abc100%%end', 8, preserve_percent_pairs=True)
+        self.assertEqual(pct_even, 'abc100%%')
+
+    def test_gen_download_filename_and_mesio_and_cover_stay_under_255_bytes_and_preserve_timestamp(self):
+        class _NameDL(download_mod.DownloadBase):
+            async def acheck_stream(self, is_check=False):
+                return True
+
+        dirty_title = '【超长\r\n\t直播\x00标题\u2028】' + ('今天也要打电动啊测试汉字' * 25)
+        for prefix in (
+            '{streamer}%Y-%m-%d %H_%M_%S{title}',
+            '{streamer}_{title}_%Y-%m-%d %H_%M_%S',
+        ):
+            with self.subTest(prefix=prefix):
+                dl = _NameDL('测试主播', 'https://live.bilibili.com/1', suffix='flv')
+                dl.room_title = dirty_title
+                dl.filename_prefix = prefix
+
+                fmt_name = dl.gen_download_filename(is_fmt=True)
+                self.assertFalse(any(c in fmt_name for c in ('\r', '\n', '\t', '\x00', '\u2028', '\u2029')))
+                self.assertLessEqual(len(fmt_name.encode('utf-8')), 200)
+                self.assertLessEqual(len(f'{fmt_name}.flv.part'.encode('utf-8')), 255)
+                self.assertIsNotNone(handler_mod._parse_filename_struct_time(f'{fmt_name}.flv'))
+
+                # 实际在临时目录创建主文件及 .flv.part 与同秒 _p001 碰撞文件，验证不报 Errno 36
+                part_path = f'{fmt_name}.flv.part'
+                with open(part_path, 'wb') as f:
+                    f.write(b'ok')
+                self.assertTrue(os.path.isfile(part_path))
+
+                # 验证连续创建占满 60 秒后仍回退到 _p001 且 <= 255B
+                base_fmt = fmt_name
+                dup = f'{base_fmt}_p001.flv.part'
+                self.assertLessEqual(len(dup.encode('utf-8')), 255)
+                with open(dup, 'wb') as f:
+                    f.write(b'dup')
+                self.assertTrue(os.path.isfile(dup))
+
+                # is_fmt=False 模板同样不包含控制字符、不留悬空 %、展开后安全不超限
+                raw_tmpl = dl.gen_download_filename(is_fmt=False)
+                self.assertFalse(any(c in raw_tmpl for c in ('\r', '\n', '\t', '\x00', '\u2028', '\u2029')))
+                expanded = time.strftime(raw_tmpl.encode('unicode-escape').decode(), time.localtime()).encode().decode('unicode-escape')
+                self.assertLessEqual(len(f'{expanded}_p001.flv.part'.encode('utf-8')), 255)
+
+        # 超长主播名无 {title}（默认模板）：保留尾部 %Y-%m-%dT%H_%M_%S 时间戳并控制前缀字节
+        dl_long_streamer = _NameDL('超长主播名称测试' * 20, 'https://live.bilibili.com/2', suffix='flv')
+        dl_long_streamer.filename_prefix = None
+        fmt_long_s = dl_long_streamer.gen_download_filename(is_fmt=True)
+        self.assertLessEqual(len(f'{fmt_long_s}_p001.flv.part'.encode('utf-8')), 255)
+        self.assertIsNotNone(handler_mod._parse_filename_struct_time(f'{fmt_long_s}.flv'))
+        tmpl_long_s = dl_long_streamer.gen_download_filename(is_fmt=False)
+        self.assertIn('%Y-%m-%dT%H_%M_%S', tmpl_long_s)
+
+        # 验证 _format_media_target 对异常长 base_name 仍限制在 255B 以内
+        huge_base = ('超长分段名称' * 30) + '2026-12-11T14_00_00'
+        target = download_mod._format_media_target(huge_base, '.flv', '.', 1)
+        self.assertLessEqual(len(target.encode('utf-8')), 255)
+        self.assertTrue(target.endswith('_p001.flv'))
+        self.assertIn('2026-12-11T14_00_00', target)
+
+        # 验证 download_cover 清理控制字符与截断超长文件名且实际写盘成功
+        dl_cover = _NameDL('封面\n主播' + ('字' * 100), 'https://live.bilibili.com/3', suffix='flv')
+        dl_cover.use_live_cover = True
+        dl_cover.live_cover_url = 'https://img.example/pic.jpg'
+        fake_resp = MagicMock(content=b'JPEGDATA')
+        with patch('biliup.engine.download.requests.get', return_value=fake_resp):
+            dl_cover.download_cover('封面\r\n' + ('超长内容' * 60) + '2026-12-11 14_00_00')
+        self.assertIsNotNone(dl_cover.live_cover_path)
+        self.assertTrue(os.path.isfile(dl_cover.live_cover_path))
+        self.assertLessEqual(len(os.path.basename(dl_cover.live_cover_path).encode('utf-8')), 255)
+        self.assertFalse(any(c in dl_cover.live_cover_path for c in ('\r', '\n', '\t')))
+        self.assertIn('2026-12-11 14_00_00', os.path.basename(dl_cover.live_cover_path))
+
+        # 验证 gen_download_filename(is_fmt=True) 触发同秒 _p001 去重分支及 mesio_download 真实发布超长脏标题文件
+        dl_coll = _NameDL('碰撞主播', 'https://live.bilibili.com/4', suffix='flv')
+        dl_coll.room_title = dirty_title
+        dl_coll.filename_prefix = '{streamer}_{title}_%Y-%m-%d %H_%M_%S'
+        fixed_ts = time.mktime((2026, 12, 11, 14, 0, 0, 0, 0, -1))
+        with patch('biliup.engine.download.time.time', return_value=fixed_ts):
+            first_fmt = dl_coll.gen_download_filename(is_fmt=True)
+            with open(f'{first_fmt}.flv', 'wb') as f:
+                f.write(b'first')
+            # 占满 60 秒后应回退 _p001，且保留尾部时间戳并仍 <= 255B
+            with patch('biliup.engine.download.os.path.exists', side_effect=lambda p: '_p001.' not in p):
+                p001_fmt = dl_coll.gen_download_filename(is_fmt=True)
+        self.assertTrue(p001_fmt.endswith('_p001'))
+        self.assertEqual(p001_fmt[:p001_fmt.rfind('_p001')][:-2], first_fmt[:-2])
+        self.assertLessEqual(len(f'{p001_fmt}.flv.part'.encode('utf-8')), 255)
+        self.assertIsNotNone(handler_mod._parse_filename_struct_time(f'{p001_fmt}.flv'))
+
+        dl_mesio_name = _NameDL('长名\n主播', 'https://live.bilibili.com/5', suffix='flv')
+        dl_mesio_name.downloader = 'mesio'
+        dl_mesio_name.room_title = dirty_title
+        dl_mesio_name.filename_prefix = '{streamer}_{title}_%Y-%m-%d %H_%M_%S'
+
+        def fake_mesio_dirty_title(cmd, **kwargs):
+            sdir = cmd[cmd.index('-o') + 1]
+            with open(os.path.join(sdir, 'seg_000.flv'), 'wb') as f:
+                f.write(b'M' * 2048)
+            p = _FakeSubprocess(cmd, returncode=0)
+            p.stdout.push(f'Closed segment path={os.path.join(sdir, "seg_000.flv")} index=0\n'.encode('utf-8'))
+            p.stdout.push_eof()
+            return p
+
+        with patch('biliup.engine.download._MESIO_POLL_INTERVAL', 0.01), \
+                patch('biliup.engine.download.SessionLocal', self._TestSession), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=fake_mesio_dirty_title):
+            self.assertTrue(dl_mesio_name.mesio_download('/usr/bin/mesio'))
+        for t in dl_mesio_name.segment_processor_thread:
+            t.join(timeout=5)
+        flv_outputs = [f for f in os.listdir('.') if f.startswith('长名 主播') and f.endswith('.flv')]
+        self.assertEqual(len(flv_outputs), 1)
+        self.assertLessEqual(len(flv_outputs[0].encode('utf-8')), 255)
+        self.assertIsNotNone(handler_mod._parse_filename_struct_time(flv_outputs[0]))
+
+    def test_external_stop_rolls_back_bilibili_penalty_and_override_applies_timeouts(self):
+        stream_ok = {
+            10000: {'tx': {'url': {'host': 'https://tx.cdn', 'base_url': '/live.flv?', 'extra': 'cdn=tx'}}}
+        }
+        bili_stop = bilibili_mod.Bililive('bili_ext_stop', 'https://live.bilibili.com/88005')
+        with patch.object(bilibili_mod.wbi, 'sign'), \
+                patch.object(bilibili_mod.wbi, 'key', 'test_wbi_key'), \
+                patch.object(bilibili_mod.client, 'get', new=AsyncMock(return_value=_make_bili_room_resp(room_id=88005))), \
+                patch.object(bili_stop, 'update_wbi', new=AsyncMock()), \
+                patch.object(bili_stop, 'check_login_status', new=AsyncMock(return_value=1)), \
+                patch.object(bili_stop, 'aget_stream', new=AsyncMock(return_value=stream_ok)), \
+                patch.object(bili_stop, 'download', side_effect=lambda: (bili_stop.request_stop(timeout=0.5), False)[1]):
+            info_stop = self._run_with_bg_loop(bili_stop.start)
+
+        self.assertFalse(info_stop['disk_soft_triggered'])
+        self.assertEqual(bilibili_mod._BILIUP_PENALTY_STATE['88005']['last_time'], 0)
+        self.assertEqual(bilibili_mod._BILIUP_PENALTY_STATE['88005']['level'], 0)
+
+        # 验证 generic 插件可通过 override 注入 stream_stall_timeout / stream_read_timeout，且 Web diff 识别变更
+        captured_dl = {}
+
+        class FakeGenericDL(download_mod.DownloadBase):
+            async def acheck_stream(self, is_check=False):
+                return True
+
+            def start(self):
+                captured_dl['read'] = self._get_stream_read_timeout(20)
+                captured_dl['stall'] = self._get_stream_stall_timeout()
+                return {}
+
+        with patch.object(downloader_mod.Plugin, 'download_plugins', []), \
+                patch.object(downloader_mod.general, '__plugin__', FakeGenericDL):
+            downloader_mod.download(
+                'gen_up',
+                'https://unknown.example/live/99',
+                override={'stream_read_timeout': 15, 'stream_stall_timeout': 0},
+            )
+        self.assertEqual(captured_dl, {'read': 15, 'stall': 0.0})
+
+        old_snap = {
+            'url': 'https://live.bilibili.com/1',
+            'format': 'flv',
+            'opt_args': None,
+            'time_range': None,
+            'override': {'downloader': 'mesio'},
+        }
+        new_diff = {**old_snap, 'override': {'downloader': 'mesio', 'stream_stall_timeout': 30}}
+        new_same = {**old_snap, 'remark': 'new_remark', 'override': {'downloader': 'mesio'}}
+        self.assertTrue(web_mod._should_stop_active_download_on_update(old_snap, new_diff))
+        self.assertFalse(web_mod._should_stop_active_download_on_update(old_snap, new_same))
+
+
+if __name__ == '__main__':
+    unittest.main()

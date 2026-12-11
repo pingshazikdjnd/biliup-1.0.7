@@ -6,12 +6,13 @@ import shutil
 import subprocess
 import threading
 from typing import Optional
+from urllib.parse import urlparse
 
 from biliup.common.youtube_tools import build_youtube_ydl_opts, get_yt_dlp, track_yt_dlp_job
 from biliup.config import config
 from ..engine.decorators import Plugin
 from . import logger
-from ..engine.download import DownloadBase
+from ..engine.download import DownloadBase, MIN_VALID_MEDIA_BYTES, _build_pdeathsig_preexec_fn, _is_disk_full_error
 
 yt_dlp = get_yt_dlp()
 
@@ -28,6 +29,71 @@ VALID_URL_LIVE = r'https?://(?:(?:www|m)\.)?youtube\.com/(?P<id>.*?)/live'
 
 # proxy = "http://127.0.0.1:7890"
 proxy = None
+
+
+def _is_valid_http_url(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip()
+    if not stripped:
+        return False
+    parsed = urlparse(stripped)
+    return parsed.scheme.lower() in ('http', 'https') and bool(parsed.netloc)
+
+
+def _extract_live_stream_url(info: dict) -> Optional[str]:
+    """防御性提取直播流地址，优先顶层 manifest_url，其次依次检索 requested_formats 与 formats。"""
+    if not isinstance(info, dict):
+        return None
+    top_manifest = info.get('manifest_url')
+    if _is_valid_http_url(top_manifest):
+        return top_manifest.strip()
+
+    dash_manifest = None
+    other_manifest = None
+    hls_url = None
+    video_url = None
+    fallback_url = None
+
+    for key in ('requested_formats', 'formats'):
+        fmt_list = info.get(key)
+        if not isinstance(fmt_list, (list, tuple)):
+            continue
+        for fmt in fmt_list:
+            if not isinstance(fmt, dict):
+                continue
+            proto = str(fmt.get('protocol') or '').lower()
+            ext = str(fmt.get('ext') or '').lower()
+            if proto == 'mhtml' or ext == 'mhtml':
+                continue
+
+            m_url = fmt.get('manifest_url')
+            if _is_valid_http_url(m_url):
+                m_clean = m_url.strip()
+                m_lower = m_clean.lower()
+                if 'm3u8' in proto or 'hls' in proto or '.m3u8' in m_lower:
+                    return m_clean
+                if ('dash' in proto or 'mpd' in proto or '.mpd' in m_lower) and dash_manifest is None:
+                    dash_manifest = m_clean
+                elif other_manifest is None:
+                    other_manifest = m_clean
+
+            f_url = fmt.get('url')
+            if _is_valid_http_url(f_url):
+                f_clean = f_url.strip()
+                f_lower = f_clean.lower()
+                vcodec = fmt.get('vcodec')
+                acodec = fmt.get('acodec')
+                if vcodec == 'none' and acodec == 'none':
+                    continue
+                if ('m3u8' in proto or 'hls' in proto or '.m3u8' in f_lower) and hls_url is None:
+                    hls_url = f_clean
+                elif vcodec != 'none' and video_url is None:
+                    video_url = f_clean
+                elif fallback_url is None:
+                    fallback_url = f_clean
+
+    return dash_manifest or other_manifest or hls_url or video_url or fallback_url
 
 @Plugin.download(regexp=VALID_URL_LIVE)
 class YoutubeLive(DownloadBase):
@@ -61,10 +127,18 @@ class YoutubeLive(DownloadBase):
             if info.get('live_status') != 'is_live':
                 logger.debug(f"{self.plugin_msg}: 直播未开启或已结束")
                 return False
-            self.room_title = info['fulltitle']
-            self.live_cover_url = info['thumbnail']
-            self.__webpage_url = info['webpage_url']
-            self.raw_stream_url = info['manifest_url']
+            self.room_title = info.get('fulltitle') or info.get('title') or self.fname
+            self.live_cover_url = info.get('thumbnail')
+            self.__webpage_url = info.get('webpage_url') or self.url
+            self.raw_stream_url = _extract_live_stream_url(info)
+            if not self.__webpage_url:
+                logger.error(f"{self.plugin_msg}: 提取错误，缺少有效的 webpage_url -> {info}")
+                return False
+            if not is_check and self.downloader == 'stream-gears' and not self.raw_stream_url:
+                logger.error(
+                    f"{self.plugin_msg}: stream-gears 下载器未能提取到有效直播流地址 (manifest_url/formats)"
+                )
+                return False
         except KeyError:
             logger.error(f"{self.plugin_msg}: 提取错误 -> {info}")
             return False
@@ -122,6 +196,8 @@ class YoutubeLive(DownloadBase):
 
         download_ok = True
         if self.downloader == 'ytarchive':
+            if self._stop_event.is_set():
+                return False
             proc = None
             download_ok = False
             cmd_args = ['ytarchive']
@@ -134,28 +210,52 @@ class YoutubeLive(DownloadBase):
             cmd_args = [*cmd_args, self.__webpage_url, 'best']
             print(cmd_args)
             try:
+                popen_kwargs = {
+                    'stdout': subprocess.PIPE,
+                    'stderr': subprocess.STDOUT,
+                    # text=True
+                }
+                preexec_fn = _build_pdeathsig_preexec_fn()
+                if preexec_fn is not None:
+                    popen_kwargs['preexec_fn'] = preexec_fn
                 proc = subprocess.Popen(
                     cmd_args,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    # text=True
+                    **popen_kwargs,
                 )
+                self._register_proc(proc)
                 if proc.stdout is not None:
                     for line in iter(proc.stdout.readline, b''):
                         decoded_line = line.decode('utf-8', errors='replace').rstrip()
+                        if _is_disk_full_error(decoded_line):
+                            self._disk_full_triggered = True
+                            logger.error(f"{self.plugin_msg}: ytarchive 检测到磁盘写满错误 ({decoded_line})，立即终止以止损")
+                            self._send_proc_graceful_stop(proc)
+                            break
                         if 'Video Fragments:' in decoded_line:
                             print(f'\r{decoded_line}', end='', flush=True)
                         else:
                             print(decoded_line)
                 proc.wait(timeout=20)
-                download_ok = proc is not None and proc.returncode == 0
-                if not download_ok:
+                download_ok = (not self._stop_event.is_set()) and (not getattr(self, '_disk_full_triggered', False)) and proc is not None and proc.returncode == 0
+                if not download_ok and not self._stop_event.is_set() and not getattr(self, '_disk_full_triggered', False):
                     logger.error(f"{self.plugin_msg}: ytarchive 异常退出 (returncode={proc.returncode})")
+                if not download_ok:
+                    yta_out = yta_opts.get('output')
+                    if yta_out and os.path.isfile(yta_out):
+                        try:
+                            out_size = os.path.getsize(yta_out)
+                        except OSError:
+                            out_size = 0
+                        if out_size == 0 or out_size < max(0, int(MIN_VALID_MEDIA_BYTES)):
+                            self._remove_invalid_media_file(yta_out, out_size, reason='ytarchive 异常退出/磁盘满残片')
             except Exception as e:
                 download_ok = False
+                if _is_disk_full_error(e):
+                    self._disk_full_triggered = True
                 logger.error(f"{self.plugin_msg}: {e}")
             finally:
                 if proc is not None:
+                    self._unregister_proc(proc)
                     if proc.stdout is not None:
                         try:
                             proc.stdout.close()
@@ -184,6 +284,8 @@ class YoutubeLive(DownloadBase):
                                 for file in os.listdir(self.cache_dir):
                                     shutil.move(f'{self.cache_dir}/{file}', '.')
                     except ydl_mod.DownloadError as e:
+                        if _is_disk_full_error(e) or _is_disk_full_error(getattr(e, 'msg', '')):
+                            self._disk_full_triggered = True
                         if 'ffmpeg is not installed' in e.msg:
                             logger.error(f"{self.plugin_msg}: ffmpeg未安装，无法下载")
                         else:

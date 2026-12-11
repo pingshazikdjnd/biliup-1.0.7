@@ -3,6 +3,7 @@ import atexit
 import contextlib
 import hashlib
 import hmac
+import math
 import secrets
 import socket
 import json
@@ -15,19 +16,20 @@ import concurrent.futures
 import tempfile
 import threading
 import time
+from typing import Optional
 
 import copy
 import aiohttp_cors
 import requests
 import stream_gears
-from aiohttp import web, ClientTimeout
+from aiohttp import web, ClientTimeout, WSCloseCode
 from aiohttp.client import ClientSession
 from sqlalchemy import select, update
 from sqlalchemy.exc import NoResultFound, MultipleResultsFound
 from urllib.parse import urlparse
 
 import biliup.common.reload
-from biliup.config import config
+from biliup.config import config, DumpPathError, resolve_safe_dump_path, _has_symlink_component
 from biliup.plugins.bili_webup import BiliBili, Data
 from .aiohttp_basicauth_middleware import basic_auth_middleware, check_access
 from biliup.database.db import SessionLocal
@@ -41,6 +43,10 @@ except ImportError:
     from importlib_resources import files
 
 routes = web.RouteTableDef()
+
+APP_PASSWORD_KEY = web.AppKey('password', Optional[str])
+APP_STATIC_TOKEN_SECRET_KEY = web.AppKey('static_token_secret', bytes)
+WS_LOGS_KEY = web.AppKey('ws_logs', set)
 
 _BILI_REQUEST_TIMEOUT = (5, 15)
 _pot_reconcile_rev = 0
@@ -119,7 +125,7 @@ def _validate_static_token(request: web.Request) -> bool:
         return False
     filename = request.path[len('/static/'):]
     token = request.query.get('token', '')
-    return verify_static_token(request.app.get('static_token_secret'), filename, token)
+    return verify_static_token(request.app.get(APP_STATIC_TOKEN_SECRET_KEY), filename, token)
 
 
 _UNIX_SENSITIVE_PREFIXES = (
@@ -159,20 +165,165 @@ def _is_sensitive_cookie_path(norm_path: str) -> bool:
     return False
 
 
-def _has_symlink_component(path_str: str) -> bool:
-    """仅检查提交路径本身及其显式父路径段中是否存在符号链接，不向上穿越当前工作目录"""
-    p = pathlib.Path(path_str)
-    parts = p.parts
-    if not parts:
-        return False
-    cur = pathlib.Path(parts[0])
-    if not p.anchor and os.path.islink(cur):
-        return True
-    for part in parts[1:]:
-        cur = cur / part
-        if os.path.islink(cur):
-            return True
-    return False
+_FORBIDDEN_FILENAME_CHARS = frozenset(':*?"<>|/\\')
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 or ch in '\u2028\u2029' for ch in value)
+
+
+def _is_unset_config_val(val) -> bool:
+    return val is None or (isinstance(val, str) and val == '')
+
+
+def _validate_non_negative_int(val, field_name: str) -> None:
+    if _is_unset_config_val(val):
+        return
+    if isinstance(val, bool):
+        raise web.HTTPBadRequest(text=f"{field_name} 不能为布尔值")
+    if isinstance(val, int):
+        if val < 0:
+            raise web.HTTPBadRequest(text=f"{field_name} 不能为负数")
+        return
+    if isinstance(val, str):
+        stripped = val.strip()
+        if stripped.isascii() and stripped.isdigit():
+            return
+    raise web.HTTPBadRequest(text=f"{field_name} 必须为非负整数")
+
+
+def _validate_positive_int(val, field_name: str) -> None:
+    if _is_unset_config_val(val):
+        return
+    if isinstance(val, bool):
+        raise web.HTTPBadRequest(text=f"{field_name} 不能为布尔值")
+    if isinstance(val, int):
+        if val <= 0:
+            raise web.HTTPBadRequest(text=f"{field_name} 必须为正整数")
+        return
+    if isinstance(val, str):
+        stripped = val.strip()
+        if stripped.isascii() and stripped.isdigit() and int(stripped) > 0:
+            return
+    raise web.HTTPBadRequest(text=f"{field_name} 必须为正整数")
+
+
+def _validate_non_negative_number(val, field_name: str) -> None:
+    if _is_unset_config_val(val):
+        return
+    if isinstance(val, bool):
+        raise web.HTTPBadRequest(text=f"{field_name} 不能为布尔值")
+    num = None
+    if isinstance(val, (int, float)):
+        num = float(val)
+    elif isinstance(val, str):
+        stripped = val.strip()
+        if stripped:
+            try:
+                num = float(stripped)
+            except ValueError:
+                num = None
+    if num is None or not math.isfinite(num) or num < 0:
+        raise web.HTTPBadRequest(text=f"{field_name} 必须为非负数值")
+
+
+def _validate_segment_time(val, field_name: str = 'segment_time') -> None:
+    if _is_unset_config_val(val):
+        return
+    if isinstance(val, bool):
+        raise web.HTTPBadRequest(text=f"{field_name} 不能为布尔值")
+    if isinstance(val, int):
+        if val > 0:
+            return
+        raise web.HTTPBadRequest(text=f"{field_name} 必须大于 0")
+    if isinstance(val, str):
+        stripped = val.strip()
+        if stripped.isascii() and stripped.isdigit():
+            if int(stripped) > 0:
+                return
+            raise web.HTTPBadRequest(text=f"{field_name} 必须大于 0")
+        parts = stripped.split(':')
+        if len(parts) == 3 and all(p and p.isascii() and p.isdigit() for p in parts):
+            hours, minutes, seconds = int(parts[0]), int(parts[1]), int(parts[2])
+            if minutes < 60 and seconds < 60 and (hours * 3600 + minutes * 60 + seconds) > 0:
+                return
+    raise web.HTTPBadRequest(
+        text=f"{field_name} 格式无效，应为 HH:MM:SS（分/秒 00-59 且总时长 > 0）或正整数秒"
+    )
+
+
+def _validate_safe_filename_component(val, field_name: str = 'filename_prefix', *, allow_empty: bool = True) -> None:
+    if val is None or (isinstance(val, str) and val == ''):
+        if allow_empty:
+            return
+        raise web.HTTPBadRequest(text=f"{field_name} 不能为空")
+    if not isinstance(val, str):
+        raise web.HTTPBadRequest(text=f"{field_name} 必须为字符串")
+    if not val.strip():
+        raise web.HTTPBadRequest(text=f"{field_name} 不能为空白字符")
+    if _has_control_chars(val):
+        raise web.HTTPBadRequest(text=f"{field_name} 包含非法控制字符")
+    if '..' in val:
+        raise web.HTTPBadRequest(text=f"{field_name} 禁止包含 '..'")
+    if any(ch in _FORBIDDEN_FILENAME_CHARS for ch in val):
+        raise web.HTTPBadRequest(text=f"{field_name} 包含非法文件名或路径字符")
+
+
+def _validate_http_url(val) -> None:
+    if not isinstance(val, str) or not val.strip():
+        raise web.HTTPBadRequest(text="url 不能为空")
+    if _has_control_chars(val):
+        raise web.HTTPBadRequest(text="url 包含非法控制字符")
+    cleaned = val.strip()
+    if any(ch.isspace() for ch in cleaned):
+        raise web.HTTPBadRequest(text="url 不能包含空白字符")
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ('http', 'https') or not parsed.netloc or not parsed.hostname:
+        raise web.HTTPBadRequest(text="url 必须为合法的 http:// 或 https:// 地址")
+
+
+def _validate_override_fields(override) -> None:
+    if override is None:
+        return
+    if not isinstance(override, dict):
+        raise web.HTTPBadRequest(text="override 必须为 JSON 对象")
+    if 'file_size' in override:
+        _validate_non_negative_int(override['file_size'], 'override.file_size')
+    if 'segment_time' in override:
+        _validate_segment_time(override['segment_time'], 'override.segment_time')
+    if 'filename_prefix' in override:
+        _validate_safe_filename_component(
+            override['filename_prefix'], 'override.filename_prefix', allow_empty=True
+        )
+
+
+def _validate_configuration_payload(data: dict) -> None:
+    if 'file_size' in data:
+        _validate_non_negative_int(data['file_size'], 'file_size')
+    if 'segment_time' in data:
+        _validate_segment_time(data['segment_time'], 'segment_time')
+    for key in ('pool1_size', 'pool2_size'):
+        if key in data:
+            _validate_positive_int(data[key], key)
+    for key in ('event_loop_interval', 'delay', 'disk_stop_threshold_gb', 'disk_upload_threshold_gb'):
+        if key in data:
+            _validate_non_negative_number(data[key], key)
+    if 'filename_prefix' in data:
+        _validate_safe_filename_component(data['filename_prefix'], 'filename_prefix', allow_empty=True)
+
+
+def _validate_streamer_payload(data: dict) -> None:
+    remark = data.get('remark')
+    if not isinstance(remark, str) or not remark.strip():
+        raise web.HTTPBadRequest(text="备注不能为空")
+    _validate_safe_filename_component(remark, field_name='remark', allow_empty=False)
+    _validate_http_url(data.get('url'))
+    if 'filename_prefix' in data:
+        _validate_safe_filename_component(
+            data['filename_prefix'], field_name='filename_prefix', allow_empty=True
+        )
+    if 'override' in data:
+        _validate_override_fields(data['override'])
 
 
 def _validate_cookie_file_path(value) -> bool:
@@ -309,7 +460,7 @@ async def save_config(request):
 
 @routes.get('/')
 async def root_handler(request):
-    return web.HTTPFound('/index.html')
+    raise web.HTTPFound('/index.html')
 
 @routes.get('/api/login_by_cookie')
 async def cookie_login(request):
@@ -319,11 +470,11 @@ async def cookie_login(request):
             await asyncio.to_thread(stream_gears.login_by_cookies, 'cookies.json', None)
         except Exception:
             logger.exception("cookie_login failed (toml)")
-            return web.HTTPBadRequest(text="login failed")
+            raise web.HTTPBadRequest(text="login failed")
     else:
         cookie = (config.data.get('user') or {}).get('cookies') or {}
         if not cookie:
-            return web.HTTPBadRequest(text="login failed: missing cookies")
+            raise web.HTTPBadRequest(text="login failed: missing cookies")
         try:
             def _do_login():
                 with _bili_client() as bili:
@@ -332,7 +483,7 @@ async def cookie_login(request):
             await asyncio.to_thread(_do_login)
         except Exception:
             logger.exception("cookie_login failed")
-            return web.HTTPBadRequest(text="login failed")
+            raise web.HTTPBadRequest(text="login failed")
     return web.json_response({"status": 200})
 
 
@@ -375,7 +526,7 @@ async def qrcode_get(request):
         r = json.loads(raw)
     except Exception:
         logger.exception("get qrcode error")
-        return web.HTTPBadRequest(text="get qrcode failed")
+        raise web.HTTPBadRequest(text="get qrcode failed")
     return web.json_response(r)
 
 
@@ -531,13 +682,13 @@ async def qrcode_login(request):
         raise
     except Exception:
         logger.exception('login_by_qrcode')
-        return web.HTTPBadRequest(text="login failed")
+        raise web.HTTPBadRequest(text="login failed")
 
 @routes.get('/api/check_tag')
 async def tag_check(request):
     tag = request.rel_url.query.get('tag', '').strip()
     if not tag:
-        return web.HTTPBadRequest(text="缺少 tag 参数")
+        raise web.HTTPBadRequest(text="缺少 tag 参数")
 
     def _do_check_tag():
         with _bili_client() as bili:
@@ -547,13 +698,13 @@ async def tag_check(request):
         passed = await asyncio.to_thread(_do_check_tag)
     except requests.Timeout:
         logger.warning('check_tag timeout for tag=%s', tag)
-        return web.HTTPGatewayTimeout(text="tag check timeout")
+        raise web.HTTPGatewayTimeout(text="tag check timeout")
     except Exception as e:
         logger.warning('check_tag error for tag=%s: %s', tag, e)
-        return web.HTTPBadGateway(text="tag check failed")
+        raise web.HTTPBadGateway(text="tag check failed")
     if passed:
         return web.json_response({"status": 200})
-    return web.HTTPBadRequest(text="标签违禁")
+    raise web.HTTPBadRequest(text="标签违禁")
 
 
 @routes.get('/v1/videos')
@@ -626,18 +777,19 @@ async def add_lives(request):
     try:
         json_data = await request.json()
     except Exception:
-        return web.HTTPBadRequest(text="Invalid JSON body")
-    if not isinstance(json_data, dict) or not isinstance(json_data.get('remark'), str) or not json_data['remark'].strip():
-        return web.HTTPBadRequest(text="备注不能为空")
+        raise web.HTTPBadRequest(text="Invalid JSON body")
+    if not isinstance(json_data, dict):
+        raise web.HTTPBadRequest(text="Invalid request body")
+    _validate_streamer_payload(json_data)
     similar_remark = check_similar_remark(json_data)
     if similar_remark:
-        return web.HTTPBadRequest(text=f"{json_data['remark']} 与现存备注 {similar_remark} 存在部分重复，禁止添加")
+        raise web.HTTPBadRequest(text=f"{json_data['remark']} 与现存备注 {similar_remark} 存在部分重复，禁止添加")
     uid = json_data.get('upload_id')
     with SessionLocal() as db:
         if uid:
             us = db.get(UploadStreamers, uid)
             if us is None:
-                return web.HTTPBadRequest(text=f"Upload streamer {uid} not found")
+                raise web.HTTPBadRequest(text=f"Upload streamer {uid} not found")
             to_save = LiveStreamers(**LiveStreamers.filter_parameters(json_data), upload_streamers_id=us.id)
         else:
             to_save = LiveStreamers(**LiveStreamers.filter_parameters(json_data))
@@ -647,74 +799,173 @@ async def add_lives(request):
         # db.flush(to_save)
         except Exception as e:
             logger.exception("Error handling request")
-            return web.HTTPBadRequest(text=str(e))
+            raise web.HTTPBadRequest(text=str(e))
         config.load_from_db(db)
         context['PluginInfo'].add(json_data['remark'], json_data['url'])
         return web.json_response(to_save.as_dict())
 
 
+_STREAM_AFFECTING_OVERRIDE_KEYS = frozenset({
+    'downloader',
+    'mesio_path',
+    'format',
+    'segment_time',
+    'file_size',
+    'opt_args',
+    'time_range',
+    'stream_read_timeout',
+    'stream_stall_timeout',
+    'proxy',
+    'user',
+    'bili_qn',
+    'bili_protocol',
+    'bili_cdn',
+    'bili_cdn_fallback',
+    'bili_liveapi',
+    'bili_fallback_api',
+    'bili_api_list',
+    'bili_anonymous_origin',
+    'bili_wait_transcode',
+    'bili_wait_transcode_timeout',
+    'bili_transcode_fallback_ffmpeg',
+    'bili_hls_transcode_timeout',
+    'bili_hls_timeout',
+    'bili_ov2cn',
+    'bili_force_source',
+    'bili_normalize_cn204',
+    'bili_replace_cn01',
+    'bili_transcode_recheck_segment_time',
+    'bili_transcode_recheck_max_segments',
+    'douyu_rate',
+    'douyu_cdn',
+    'douyu_disable_interactive_game',
+    'douyin_quality',
+    'douyin_protocol',
+    'douyin_double_screen',
+    'douyin_true_origin',
+    'huya_max_ratio',
+    'huya_cdn',
+    'huya_cdn_fallback',
+    'huya_protocol',
+    'huya_imgplus',
+    'huya_mobile_api',
+    'huya_use_wup',
+    'cc_protocol',
+    'twitch_disable_ads',
+    'youtube_prefer_vcodec',
+    'youtube_prefer_acodec',
+    'youtube_max_resolution',
+    'youtube_max_videosize',
+    'youtube_before_date',
+    'youtube_after_date',
+    'youtube_enable_download_live',
+    'youtube_enable_download_playback',
+})
+
+
+def _normalize_override_value(val):
+    if val == '' or val == [] or val == {}:
+        return None
+    return val
+
+
+def _should_stop_active_download_on_update(old_snapshot: dict, new_data: dict) -> bool:
+    if old_snapshot.get('url') != new_data.get('url'):
+        return True
+    if (old_snapshot.get('format') or None) != (new_data.get('format') or None):
+        return True
+    if (old_snapshot.get('opt_args') or None) != (new_data.get('opt_args') or None):
+        return True
+    if (old_snapshot.get('time_range') or None) != (new_data.get('time_range') or None):
+        return True
+    old_override = old_snapshot.get('override')
+    new_override = new_data.get('override')
+    old_ov = old_override if isinstance(old_override, dict) else {}
+    new_ov = new_override if isinstance(new_override, dict) else {}
+    for key in _STREAM_AFFECTING_OVERRIDE_KEYS:
+        if _normalize_override_value(old_ov.get(key)) != _normalize_override_value(new_ov.get(key)):
+            return True
+    return False
+
+
 @routes.put('/v1/streamers')
 async def lives(request):
     from biliup.app import context
+    from biliup.downloader import stop_active_download
     try:
         json_data = await request.json()
     except Exception:
-        return web.HTTPBadRequest(text="Invalid JSON body")
+        raise web.HTTPBadRequest(text="Invalid JSON body")
     if not isinstance(json_data, dict) or json_data.get('id') is None:
-        return web.HTTPBadRequest(text="Invalid request body")
-    if not isinstance(json_data.get('remark'), str) or not json_data['remark'].strip():
-        return web.HTTPBadRequest(text="备注不能为空")
-    # old = LiveStreamers.get_by_id(json_data['id'])
-    # if check_similar_remark(json_data):
-    #     return web.HTTPBadRequest(text=f"{json_data['remark']} 与现存备注存在部分重复，禁止修改")
+        raise web.HTTPBadRequest(text="Invalid request body")
+    _validate_streamer_payload(json_data)
     with SessionLocal() as db:
         old = db.get(LiveStreamers, json_data['id'])
         if old is None:
-            return web.HTTPNotFound(text="Streamer not found")
+            raise web.HTTPNotFound(text="Streamer not found")
         old_url = old.url
+        old_snapshot = {
+            'url': old.url,
+            'format': old.format,
+            'opt_args': copy.deepcopy(old.opt_args),
+            'time_range': old.time_range,
+            'override': copy.deepcopy(old.override),
+        }
         # 如果备注修改，才需要检查是否与现存备注存在部分重复（排除当前记录自身）
         if json_data['remark'] != old.remark:
             similar_remark = check_similar_remark(json_data, exclude_remark=old.remark)
             if similar_remark:
-                return web.HTTPBadRequest(text=f"{json_data['remark']} 与现存备注 {similar_remark} 存在部分重复，禁止修改")
+                raise web.HTTPBadRequest(text=f"{json_data['remark']} 与现存备注 {similar_remark} 存在部分重复，禁止修改")
         uid = json_data.get('upload_id')
         # semi-ui 不能直接为 ArrayField 设置空默认值
         # 当前端更新后，应移除这里的数据修改
         new_data = {key: json_data.get(key, None) for key in old.as_dict() if key != 'upload_streamers_id'}
+        should_stop = _should_stop_active_download_on_update(old_snapshot, new_data)
         try:
             if uid:
                 us = db.get(UploadStreamers, uid)
                 if us is None:
-                    return web.HTTPBadRequest(text=f"Upload streamer {uid} not found")
+                    raise web.HTTPBadRequest(text=f"Upload streamer {uid} not found")
                 db.execute(update(LiveStreamers), [{**new_data, "upload_streamers_id": us.id}])
                 db.commit()
             else:
                 db.execute(update(LiveStreamers), [{**new_data, "upload_streamers_id": None}])
                 db.commit()
+        except web.HTTPException:
+            raise
         except Exception as e:
-            return web.HTTPBadRequest(text=str(e))
+            raise web.HTTPBadRequest(text=str(e))
         config.load_from_db(db)
-        context['PluginInfo'].delete(old_url)
-        context['PluginInfo'].add(json_data['remark'], json_data['url'])
-        # return web.json_response(LiveStreamers.get_dict(id=json_data['id']))
-        return web.json_response(db.get(LiveStreamers, json_data['id']).as_dict())
+        result_dict = db.get(LiveStreamers, json_data['id']).as_dict()
+    plugin_info = context.get('PluginInfo')
+    if plugin_info is not None:
+        plugin_info.delete(old_url)
+    if should_stop:
+        await asyncio.to_thread(stop_active_download, old_url)
+    if plugin_info is not None:
+        plugin_info.add(json_data['remark'], json_data['url'])
+    return web.json_response(result_dict)
 
 
 @routes.delete('/v1/streamers/{id}')
 async def streamers(request):
     from biliup.app import context
+    from biliup.downloader import stop_active_download
     with SessionLocal() as db:
         org = db.get(LiveStreamers, request.match_info['id'])
         if org is None:
-            return web.HTTPNotFound(text="Streamer not found")
+            raise web.HTTPNotFound(text="Streamer not found")
         org_url = org.url
         db.delete(org)
         db.commit()
         try:
             config.load_from_db(db)
         finally:
-            context['PluginInfo'].delete(org_url)
-    return web.HTTPOk()
+            plugin_info = context.get('PluginInfo')
+            if plugin_info is not None:
+                plugin_info.delete(org_url)
+    await asyncio.to_thread(stop_active_download, org_url)
+    return web.Response(status=200)
 
 
 @routes.get('/v1/upload/streamers')
@@ -730,7 +981,7 @@ async def streamers_id(request):
     with SessionLocal() as db:
         us = db.get(UploadStreamers, _id)
         if us is None:
-            return web.HTTPNotFound(text="Upload streamer not found")
+            raise web.HTTPNotFound(text="Upload streamer not found")
         res = us.as_dict()
         return web.json_response(res)
 
@@ -740,11 +991,11 @@ async def streamers(request):
     with SessionLocal() as db:
         us = db.get(UploadStreamers, request.match_info['id'])
         if us is None:
-            return web.HTTPNotFound(text="Upload streamer not found")
+            raise web.HTTPNotFound(text="Upload streamer not found")
         db.delete(us)
         db.commit()
         config.load_from_db(db)
-    return web.HTTPOk()
+    return web.Response(status=200)
 
 
 @routes.post('/v1/upload/streamers')
@@ -755,7 +1006,7 @@ async def streamers_post(request):
         if record_id is not None:  # 前端未区分更新和新建, 暂时从后端区分
             existing = db.get(UploadStreamers, record_id)
             if existing is None:
-                return web.HTTPNotFound(text="Upload streamer not found")
+                raise web.HTTPNotFound(text="Upload streamer not found")
             filtered = UploadStreamers.filter_parameters(json_data)
             db.execute(update(UploadStreamers), [filtered])
             db.commit()
@@ -776,11 +1027,11 @@ async def streamers_put(request):
     json_data = await request.json()
     record_id = json_data.get("id")
     if record_id is None:
-        return web.HTTPBadRequest(text="Missing id")
+        raise web.HTTPBadRequest(text="Missing id")
     with SessionLocal() as db:
         existing = db.get(UploadStreamers, record_id)
         if existing is None:
-            return web.HTTPNotFound(text="Upload streamer not found")
+            raise web.HTTPNotFound(text="Upload streamer not found")
         filtered = UploadStreamers.filter_parameters(json_data)
         db.execute(update(UploadStreamers), [filtered])
         db.commit()
@@ -811,15 +1062,15 @@ async def users(request):
     try:
         json_data = await request.json()
     except Exception:
-        return web.HTTPBadRequest(text="Invalid JSON body")
+        raise web.HTTPBadRequest(text="Invalid JSON body")
     if not isinstance(json_data, dict):
-        return web.HTTPBadRequest(text="Invalid request body")
+        raise web.HTTPBadRequest(text="Invalid request body")
     platform = json_data.get('platform')
     if platform != 'bilibili-cookies':
-        return web.HTTPBadRequest(text="Invalid platform")
+        raise web.HTTPBadRequest(text="Invalid platform")
     value = json_data.get('value')
     if not _validate_cookie_file_path(value):
-        return web.HTTPBadRequest(text="Invalid cookie file path")
+        raise web.HTTPBadRequest(text="Invalid cookie file path")
     to_save = Configuration(key=platform, value=value)
     with SessionLocal() as db:
         db.add(to_save)
@@ -840,10 +1091,10 @@ async def users(request):
     with SessionLocal() as db:
         configuration = db.get(Configuration, request.match_info['id'])
         if configuration is None or configuration.key != 'bilibili-cookies':
-            return web.HTTPNotFound(text="User not found")
+            raise web.HTTPNotFound(text="User not found")
         db.delete(configuration)
         db.commit()
-    return web.HTTPOk()
+    return web.Response(status=200)
 
 
 @routes.get('/v1/configuration')
@@ -864,7 +1115,13 @@ async def users(request):
 @routes.put('/v1/configuration')
 async def users(request):
     global _pot_reconcile_rev
-    json_data = await request.json()
+    try:
+        json_data = await request.json()
+    except Exception:
+        raise web.HTTPBadRequest(text="Invalid JSON body")
+    if not isinstance(json_data, dict):
+        raise web.HTTPBadRequest(text="Invalid request body")
+    _validate_configuration_payload(json_data)
     with SessionLocal() as db:
         try:
             # record = Configuration.get(Configuration.key == 'config')
@@ -903,13 +1160,13 @@ async def m_upload(request):
     try:
         json_data = await request.json()
     except Exception:
-        return web.HTTPBadRequest(text="Invalid JSON body")
+        raise web.HTTPBadRequest(text="Invalid JSON body")
     if not isinstance(json_data, dict):
-        return web.HTTPBadRequest(text="Invalid request body")
+        raise web.HTTPBadRequest(text="Invalid request body")
     files = json_data.get('files')
     params = json_data.get('params')
     if not isinstance(files, list) or not files or not isinstance(params, dict):
-        return web.HTTPBadRequest(text="Missing files or params")
+        raise web.HTTPBadRequest(text="Missing files or params")
     upload_params = dict(params)
     if not upload_params.get('uploader'):
         upload_params['uploader'] = 'biliup-rs'
@@ -920,10 +1177,21 @@ async def m_upload(request):
 
 @routes.post('/v1/dump')
 async def dump_config(request):
-    json_data = await request.json()
+    try:
+        json_data = await request.json()
+    except Exception:
+        raise web.HTTPBadRequest(text="Invalid JSON body")
+    if not isinstance(json_data, dict) or 'path' not in json_data:
+        raise web.HTTPBadRequest(text="Missing required path parameter")
+    try:
+        safe_path, _ = resolve_safe_dump_path(json_data['path'])
+    except DumpPathError as exc:
+        if exc.status_code == 403:
+            raise web.HTTPForbidden(text=str(exc))
+        raise web.HTTPBadRequest(text=str(exc))
     with SessionLocal() as db:
         config.load_from_db(db)
-    file = config.dump(json_data['path'])
+    file = config.dump(safe_path)
     return web.json_response({'path': file})
 
 
@@ -956,15 +1224,51 @@ async def pre_archive(request):
                 select(Configuration).where(Configuration.key == 'bilibili-cookies')
             )
         ]
+    if not paths:
+        return web.json_response(
+            {
+                "status": 400,
+                "code": "NO_ACCOUNT",
+                "error": "尚未绑定 B 站投稿账号",
+                "data": {"typelist": []},
+            },
+            status=400,
+        )
+    cookie_invalid_or_expired = False
+    unexpected_error = False
     for path in paths:
         try:
             res = await asyncio.to_thread(_fetch_pre_archive, path)
             if isinstance(res, dict) and res.get('code') == 0:
                 return web.json_response(res)
+            cookie_invalid_or_expired = True
+            logger.warning('pre_archive returned non-zero code for %s: %s', path, res)
+        except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+            cookie_invalid_or_expired = True
+            logger.warning('pre_archive unusable cookie %s: %s', path, exc)
+            continue
         except Exception:
+            unexpected_error = True
             logger.exception('pre_archive')
             continue
-    return web.json_response({"status": 500, 'error': "无可用 cookie 文件"}, status=500)
+    if unexpected_error and not cookie_invalid_or_expired:
+        return web.json_response(
+            {
+                "status": 500,
+                "code": "ARCHIVE_PRE_FAILED",
+                "error": "获取分区信息失败",
+            },
+            status=500,
+        )
+    return web.json_response(
+        {
+            "status": 422,
+            "code": "INVALID_COOKIE",
+            "error": "已绑定的 B 站 Cookie 文件均已失效或不存在，请重新登录",
+            "data": {"typelist": []},
+        },
+        status=422,
+    )
 
 
 def _fetch_seasons(file: str):
@@ -1036,7 +1340,7 @@ async def myinfo(request):
 async def proxy(request):
     raw_url = request.query.get('url')
     if not raw_url:
-        return web.HTTPBadRequest(reason="Missing url parameter")
+        raise web.HTTPBadRequest(reason="Missing url parameter")
     url = raw_url
     parsed_url = urlparse(url)
 
@@ -1047,7 +1351,7 @@ async def proxy(request):
         or parsed_url.username
         or parsed_url.password
     ):
-        return web.HTTPForbidden(reason="Access to the requested domain or scheme is forbidden")
+        raise web.HTTPForbidden(reason="Access to the requested domain or scheme is forbidden")
 
     timeout = ClientTimeout(total=15)
     async with ClientSession(timeout=timeout) as session:
@@ -1057,7 +1361,7 @@ async def proxy(request):
                 if content_length is not None:
                     try:
                         if int(content_length) > MAX_PROXY_BODY_SIZE:
-                            return web.HTTPRequestEntityTooLarge(
+                            raise web.HTTPRequestEntityTooLarge(
                                 max_size=MAX_PROXY_BODY_SIZE,
                                 actual_size=int(content_length),
                             )
@@ -1068,7 +1372,7 @@ async def proxy(request):
                 async for chunk in response.content.iter_chunked(64 * 1024):
                     chunks.extend(chunk)
                     if len(chunks) > MAX_PROXY_BODY_SIZE:
-                        return web.HTTPRequestEntityTooLarge(
+                        raise web.HTTPRequestEntityTooLarge(
                             max_size=MAX_PROXY_BODY_SIZE,
                             actual_size=len(chunks),
                         )
@@ -1078,10 +1382,12 @@ async def proxy(request):
                 if content_type:
                     resp_headers['Content-Type'] = content_type
                 return web.Response(body=bytes(chunks), status=response.status, headers=resp_headers or None)
+        except web.HTTPException:
+            raise
         except asyncio.TimeoutError:
-            return web.HTTPGatewayTimeout(reason="Upstream request timed out")
+            raise web.HTTPGatewayTimeout(reason="Upstream request timed out")
         except Exception as e:
-            return web.HTTPBadRequest(reason=str(e))
+            raise web.HTTPBadRequest(reason=str(e))
 
 
 def read_last_n_lines(file_path, n=50):
@@ -1257,19 +1563,19 @@ async def get_static_token(request):
     filename = request.query.get('file', '')
     if not filename or '/' in filename or '\\' in filename or filename in ('.', '..') or '\x00' in filename:
         return web.json_response({"status": 400, 'error': "非法文件名"}, status=400)
-    if not request.app.get('password'):
+    if not request.app.get(APP_PASSWORD_KEY):
         return web.json_response({"token": None})
-    token = generate_static_token(request.app['static_token_secret'], filename)
+    token = generate_static_token(request.app[APP_STATIC_TOKEN_SECRET_KEY], filename)
     return web.json_response({"token": token})
 
 
 @routes.get('/ws/logs')
 async def websocket_logs(request):
-    app_password = request.app['password'] if 'password' in request.app else GLOBAL_PASSWORD
+    app_password = request.app[APP_PASSWORD_KEY] if APP_PASSWORD_KEY in request.app else GLOBAL_PASSWORD
     if app_password:
         auth_value = request.query.get('authorization') or request.headers.get('Authorization', '')
         if not auth_value or not check_access({'biliup': app_password}, auth_value):
-            return web.HTTPUnauthorized(reason="Unauthorized")
+            raise web.HTTPUnauthorized(reason="Unauthorized")
 
     ws = web.WebSocketResponse()
     try:
@@ -1278,150 +1584,170 @@ async def websocket_logs(request):
         logger.warning(e)
         return ws
 
-    # 获取请求参数，默认为 ds_update.log
+    ws_logs = request.app.get(WS_LOGS_KEY)
+    if ws_logs is not None:
+        ws_logs.add(ws)
+
     file_param = request.query.get('file', 'ds_update.log')
-
-    # 安全检查：限制只能查看特定的日志文件
-    allowed_files = ['ds_update.log', 'download.log', 'mesio.log', 'upload.log']
-    if file_param not in allowed_files:
-        await ws.send_str(f"不允许访问请求的文件: {file_param}")
-        await ws.close()
-        return ws
-
-    log_file = file_param
-
-    # 发送初始内容（最后50行完整日志）；文件尚未生成时保持连接等待写入
-    file_exists = False
-    file_size = 0
-    last_observed_size = 0
-    file_id = (0, 0)
     try:
-        last_lines, file_size, last_observed_size, file_id = _read_last_n_complete_lines(log_file, 50)
-        file_exists = True
-        for line in last_lines:
-            await ws.send_str(line)
-    except FileNotFoundError:
-        await ws.send_str(f"日志文件 {log_file} 尚未生成，正在等待写入...")
-    except Exception as e:
-        await ws.send_str(f"读取日志文件错误: {str(e)}")
-        logger.exception(f"读取日志文件错误: {str(e)}")
-        await ws.close()
-        return ws
+        # 安全检查：限制只能查看特定的日志文件
+        allowed_files = ['ds_update.log', 'download.log', 'mesio.log', 'upload.log']
+        if file_param not in allowed_files:
+            await ws.send_str(f"不允许访问请求的文件: {file_param}")
+            await ws.close()
+            return ws
 
-    # 监控文件变化并发送新内容
-    try:
-        while True:
-            poll_deadline = time.monotonic() + 0.5
-            should_exit = False
-            while True:
-                remaining = poll_deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                try:
-                    # 使用带超时的接收消息，可以检测客户端是否发送关闭请求
-                    msg = await asyncio.wait_for(ws.receive(), timeout=remaining)
+        log_file = file_param
 
-                    # 如果客户端发送关闭请求，正常响应并退出循环
-                    if msg.type in (web.WSMsgType.CLOSE, web.WSMsgType.CLOSING, web.WSMsgType.CLOSED):
-                        if not ws.closed:
-                            await ws.close()
-                        should_exit = True
+        # 发送初始内容（最后50行完整日志）；文件尚未生成时保持连接等待写入
+        file_exists = False
+        file_size = 0
+        last_observed_size = 0
+        file_id = (0, 0)
+        try:
+            last_lines, file_size, last_observed_size, file_id = _read_last_n_complete_lines(log_file, 50)
+            file_exists = True
+            for line in last_lines:
+                if ws.closed:
+                    return ws
+                await ws.send_str(line)
+        except FileNotFoundError:
+            if not ws.closed:
+                await ws.send_str(f"日志文件 {log_file} 尚未生成，正在等待写入...")
+        except Exception as e:
+            if not ws.closed:
+                await ws.send_str(f"读取日志文件错误: {str(e)}")
+            logger.exception(f"读取日志文件错误: {str(e)}")
+            await ws.close()
+            return ws
+
+        # 监控文件变化并发送新内容
+        try:
+            while not ws.closed:
+                poll_deadline = time.monotonic() + 0.5
+                should_exit = False
+                while not ws.closed:
+                    remaining = poll_deadline - time.monotonic()
+                    if remaining <= 0:
                         break
-                    elif msg.type == web.WSMsgType.ERROR:
-                        logger.error(f"WebSocket连接错误: {ws.exception()}")
-                        should_exit = True
+                    try:
+                        # 使用带超时的接收消息，可以检测客户端是否发送关闭请求
+                        msg = await asyncio.wait_for(ws.receive(), timeout=remaining)
+
+                        # 如果客户端发送关闭请求，正常响应并退出循环
+                        if msg.type in (web.WSMsgType.CLOSE, web.WSMsgType.CLOSING, web.WSMsgType.CLOSED):
+                            if not ws.closed:
+                                await ws.close()
+                            should_exit = True
+                            break
+                        elif msg.type == web.WSMsgType.ERROR:
+                            logger.error(f"WebSocket连接错误: {ws.exception()}")
+                            should_exit = True
+                            break
+                    except asyncio.TimeoutError:
+                        # 超时只是表示客户端没有发送消息，不是错误
                         break
-                except asyncio.TimeoutError:
-                    # 超时只是表示客户端没有发送消息，不是错误
+
+                # 检查连接是否关闭
+                if should_exit or ws.closed:
+                    logger.debug("WebSocket连接已关闭")
                     break
 
-            # 检查连接是否关闭
-            if should_exit or ws.closed:
-                logger.debug("WebSocket连接已关闭")
-                break
-
-            # 检查文件是否存在并获取元信息（轮转瞬间或尚未创建时保持连接继续等待）
-            try:
-                st = os.stat(log_file)
-            except FileNotFoundError:
-                if file_exists:
-                    file_exists = False
-                    file_size = 0
-                    last_observed_size = 0
-                    file_id = (0, 0)
-                continue
-
-            if not file_exists:
+                # 检查文件是否存在并获取元信息（轮转瞬间或尚未创建时保持连接继续等待）
                 try:
-                    last_lines, file_size, last_observed_size, file_id = _read_last_n_complete_lines(log_file, 50)
+                    st = os.stat(log_file)
                 except FileNotFoundError:
+                    if file_exists:
+                        file_exists = False
+                        file_size = 0
+                        last_observed_size = 0
+                        file_id = (0, 0)
                     continue
-                file_exists = True
-                for line in last_lines:
-                    await ws.send_str(line)
-                continue
 
-            current_size = st.st_size
-            current_id = (st.st_dev, st.st_ino)
-            file_replaced = file_id[1] != 0 and current_id != file_id
+                if not file_exists:
+                    try:
+                        last_lines, file_size, last_observed_size, file_id = _read_last_n_complete_lines(log_file, 50)
+                    except FileNotFoundError:
+                        continue
+                    file_exists = True
+                    for line in last_lines:
+                        if ws.closed:
+                            break
+                        await ws.send_str(line)
+                    continue
 
-            # 如果文件被截断或发生轮转替换，重新读取最后50行完整日志
-            if file_replaced or current_size < last_observed_size or current_size < file_size:
-                await ws.send_str("日志文件被截断，重新加载...")
+                current_size = st.st_size
+                current_id = (st.st_dev, st.st_ino)
+                file_replaced = file_id[1] != 0 and current_id != file_id
+
+                # 如果文件被截断或发生轮转替换，重新读取最后50行完整日志
+                if file_replaced or current_size < last_observed_size or current_size < file_size:
+                    if ws.closed:
+                        break
+                    await ws.send_str("日志文件被截断，重新加载...")
+                    try:
+                        last_lines, file_size, last_observed_size, file_id = _read_last_n_complete_lines(log_file, 50)
+                    except FileNotFoundError:
+                        file_exists = False
+                        file_size = 0
+                        last_observed_size = 0
+                        file_id = (0, 0)
+                        continue
+                    for line in last_lines:
+                        if ws.closed:
+                            break
+                        await ws.send_str(line)
+                    continue
+
+                last_observed_size = current_size
+
+                # 如果文件增长，按二进制逐块增量读取到最后一个换行符边界，避免多字节 UTF-8 半截写入报错
+                if current_size > file_size:
+                    lines_to_send = []
+                    try:
+                        with open(log_file, 'rb') as f:
+                            f.seek(file_size)
+                            raw_data = f.read(WS_LOG_MAX_CHUNK_BYTES)
+                            last_newline = raw_data.rfind(b'\n')
+                            if last_newline != -1:
+                                consume_len = last_newline + 1
+                                f.seek(file_size + consume_len)
+                                file_size = f.tell()
+                                complete_bytes = raw_data[:consume_len]
+                                lines_to_send = complete_bytes.decode('utf-8', errors='replace').splitlines()
+                            elif len(raw_data) >= WS_LOG_MAX_CHUNK_BYTES:
+                                safe_len = _utf8_safe_prefix_len(raw_data)
+                                if safe_len == 0:
+                                    safe_len = len(raw_data)
+                                f.seek(file_size + safe_len)
+                                file_size = f.tell()
+                                lines_to_send = [raw_data[:safe_len].decode('utf-8', errors='replace')]
+                    except FileNotFoundError:
+                        file_exists = False
+                        file_size = 0
+                        last_observed_size = 0
+                        file_id = (0, 0)
+                        continue
+                    for line in lines_to_send:
+                        if ws.closed:
+                            break
+                        await ws.send_str(line)
+        except Exception as e:
+            if not ws.closed:
+                logger.exception(f"websocket_logs错误: {str(e)}")
                 try:
-                    last_lines, file_size, last_observed_size, file_id = _read_last_n_complete_lines(log_file, 50)
-                except FileNotFoundError:
-                    file_exists = False
-                    file_size = 0
-                    last_observed_size = 0
-                    file_id = (0, 0)
-                    continue
-                for line in last_lines:
-                    await ws.send_str(line)
-                continue
-
-            last_observed_size = current_size
-
-            # 如果文件增长，按二进制逐块增量读取到最后一个换行符边界，避免多字节 UTF-8 半截写入报错
-            if current_size > file_size:
-                lines_to_send = []
-                try:
-                    with open(log_file, 'rb') as f:
-                        f.seek(file_size)
-                        raw_data = f.read(WS_LOG_MAX_CHUNK_BYTES)
-                        last_newline = raw_data.rfind(b'\n')
-                        if last_newline != -1:
-                            consume_len = last_newline + 1
-                            f.seek(file_size + consume_len)
-                            file_size = f.tell()
-                            complete_bytes = raw_data[:consume_len]
-                            lines_to_send = complete_bytes.decode('utf-8', errors='replace').splitlines()
-                        elif len(raw_data) >= WS_LOG_MAX_CHUNK_BYTES:
-                            safe_len = _utf8_safe_prefix_len(raw_data)
-                            if safe_len == 0:
-                                safe_len = len(raw_data)
-                            f.seek(file_size + safe_len)
-                            file_size = f.tell()
-                            lines_to_send = [raw_data[:safe_len].decode('utf-8', errors='replace')]
-                except FileNotFoundError:
-                    file_exists = False
-                    file_size = 0
-                    last_observed_size = 0
-                    file_id = (0, 0)
-                    continue
-                for line in lines_to_send:
-                    await ws.send_str(line)
-    except Exception as e:
-        logger.exception(f"websocket_logs错误: {str(e)}")
-        if not ws.closed:
-            try:
-                await ws.send_str(f"监控日志文件错误: {str(e)}")
-            except Exception:
-                pass
+                    await ws.send_str(f"监控日志文件错误: {str(e)}")
+                except Exception:
+                    pass
     finally:
+        if ws_logs is not None:
+            ws_logs.discard(ws)
         # 确保在所有情况下连接都被正确关闭
         if not ws.closed:
-            await ws.close()
+            try:
+                await ws.close()
+            except Exception:
+                pass
         logger.debug(f"WebSocket日志会话结束: {file_param}")
 
     return ws
@@ -1458,8 +1784,9 @@ def create_app(password=None, static_dir=None):
             res.append(web.static('/', public_dir))
             app.add_routes(res)
 
-    app['password'] = password or None
-    app['static_token_secret'] = secrets.token_bytes(32)
+    app[APP_PASSWORD_KEY] = password or None
+    app[APP_STATIC_TOKEN_SECRET_KEY] = secrets.token_bytes(32)
+    app[WS_LOGS_KEY] = set()
     if password:
         # 保护API及静态文件下载路径，不保护前端页面路由；/static/ 允许凭单文件短时签名 ?token= 访问
         app.middlewares.append(
@@ -1484,6 +1811,26 @@ def create_app(password=None, static_dir=None):
 
     setup_middlewares(app)
 
+    async def _on_shutdown_ws_logs(_app):
+        ws_set = list(_app.get(WS_LOGS_KEY, ()))
+        if not ws_set:
+            return
+
+        async def _close_one(ws_conn):
+            if ws_conn.closed:
+                return
+            try:
+                await asyncio.wait_for(
+                    ws_conn.close(code=WSCloseCode.GOING_AWAY, message=b'Server shutdown'),
+                    timeout=1.0,
+                )
+            except Exception as exc:
+                logger.debug('停机关闭 WebSocket 日志连接结束: %s', exc)
+
+        await asyncio.gather(*(_close_one(ws_conn) for ws_conn in ws_set), return_exceptions=True)
+
+    app.on_shutdown.append(_on_shutdown_ws_logs)
+
     async def _on_cleanup(_app):
         _shutdown_qr_pool()
         yt_tools = sys.modules.get('biliup.common.youtube_tools')
@@ -1500,9 +1847,9 @@ async def service(args):
     app = create_app(password=password, static_dir=getattr(args, 'static_dir', None))
 
     if args.no_access_log:
-        runner = web.AppRunner(app, access_log=None)
+        runner = web.AppRunner(app, access_log=None, shutdown_timeout=5.0)
     else:
-        runner = web.AppRunner(app)
+        runner = web.AppRunner(app, shutdown_timeout=5.0)
     await runner.setup()
     try:
         site = web.TCPSite(runner, host=args.host, port=args.port)
@@ -1525,12 +1872,17 @@ async def handle_500(request):
     return web.json_response({"status": 500, 'error': "Error handling request"}, status=500)
 
 
+_API_404_PASSTHROUGH_PREFIXES = ('/v1/', '/api/', '/bili/', '/ws/')
+
+
 def create_error_middleware(overrides):
     @web.middleware
     async def error_middleware(request, handler):
         try:
             return await handler(request)
         except web.HTTPException as ex:
+            if ex.status == 404 and request.path.startswith(_API_404_PASSTHROUGH_PREFIXES):
+                raise
             override = overrides.get(ex.status)
             if override:
                 return await override(request)
@@ -1553,7 +1905,7 @@ def setup_middlewares(app):
             if filename:
                 _, extension = os.path.splitext(filename)
                 if extension.lower() not in allowed_extensions:
-                    return web.HTTPForbidden(reason="File type not allowed")
+                    raise web.HTTPForbidden(reason="File type not allowed")
         return await handler(request)
 
     error_middleware = create_error_middleware({

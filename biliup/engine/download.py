@@ -25,7 +25,7 @@ from requests.utils import DEFAULT_ACCEPT_ENCODING, parse_header_links
 import httpx
 from httpx import HTTPStatusError
 
-from biliup.common.tools import NamedLock, get_file_birth_timestamp
+from biliup.common.tools import NamedLock, get_file_birth_timestamp, _build_pdeathsig_preexec_fn
 from biliup.common.util import client, loop, check_timerange
 from biliup.database.db import add_stream_info, SessionLocal, get_stream_info, update_cover_path, update_room_title, update_file_list
 from biliup.plugins import random_user_agent
@@ -49,6 +49,292 @@ _ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]')
 _MESIO_LOG_FILE = 'mesio.log'
 _MESIO_LOG_MAX_BYTES = 20 * 1024 * 1024
 _MESIO_LOG_LOCK = threading.Lock()
+
+# 最小有效媒体体积阈值（字节），低于此值且非正常退出/磁盘满时视为无效残片并直接清理
+MIN_VALID_MEDIA_BYTES = 1024
+# 触发磁盘写满保护后的全局冷却时长（秒），防止外层检播器几秒后立即重录顶死磁盘
+DISK_FULL_COOLDOWN_SECONDS = 120.0
+# Linux / POSIX 单文件名硬上限 255 字节；主体保留后缀余量上限 200 字节
+MAX_FILENAME_BYTES = 255
+MAX_FILENAME_BODY_BYTES = 200
+
+_DISK_FULL_ERRNOS = frozenset(
+    err for err in (getattr(errno, 'ENOSPC', None), getattr(errno, 'EFBIG', None)) if err is not None
+)
+_DISK_FULL_KEYWORDS = (
+    'no space left on device',
+    'file too large',
+    'enospc',
+    'efbig',
+    'there is not enough space on the disk',
+    'disk full',
+)
+_disk_full_lock = threading.Lock()
+_disk_full_cooldown_until = 0.0
+_disk_full_last_log_ts = 0.0
+
+_CONTROL_CHARS_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f\u2028\u2029]+")
+_INVALID_FILENAME_CHARS_RE = re.compile(r"(?u)[^-\w.%{}\[\]【】「」（）・°、。+ ]")
+_MULTI_SPACES_RE = re.compile(r" {2,}")
+_TRAILING_DATETIME_RE = re.compile(
+    r"((?:19|20)\d{2})[-._](\d{2})[-._](\d{2})[T _-](\d{2})[._:-](\d{2})[._:-](\d{2})"
+)
+_STRFTIME_DATETIME_RE = re.compile(
+    r"%Y[-._]%m[-._]%d[T _-]%H[._:-]%M[._:-]%S|%Y[-._]%m[-._]%d|%Y"
+)
+_MISSING = object()
+
+
+def clear_disk_full_cooldown() -> None:
+    """清理磁盘写满保护冷却状态（主要供测试隔离使用）。"""
+    global _disk_full_cooldown_until, _disk_full_last_log_ts
+    with _disk_full_lock:
+        _disk_full_cooldown_until = 0.0
+        _disk_full_last_log_ts = 0.0
+
+
+def _trigger_disk_full_cooldown() -> float:
+    """写入磁盘写满全局冷却截止时间，避免外层轮询立刻再次开录。"""
+    global _disk_full_cooldown_until
+    raw_cd = config.get('disk_full_cooldown_seconds', DISK_FULL_COOLDOWN_SECONDS)
+    try:
+        cooldown_sec = DISK_FULL_COOLDOWN_SECONDS if raw_cd in (None, '') else max(0.0, float(raw_cd))
+    except (ValueError, TypeError):
+        cooldown_sec = DISK_FULL_COOLDOWN_SECONDS
+    now = time.monotonic()
+    deadline = now + cooldown_sec
+    with _disk_full_lock:
+        if deadline > _disk_full_cooldown_until:
+            _disk_full_cooldown_until = deadline
+        return _disk_full_cooldown_until
+
+
+def _get_disk_full_cooldown_remaining() -> float:
+    with _disk_full_lock:
+        remaining = _disk_full_cooldown_until - time.monotonic()
+    return remaining if remaining > 0 else 0.0
+
+
+def _is_disk_full_error(err_or_msg) -> bool:
+    """统一识别日志文本与 OSError 中的磁盘写满 / 文件大小超限错误。"""
+    if err_or_msg is None:
+        return False
+    if isinstance(err_or_msg, BaseException):
+        seen = set()
+        stack = [err_or_msg]
+        while stack:
+            cur = stack.pop()
+            if id(cur) in seen:
+                continue
+            seen.add(id(cur))
+            if isinstance(cur, OSError):
+                if cur.errno in _DISK_FULL_ERRNOS:
+                    return True
+                if os.name == 'nt' and getattr(cur, 'winerror', None) == 112:
+                    return True
+            msg = str(cur).lower()
+            if any(kw in msg for kw in _DISK_FULL_KEYWORDS):
+                return True
+            if cur.__cause__ is not None:
+                stack.append(cur.__cause__)
+            if cur.__context__ is not None:
+                stack.append(cur.__context__)
+        return False
+    text = str(err_or_msg).lower()
+    return any(kw in text for kw in _DISK_FULL_KEYWORDS)
+
+
+def _sanitize_filename_chars(text: str, strip_edges: bool = True) -> str:
+    s = _CONTROL_CHARS_RE.sub(" ", str(text))
+    s = _INVALID_FILENAME_CHARS_RE.sub("", s)
+    s = _MULTI_SPACES_RE.sub(" ", s)
+    if strip_edges:
+        s = s.strip().rstrip(".").strip()
+    return s
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int, preserve_percent_pairs: bool = False) -> str:
+    """按 UTF-8 字节上限安全截断字符串，绝不在多字节字符中间切断；模板模式下避免残余孤立 %。"""
+    if max_bytes <= 0 or not text:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    truncated = encoded[:max_bytes].decode("utf-8", errors="ignore")
+    if preserve_percent_pairs and truncated:
+        trailing_percents = len(truncated) - len(truncated.rstrip("%"))
+        if trailing_percents % 2 == 1:
+            truncated = truncated[:-1]
+    return truncated
+
+
+def _find_last_timestamp_span(text: str, include_strftime: bool = False) -> Optional[Tuple[int, int]]:
+    matches = list(_TRAILING_DATETIME_RE.finditer(text))
+    if matches:
+        last = matches[-1]
+        return last.start(), last.end()
+    if include_strftime:
+        for m in reversed(list(_STRFTIME_DATETIME_RE.finditer(text))):
+            prefix = text[:m.start()]
+            preceding_percents = len(prefix) - len(prefix.rstrip("%"))
+            if preceding_percents % 2 == 0:
+                return m.start(), m.end()
+    return None
+
+
+def _truncate_preserving_timestamp_and_tail(
+    body: str,
+    max_bytes: int,
+    tail: str = "",
+    preserve_percent_pairs: bool = False,
+) -> str:
+    """在控制总 UTF-8 字节不超限的前提下，优先保留尾部时间戳与去重后缀。"""
+    tail_bytes = len(tail.encode("utf-8"))
+    budget = max(0, max_bytes - tail_bytes)
+    if len(body.encode("utf-8")) <= budget:
+        return f"{body}{tail}"
+    if budget == 0:
+        return _truncate_utf8_bytes(tail, max_bytes, preserve_percent_pairs=False)
+
+    span = _find_last_timestamp_span(body, include_strftime=preserve_percent_pairs)
+    if span is not None:
+        start, end = span
+        prefix = body[:start]
+        ts_str = body[start:end]
+        after_ts = body[end:]
+        ts_bytes = len(ts_str.encode("utf-8"))
+        after_bytes = len(after_ts.encode("utf-8"))
+        if ts_bytes <= budget:
+            if ts_bytes + after_bytes <= budget:
+                kept_prefix = _truncate_utf8_bytes(
+                    prefix,
+                    budget - ts_bytes - after_bytes,
+                    preserve_percent_pairs=preserve_percent_pairs,
+                )
+                result_body = f"{kept_prefix}{ts_str}{after_ts}"
+            else:
+                prefix_bytes = len(prefix.encode("utf-8"))
+                if prefix_bytes <= budget - ts_bytes:
+                    kept_after = _truncate_utf8_bytes(
+                        after_ts,
+                        budget - ts_bytes - prefix_bytes,
+                        preserve_percent_pairs=preserve_percent_pairs,
+                    )
+                    result_body = f"{prefix}{ts_str}{kept_after}"
+                else:
+                    kept_prefix = _truncate_utf8_bytes(
+                        prefix,
+                        budget - ts_bytes,
+                        preserve_percent_pairs=preserve_percent_pairs,
+                    )
+                    result_body = f"{kept_prefix}{ts_str}"
+            if not preserve_percent_pairs:
+                result_body = result_body.strip().rstrip(".").strip()
+            return f"{result_body}{tail}"
+
+    truncated = _truncate_utf8_bytes(body, budget, preserve_percent_pairs=preserve_percent_pairs)
+    if not preserve_percent_pairs:
+        truncated = truncated.strip().rstrip(".").strip()
+    return f"{truncated}{tail}"
+
+
+def _estimate_strftime_rendered(tmpl: str) -> str:
+    """在不调用 time.strftime 的前提下估算模板展开长度，兼容仅测试/自定义 strftime 桩与精确字节预算。"""
+    def _repl(match):
+        token = match.group(0)
+        if token == '%%':
+            return '%'
+        if token == '%Y':
+            return '2026'
+        if token in ('%m', '%d', '%H', '%M', '%S', '%y', '%I', '%U', '%W'):
+            return '00'
+        if token == '%j':
+            return '366'
+        if token in ('%B', '%A'):
+            return 'Wednesday'
+        if token in ('%b', '%a'):
+            return 'Wed'
+        if token == '%p':
+            return 'AM'
+        if token == '%F':
+            return '2026-01-01'
+        if token == '%T':
+            return '00:00:00'
+        return token + '00'
+
+    return re.sub(r'%%|%[A-Za-z]', _repl, tmpl)
+
+
+def _safe_strftime_value(tmpl: str, tm: time.struct_time) -> str:
+    return time.strftime(tmpl.encode("unicode-escape").decode(), tm).encode().decode("unicode-escape")
+
+
+def _fit_title_to_byte_budget(clean_title: str, budget_rendered: int, budget_template: int) -> str:
+    if budget_rendered <= 0 or budget_template <= 0 or not clean_title:
+        return ""
+    if (
+        len(clean_title.encode("utf-8")) <= budget_rendered
+        and len(clean_title.replace("%", "%%").encode("utf-8")) <= budget_template
+    ):
+        return clean_title
+    candidate = _truncate_utf8_bytes(clean_title, budget_rendered)
+    while candidate and len(candidate.replace("%", "%%").encode("utf-8")) > budget_template:
+        candidate = candidate[:-1]
+    return candidate.strip().rstrip(".").strip()
+
+# 模块级活跃下载会话注册表（严禁放入 event_manager.context 或 config，避免 /v1/status JSON 序列化异常）
+_active_downloads_lock = threading.Lock()
+_active_downloads: Dict[str, 'DownloadBase'] = {}
+
+
+def register_active_download(url: str, instance: 'DownloadBase') -> None:
+    if not url or instance is None:
+        return
+    with _active_downloads_lock:
+        _active_downloads[url] = instance
+
+
+def unregister_active_download(url: str, instance: 'DownloadBase') -> None:
+    if not url:
+        return
+    with _active_downloads_lock:
+        if _active_downloads.get(url) is instance:
+            _active_downloads.pop(url, None)
+
+
+def stop_active_download(url: str, timeout: float = 5.0) -> bool:
+    if not url:
+        return False
+    with _active_downloads_lock:
+        instance = _active_downloads.get(url)
+    if instance is None:
+        return False
+    instance.request_stop(timeout=timeout)
+    return True
+
+
+def stop_all_active_downloads(timeout: float = 5.0) -> int:
+    with _active_downloads_lock:
+        instances = list(_active_downloads.values())
+    if not instances:
+        return 0
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    pending_entries = []
+    for inst in instances:
+        try:
+            if hasattr(inst, '_begin_stop') and hasattr(inst, '_finish_stop'):
+                pending_entries.append((inst, inst._begin_stop()))
+            else:
+                remaining = max(0.0, deadline - time.monotonic())
+                inst.request_stop(timeout=remaining)
+        except Exception:
+            logger.debug(f"停止活跃下载会话失败: {getattr(inst, 'url', inst)}", exc_info=True)
+    for inst, procs in pending_entries:
+        try:
+            inst._finish_stop(procs, deadline)
+        except Exception:
+            logger.debug(f"等待活跃下载子进程退出失败: {getattr(inst, 'url', inst)}", exc_info=True)
+    return len(instances)
 
 
 def _write_mesio_log(plugin_msg: str, line: str, log_path: str = _MESIO_LOG_FILE) -> None:
@@ -128,7 +414,18 @@ if hasattr(errno, 'ENOTSUP'):
 
 def _format_media_target(base_name: str, ext: str, target_dir: str, idx: int) -> str:
     use_cwd = not target_dir or target_dir == '.'
-    candidate = f'{base_name}{ext}' if idx == 0 else f'{base_name}_p{idx:03d}{ext}'
+    dedup = '' if idx == 0 else f'_p{idx:03d}'
+    norm_ext = ext if (not ext or ext.startswith('.')) else f'.{ext}'
+    reserve_tail = len(dedup.encode('utf-8')) + len(norm_ext.encode('utf-8'))
+    max_body = min(MAX_FILENAME_BODY_BYTES, max(1, MAX_FILENAME_BYTES - reserve_tail))
+    safe_base = base_name
+    if len(safe_base.encode('utf-8')) > max_body:
+        safe_base = _truncate_preserving_timestamp_and_tail(safe_base, max_body).strip().rstrip('.').strip() or 'media'
+    candidate = f'{safe_base}{dedup}{norm_ext}'
+    if len(candidate.encode('utf-8')) > MAX_FILENAME_BYTES:
+        max_body2 = max(1, MAX_FILENAME_BYTES - reserve_tail)
+        safe_base = _truncate_preserving_timestamp_and_tail(safe_base, max_body2).strip().rstrip('.').strip() or 'media'
+        candidate = f'{safe_base}{dedup}{norm_ext}'
     return candidate if use_cwd else os.path.join(target_dir, candidate)
 
 
@@ -423,6 +720,30 @@ def _get_low_disk_soft_info(plugin_msg: str) -> Optional[tuple]:
 
 
 class DownloadBase(ABC):
+    _lifecycle_init_lock = threading.Lock()
+
+    def _ensure_lifecycle_state(self) -> None:
+        d = self.__dict__
+        if '_stop_event' in d and '_proc_lock' in d and '_active_procs' in d and '_disk_full_triggered' in d:
+            return
+        with DownloadBase._lifecycle_init_lock:
+            d.setdefault('_stop_event', threading.Event())
+            d.setdefault('_proc_lock', threading.Lock())
+            d.setdefault('_active_procs', {})
+            d.setdefault('_disk_full_triggered', False)
+
+    @property
+    def _stop_event(self) -> threading.Event:
+        ev = self.__dict__.get('_stop_event')
+        if ev is not None:
+            return ev
+        self._ensure_lifecycle_state()
+        return self.__dict__['_stop_event']
+
+    @_stop_event.setter
+    def _stop_event(self, value: threading.Event) -> None:
+        self.__dict__['_stop_event'] = value
+
     def __init__(self, fname, url, suffix=None, opt_args=None):
         self.room_title = None
         if opt_args is None:
@@ -465,6 +786,11 @@ class DownloadBase(ABC):
         self.time_range = config.get('time_range')
         self.excluded_keywords = config.get('excluded_keywords')
         self.file_size = config.get('file_size')
+        self._init_stream_read_timeout = config.get('stream_read_timeout')
+        self.stream_read_timeout = self._init_stream_read_timeout
+        self._init_stream_stall_timeout = config.get('stream_stall_timeout', 60)
+        self.stream_stall_timeout = self._init_stream_stall_timeout
+        self._disk_full_triggered = False
 
         # 是否是下载模式 跳过下播检测
         self.is_download = False
@@ -478,8 +804,166 @@ class DownloadBase(ABC):
         # 弹幕客户端
         self.danmaku: Optional[IDanmakuClient] = None
 
+        self._stop_event = threading.Event()
+        self._proc_lock = threading.Lock()
+        self._active_procs: Dict[int, tuple] = {}
+
         self.platform = self.__class__.__name__
         self.plugin_msg = f"[{self.platform}]{self.fname} - {self.url}"
+
+    def _register_proc(
+        self,
+        proc,
+        graceful_stop: Optional[Callable[[], None]] = None,
+        wake_event: Optional[threading.Event] = None,
+    ) -> None:
+        if proc is None:
+            return
+        self._ensure_lifecycle_state()
+        with self._proc_lock:
+            self._active_procs[id(proc)] = (proc, graceful_stop, wake_event)
+            stop_now = self._stop_event.is_set()
+        if stop_now:
+            self._send_proc_graceful_stop(proc, graceful_stop)
+
+    def _unregister_proc(self, proc) -> None:
+        if proc is None:
+            return
+        self._ensure_lifecycle_state()
+        with self._proc_lock:
+            self._active_procs.pop(id(proc), None)
+
+    def _send_proc_graceful_stop(self, proc, graceful_stop: Optional[Callable[[], None]] = None) -> None:
+        if proc is None:
+            return
+        try:
+            if hasattr(proc, 'poll') and proc.poll() is not None:
+                return
+        except Exception:
+            pass
+        if graceful_stop is not None:
+            try:
+                graceful_stop()
+                return
+            except Exception:
+                logger.debug(f"{self.plugin_msg}: 执行自定义优雅停止失败，尝试 terminate 兜底", exc_info=True)
+        try:
+            if hasattr(proc, 'terminate'):
+                proc.terminate()
+            elif hasattr(proc, 'send_signal') and os.name != 'nt':
+                proc.send_signal(signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            pass
+        except Exception:
+            logger.debug(f"{self.plugin_msg}: 发送子进程停止信号失败", exc_info=True)
+
+    def _begin_stop(self) -> List:
+        self._ensure_lifecycle_state()
+        self._stop_event.set()
+        dm = getattr(self, 'danmaku', None)
+        if dm is not None:
+            try:
+                dm.stop()
+            except Exception:
+                logger.debug(f"{self.plugin_msg}: 停止弹幕客户端失败", exc_info=True)
+        with self._proc_lock:
+            entries = list(self._active_procs.values())
+        for proc, graceful_stop, wake_event in entries:
+            if wake_event is not None:
+                try:
+                    wake_event.set()
+                except Exception:
+                    pass
+            self._send_proc_graceful_stop(proc, graceful_stop)
+        return [proc for proc, _, _ in entries]
+
+    def _finish_stop(self, procs: List, deadline: float) -> None:
+        for proc in procs:
+            if proc is None:
+                continue
+            try:
+                if hasattr(proc, 'poll') and proc.poll() is not None:
+                    continue
+            except Exception:
+                continue
+            remaining = max(0.0, deadline - time.monotonic())
+            timed_out = False
+            if hasattr(proc, 'wait'):
+                try:
+                    proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                except Exception:
+                    timed_out = hasattr(proc, 'poll') and proc.poll() is None
+            else:
+                timed_out = hasattr(proc, 'poll') and proc.poll() is None
+            if timed_out or (hasattr(proc, 'poll') and proc.poll() is None):
+                try:
+                    if hasattr(proc, 'kill'):
+                        proc.kill()
+                    if hasattr(proc, 'wait'):
+                        proc.wait(timeout=2)
+                except Exception:
+                    logger.debug(f"{self.plugin_msg}: 强制结束子进程失败", exc_info=True)
+
+    def request_stop(self, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        procs = self._begin_stop()
+        self._finish_stop(procs, deadline)
+
+    def on_non_upstream_abort(self) -> None:
+        """本地磁盘写满或外部主动停录退出时的可覆写钩子（默认 no-op）。"""
+        pass
+
+    def _get_stream_read_timeout(self, default_sec: int) -> int:
+        d = self.__dict__
+        inst_val = d.get('stream_read_timeout', _MISSING)
+        init_val = d.get('_init_stream_read_timeout', _MISSING)
+        if inst_val is not _MISSING and inst_val != init_val:
+            raw = inst_val
+        else:
+            live_val = config.get('stream_read_timeout')
+            raw = live_val if live_val not in (None, '') else (default_sec if inst_val is _MISSING else inst_val)
+        if raw in (None, '') or isinstance(raw, bool):
+            return default_sec
+        try:
+            sec = int(float(raw))
+            return sec if sec > 0 else default_sec
+        except (ValueError, TypeError):
+            return default_sec
+
+    def _get_stream_stall_timeout(self) -> float:
+        d = self.__dict__
+        inst_val = d.get('stream_stall_timeout', _MISSING)
+        init_val = d.get('_init_stream_stall_timeout', _MISSING)
+        if inst_val is not _MISSING and inst_val != init_val:
+            raw = inst_val
+        else:
+            live_val = config.get('stream_stall_timeout')
+            if live_val not in (None, ''):
+                raw = live_val
+            elif inst_val is not _MISSING:
+                raw = inst_val
+            else:
+                raw = 60
+        if raw in (None, ''):
+            return 60.0
+        if isinstance(raw, bool):
+            return 60.0 if raw else 0.0
+        try:
+            return float(raw)
+        except (ValueError, TypeError):
+            return 60.0
+
+    def _remove_invalid_media_file(self, file_path: str, size: int, reason: str) -> None:
+        try:
+            if os.path.exists(file_path):
+                os.remove(file_path)
+            logger.warning(f"{self.plugin_msg}: 清理无效残片 ({file_path}, {size} bytes, 原因: {reason})")
+        except OSError as e:
+            logger.warning(f"{self.plugin_msg}: 清理无效残片失败 ({file_path}): {e}")
 
     @abstractmethod
     async def acheck_stream(self, is_check=False):
@@ -487,6 +971,21 @@ class DownloadBase(ABC):
         raise NotImplementedError()
 
     def should_record(self):
+        cooldown_remaining = _get_disk_full_cooldown_remaining()
+        if cooldown_remaining > 0:
+            global _disk_full_last_log_ts
+            now_mono = time.monotonic()
+            should_log = False
+            with _disk_full_lock:
+                if now_mono - _disk_full_last_log_ts >= 30.0:
+                    _disk_full_last_log_ts = now_mono
+                    should_log = True
+            if should_log:
+                logger.warning(
+                    f"{self.plugin_msg}: 此前录制因磁盘写满触发保护冷却（剩余 {int(cooldown_remaining) + 1}s），暂停新开录制"
+                )
+            return False
+
         # 检查磁盘硬水位
         try:
             disk_stop_threshold_gb = float(config.get('disk_stop_threshold_gb', 0) or 0)
@@ -582,8 +1081,12 @@ class DownloadBase(ABC):
                                 max_file_size=int(self.file_size / 1024 / 1024),
                                 output_prefix=self.gen_download_filename(True),
                                 stream_info=stream_info,
-                                file_name_callback=lambda file_name: self.__download_segment_callback(file_name), database_row_id=self.database_row_id)
-                    return True
+                                file_name_callback=lambda file_name: self.__download_segment_callback(file_name),
+                                database_row_id=self.database_row_id,
+                                abort_event=self._stop_event,
+                                register_proc=self._register_proc,
+                                unregister_proc=self._unregister_proc)
+                    return not self._stop_event.is_set()
                 # streamlink无法处理flv,所以回退到ffmpeg
                 if self.downloader == 'streamlink' and '.flv' not in parsed_url_path:
                     return self.ffmpeg_download(use_streamlink=True)
@@ -612,8 +1115,9 @@ class DownloadBase(ABC):
         output_args = [
             '-bsf:a', 'aac_adtstoasc'
         ]
+        read_timeout_sec = self._get_stream_read_timeout(20)
         input_args += ['-headers', ''.join('%s: %s\r\n' % x for x in self.stream_headers.items()),
-                       '-rw_timeout', '20000000']
+                       '-rw_timeout', str(read_timeout_sec * 1_000_000)]
         if '.m3u8' in urlparse(self.raw_stream_url).path:
             input_args += ['-max_reload', '1000']
 
@@ -635,28 +1139,56 @@ class DownloadBase(ABC):
         output_args += self.opt_args
         file_name = self.gen_download_filename(is_fmt=True)
         args = ['ffmpeg', *input_args, *output_args, f'{file_name}_%d.{self.suffix}']
-        with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL) as proc:
-            for line in iter(proc.stdout.readline, b''):  # b'\n'-separated lines
-                try:
-                    ffmpeg_file_name = line.rstrip().decode(errors='ignore')
-                    time.sleep(1)
-                    # 文件重命名
-                    self.download_file_rename(ffmpeg_file_name, f'{file_name}.{self.suffix}')
-                    self.__download_segment_callback(f'{file_name}.{self.suffix}')
-                    file_name = self.gen_download_filename(is_fmt=True)
-                except:
-                    logger.error(f'分段事件失败：{self.__class__.__name__} - {self.fname}', exc_info=True)
+        if self._stop_event.is_set():
+            return False
+        popen_kwargs = {
+            'stdin': subprocess.DEVNULL,
+            'stdout': subprocess.PIPE,
+            'stderr': subprocess.DEVNULL,
+        }
+        preexec_fn = _build_pdeathsig_preexec_fn()
+        if preexec_fn is not None:
+            popen_kwargs['preexec_fn'] = preexec_fn
+        with subprocess.Popen(args, **popen_kwargs) as proc:
+            self._register_proc(proc)
+            try:
+                for line in iter(proc.stdout.readline, b''):  # b'\n'-separated lines
+                    try:
+                        ffmpeg_file_name = line.rstrip().decode(errors='ignore')
+                        self._stop_event.wait(1)
+                        # 文件重命名
+                        self.download_file_rename(ffmpeg_file_name, f'{file_name}.{self.suffix}')
+                        self.__download_segment_callback(f'{file_name}.{self.suffix}')
+                        file_name = self.gen_download_filename(is_fmt=True)
+                    except Exception as e:
+                        if _is_disk_full_error(e):
+                            self._disk_full_triggered = True
+                            logger.error(f"{self.plugin_msg}: 分段处理遇到磁盘写满错误 ({e})，立即停止以止损")
+                            self._send_proc_graceful_stop(proc)
+                            break
+                        logger.error(f'分段事件失败：{self.__class__.__name__} - {self.fname}', exc_info=True)
+                    if self._stop_event.is_set():
+                        break
+            finally:
+                self._unregister_proc(proc)
 
-        return proc.returncode == 0
+        return (not self._stop_event.is_set()) and proc.returncode == 0
 
     def ffmpeg_download(self, use_streamlink=False):
+        self._disk_full_triggered = False
+        if self._stop_event.is_set():
+            return False
         # streamlink进程
         streamlink_proc = None
+        read_timeout_sec = self._get_stream_read_timeout(20)
+        stall_timeout_sec = self._get_stream_stall_timeout()
+        stall_state = {'triggered': False}
         # updatedFileList = False
         try:
             # 文件名不含后戳
             fmt_file_name = self.gen_download_filename(is_fmt=True)
+            part_path = f'{fmt_file_name}.{self.suffix}.part'
+            final_path = f'{fmt_file_name}.{self.suffix}'
             # ffmpeg 输入参数
             input_args = [
                 # '-http_proxy', 'http://127.0.0.1:10808',
@@ -673,6 +1205,8 @@ class DownloadBase(ABC):
                     'streamlink',
                     '--stream-segment-threads', '3',
                     '--hls-playlist-reload-attempts', '1',
+                    '--http-timeout', str(read_timeout_sec),
+                    '--stream-timeout', str(read_timeout_sec),
                     # '--http-proxy', 'http://127.0.0.1:7890',
                     # '--hls-live-restart',
                 ]
@@ -701,11 +1235,18 @@ class DownloadBase(ABC):
                     'best',
                     '-O'
                 ])
-                streamlink_proc = subprocess.Popen(streamlink_cmd, stdout=subprocess.PIPE)
+                sl_kwargs = {'stdout': subprocess.PIPE}
+                sl_preexec = _build_pdeathsig_preexec_fn()
+                if sl_preexec is not None:
+                    sl_kwargs['preexec_fn'] = sl_preexec
+                streamlink_proc = subprocess.Popen(streamlink_cmd, **sl_kwargs)
+                self._register_proc(streamlink_proc)
+                if self._stop_event.is_set():
+                    return False
                 input_uri = 'pipe:0'
             else:
                 input_args += ['-headers', ''.join('%s: %s\r\n' % x for x in self.stream_headers.items()),
-                               '-rw_timeout', '20000000']
+                               '-rw_timeout', str(read_timeout_sec * 1_000_000)]
                 if '.m3u8' in urlparse(self.raw_stream_url).path:
                     input_args += ['-max_reload', '1000']
                 input_uri = self.raw_stream_url
@@ -757,56 +1298,182 @@ class DownloadBase(ABC):
             else:
                 output_args += ['-f', self.suffix]
 
-            args = ['ffmpeg', '-y', *input_args, *output_args,
-                    f'{fmt_file_name}.{self.suffix}.part']
-            with subprocess.Popen(args, stdin=subprocess.DEVNULL if not streamlink_proc else streamlink_proc.stdout,
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
-                if streamlink_proc and streamlink_proc.stdout:
-                    try:
-                        streamlink_proc.stdout.close()
-                    except Exception:
-                        pass
-                for line in iter(proc.stdout.readline, b''):  # b'\n'-separated lines
-                    decode_line = line.rstrip().decode(errors='ignore')
-                    print(decode_line)
-                    logger.debug(decode_line)
-
-            part_path = f'{fmt_file_name}.{self.suffix}.part'
-            final_path = f'{fmt_file_name}.{self.suffix}'
-            if proc.returncode == 0:
-                self._finalize_ffmpeg_segment(part_path, final_path)
-                return True
-            else:
-                if os.path.isfile(part_path) and os.path.getsize(part_path) > 0:
-                    self._finalize_ffmpeg_segment(part_path, final_path)
+            if self._stop_event.is_set():
                 return False
-        finally:
-            try:
-                if streamlink_proc:
-                    if streamlink_proc.stdout:
+            args = ['ffmpeg', '-y', *input_args, *output_args, part_path]
+            ff_kwargs = {
+                'stdin': subprocess.DEVNULL if not streamlink_proc else streamlink_proc.stdout,
+                'stdout': subprocess.PIPE,
+                'stderr': subprocess.STDOUT,
+            }
+            ff_preexec = _build_pdeathsig_preexec_fn()
+            if ff_preexec is not None:
+                ff_kwargs['preexec_fn'] = ff_preexec
+            with subprocess.Popen(args, **ff_kwargs) as proc:
+                self._register_proc(proc)
+                watchdog_stop = threading.Event()
+                watchdog_thread = None
+                if stall_timeout_sec > 0:
+                    def _ffmpeg_stall_watchdog():
+                        last_size = 0
+                        last_growth_ts = time.monotonic()
+                        poll_interval = min(2.0, max(0.02, stall_timeout_sec / 4.0))
+                        while not watchdog_stop.wait(poll_interval):
+                            if self._stop_event.is_set() or self._disk_full_triggered:
+                                break
+                            try:
+                                if proc.poll() is not None:
+                                    break
+                            except Exception:
+                                break
+                            try:
+                                cur_size = os.path.getsize(part_path)
+                            except OSError:
+                                cur_size = 0
+                            now = time.monotonic()
+                            if cur_size > last_size:
+                                last_size = cur_size
+                                last_growth_ts = now
+                            elif now - last_growth_ts >= stall_timeout_sec:
+                                logger.warning(
+                                    f"{self.plugin_msg}: 检测到假死流/黑洞流（{part_path} 连续 {stall_timeout_sec:g}s 无字节增长），主动终止拉流并触发重连"
+                                )
+                                stall_state['triggered'] = True
+                                for target_proc in (proc, streamlink_proc):
+                                    if target_proc is None:
+                                        continue
+                                    try:
+                                        if target_proc.poll() is None:
+                                            target_proc.terminate()
+                                    except OSError:
+                                        pass
+                                for target_proc in (proc, streamlink_proc):
+                                    if target_proc is None:
+                                        continue
+                                    try:
+                                        if target_proc.poll() is None:
+                                            try:
+                                                target_proc.wait(timeout=5)
+                                            except subprocess.TimeoutExpired:
+                                                target_proc.kill()
+                                                target_proc.wait(timeout=2)
+                                    except Exception:
+                                        pass
+                                break
+
+                    watchdog_thread = threading.Thread(
+                        target=_ffmpeg_stall_watchdog,
+                        daemon=True,
+                        name=f"ffmpeg_watchdog_{self.database_row_id}_{os.getpid()}",
+                    )
+                    watchdog_thread.start()
+
+                try:
+                    if streamlink_proc and streamlink_proc.stdout:
                         try:
                             streamlink_proc.stdout.close()
                         except Exception:
                             pass
-                    streamlink_proc.terminate()
-                    streamlink_proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                streamlink_proc.kill()
-                try:
-                    streamlink_proc.wait(timeout=5)
-                except Exception:
-                    pass
+                    for line in iter(proc.stdout.readline, b''):  # b'\n'-separated lines
+                        decode_line = line.rstrip().decode(errors='ignore')
+                        print(decode_line)
+                        logger.debug(decode_line)
+                        if _is_disk_full_error(decode_line):
+                            self._disk_full_triggered = True
+                            logger.error(f"{self.plugin_msg}: ffmpeg 检测到磁盘写满/单文件大小超限错误 ({decode_line})，立即终止录制以止损")
+                            self._send_proc_graceful_stop(proc)
+                            if streamlink_proc is not None:
+                                self._send_proc_graceful_stop(streamlink_proc)
+                            break
+                finally:
+                    watchdog_stop.set()
+                    if watchdog_thread is not None and watchdog_thread.is_alive() and threading.current_thread() is not watchdog_thread:
+                        watchdog_thread.join(timeout=5)
+                    if (self._disk_full_triggered or stall_state['triggered']) and proc.poll() is None:
+                        try:
+                            proc.terminate()
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=2)
+                            except Exception:
+                                pass
+                        except Exception:
+                            pass
+                    self._unregister_proc(proc)
+
+            is_abnormal = bool(self._disk_full_triggered) or bool(stall_state['triggered']) or (proc.returncode != 0)
+            if not is_abnormal:
+                if os.path.isfile(part_path):
+                    try:
+                        part_size = os.path.getsize(part_path)
+                    except OSError:
+                        part_size = 0
+                    if part_size == 0:
+                        self._remove_invalid_media_file(part_path, 0, reason='0 字节空文件')
+                    else:
+                        self._finalize_ffmpeg_segment(part_path, final_path)
+                return not self._stop_event.is_set()
+            else:
+                if os.path.isfile(part_path):
+                    try:
+                        part_size = os.path.getsize(part_path)
+                    except OSError:
+                        part_size = 0
+                    min_valid = max(0, int(MIN_VALID_MEDIA_BYTES))
+                    if part_size == 0 or part_size < min_valid:
+                        reason = '0 字节空文件' if part_size == 0 else ('磁盘写满极小残片' if self._disk_full_triggered else '异常退出极小残片')
+                        self._remove_invalid_media_file(part_path, part_size, reason=reason)
+                    else:
+                        self._finalize_ffmpeg_segment(part_path, final_path)
+                return False
+        except OSError as e:
+            if _is_disk_full_error(e):
+                self._disk_full_triggered = True
+                logger.error(f"{self.plugin_msg}: ffmpeg 下载过程中遇到磁盘写满异常 ({e})，立即止损")
+                return False
+            raise
+        finally:
+            try:
+                if streamlink_proc:
+                    try:
+                        if streamlink_proc.stdout:
+                            try:
+                                streamlink_proc.stdout.close()
+                            except Exception:
+                                pass
+                        streamlink_proc.terminate()
+                        streamlink_proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        streamlink_proc.kill()
+                        try:
+                            streamlink_proc.wait(timeout=5)
+                        except Exception:
+                            pass
+                    finally:
+                        self._unregister_proc(streamlink_proc)
             except:
                 logger.exception(f'terminate {self.fname} failed')
 
     def mesio_download(self, mesio_bin: str) -> bool:
+        self._disk_full_triggered = False
+        if self._stop_event.is_set():
+            return False
         self._mesio_soft_triggered = False
         session_start_ts = time.time()
         session_tmp_dir = os.path.join(
             '.mesio_tmp',
             f'{self.database_row_id}_{int(session_start_ts * 1000)}_{os.getpid()}',
         )
-        os.makedirs(session_tmp_dir, exist_ok=True)
+        try:
+            os.makedirs(session_tmp_dir, exist_ok=True)
+        except OSError as e:
+            if _is_disk_full_error(e):
+                self._disk_full_triggered = True
+                logger.error(f"{self.plugin_msg}: 创建 mesio 临时目录失败（磁盘写满）: {e}")
+                return False
+            raise
 
         def _render_base_name(fallback: str, ts: Optional[float] = None) -> str:
             try:
@@ -816,11 +1483,18 @@ class DownloadBase(ABC):
                     tmpl.encode("unicode-escape").decode(),
                     render_time,
                 ).encode().decode("unicode-escape")
+                rendered = _sanitize_filename_chars(rendered, strip_edges=True) or rendered.strip()
+                rendered = _truncate_preserving_timestamp_and_tail(
+                    rendered, MAX_FILENAME_BODY_BYTES, preserve_percent_pairs=False
+                ).strip().rstrip('.').strip()
                 return rendered or fallback
             except Exception:
-                return fallback
+                return _truncate_preserving_timestamp_and_tail(
+                    fallback, MAX_FILENAME_BODY_BYTES, preserve_percent_pairs=False
+                ).strip().rstrip('.').strip() or 'mesio'
 
         safe_fallback = re.sub(r'[\\/:*?"<>|%\s]+', '_', str(self.fname or 'mesio')).strip('_') or 'mesio'
+        safe_fallback = _truncate_utf8_bytes(safe_fallback, 160).strip('_') or 'mesio'
         session_base_name = _render_base_name(f'{safe_fallback}_{int(session_start_ts)}', ts=session_start_ts)
         meta_path = os.path.join(session_tmp_dir, '.meta.json')
         session_meta = {
@@ -831,8 +1505,14 @@ class DownloadBase(ABC):
         try:
             _write_mesio_meta(meta_path, session_meta)
         except OSError as e:
+            if _is_disk_full_error(e):
+                self._disk_full_triggered = True
+                logger.error(f"{self.plugin_msg}: 写入 mesio 会话元数据失败（磁盘写满）: {e}")
+                return False
             logger.warning(f"{self.plugin_msg}: 写入 mesio 会话元数据失败: {e}")
 
+        read_timeout_sec = self._get_stream_read_timeout(30)
+        stall_timeout_sec = self._get_stream_stall_timeout()
         cmd = [
             mesio_bin,
             '--fix',
@@ -840,7 +1520,7 @@ class DownloadBase(ABC):
             '-o', session_tmp_dir,
             '-n', 'seg_%i',
             '--connect-timeout', '20',
-            '--read-timeout', '30',
+            '--read-timeout', str(read_timeout_sec),
         ]
         if isinstance(self.stream_headers, dict):
             for key, value in self.stream_headers.items():
@@ -880,7 +1560,10 @@ class DownloadBase(ABC):
         segments_moved = 0
         stop_requested = False
         stopped_by_timerange = False
+        stalled_triggered = False
         stop_deadline = 0.0
+        last_progress_ts = time.monotonic()
+        last_progress_state = (0, 0)
 
         def _record_seg_start_time(src_path: str, norm_src: str, name: str) -> float:
             nonlocal first_segment_recorded
@@ -920,6 +1603,10 @@ class DownloadBase(ABC):
                     _write_mesio_log(self.plugin_msg, line)
                     with log_lock:
                         recent_lines.append(line)
+                    if _is_disk_full_error(line):
+                        self._disk_full_triggered = True
+                        logger.error(f"{self.plugin_msg}: mesio 检测到磁盘写满/文件大小超限错误 ({line})，立即终止以止损")
+                        closed_event.set()
                     match = _MESIO_CLOSED_SEGMENT_RE.search(line)
                     if match:
                         raw_path = match.group(1).strip()
@@ -944,6 +1631,10 @@ class DownloadBase(ABC):
             if not media_files:
                 fallback_stable_fingerprints.clear()
                 return 0
+            disk_full = bool(getattr(self, '_disk_full_triggered', False))
+            proc_returncode = proc.returncode if proc is not None else None
+            is_abnormal = disk_full or (proc is None) or (proc_returncode is not None and proc_returncode != 0)
+            min_valid = max(0, int(MIN_VALID_MEDIA_BYTES))
             moved_count = 0
             last_idx = len(media_files) - 1
             active_norm_paths = set()
@@ -953,11 +1644,14 @@ class DownloadBase(ABC):
                 seg_ts = _record_seg_start_time(src_path, norm_src, name)
 
                 if final:
-                    if size == 0:
+                    if size == 0 or (is_abnormal and size < min_valid):
+                        reason = '0 字节空文件' if size == 0 else ('磁盘写满极小残片' if disk_full else '异常退出极小残片')
                         try:
                             os.remove(src_path)
+                            if size > 0:
+                                logger.warning(f"{self.plugin_msg}: 清理 mesio {reason} ({src_path}, {size} bytes)")
                         except OSError as e:
-                            logger.warning(f"{self.plugin_msg}: 删除 mesio 0 字节文件失败 ({src_path}): {e}")
+                            logger.warning(f"{self.plugin_msg}: 删除 mesio 无效残片失败 ({src_path}): {e}")
                         else:
                             seg_start_times.pop(norm_src, None)
                             fallback_stable_fingerprints.pop(norm_src, None)
@@ -965,6 +1659,16 @@ class DownloadBase(ABC):
                 else:
                     if size <= 0:
                         fallback_stable_fingerprints.pop(norm_src, None)
+                        continue
+                    if disk_full and size < min_valid:
+                        try:
+                            os.remove(src_path)
+                            logger.warning(f"{self.plugin_msg}: 清理 mesio 磁盘写满极小残片 ({src_path}, {size} bytes)")
+                        except OSError as e:
+                            logger.warning(f"{self.plugin_msg}: 删除 mesio 无效残片失败 ({src_path}): {e}")
+                        else:
+                            seg_start_times.pop(norm_src, None)
+                            fallback_stable_fingerprints.pop(norm_src, None)
                         continue
                     if norm_src not in closed_snapshot:
                         if idx >= last_idx:
@@ -985,7 +1689,12 @@ class DownloadBase(ABC):
                 try:
                     dst = _publish_mesio_file(src_path, base_name, ext, '.')
                 except OSError as e:
-                    logger.warning(f"{self.plugin_msg}: 移出 mesio 分段失败 ({src_path}): {e}")
+                    if _is_disk_full_error(e):
+                        self._disk_full_triggered = True
+                        logger.error(f"{self.plugin_msg}: 移出 mesio 分段遇到磁盘写满 ({src_path}): {e}")
+                        closed_event.set()
+                    else:
+                        logger.warning(f"{self.plugin_msg}: 移出 mesio 分段失败 ({src_path}): {e}")
                     continue
                 seg_start_times.pop(norm_src, None)
                 fallback_stable_fingerprints.pop(norm_src, None)
@@ -1000,9 +1709,16 @@ class DownloadBase(ABC):
         def _has_nonempty_session_media() -> bool:
             return any(size > 0 for _, _, _, size in _list_sorted_mesio_media(session_tmp_dir))
 
+        graceful_stop_sent = False
+
         def _send_graceful_stop():
+            nonlocal graceful_stop_sent
             if proc is None:
                 return
+            with log_lock:
+                if graceful_stop_sent:
+                    return
+                graceful_stop_sent = True
             try:
                 if os.name == 'nt':
                     proc.send_signal(getattr(signal, 'CTRL_BREAK_EVENT', 1))
@@ -1024,6 +1740,9 @@ class DownloadBase(ABC):
         }
         if os.name == 'nt':
             popen_kwargs['creationflags'] = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0x00000200)
+        preexec_fn = _build_pdeathsig_preexec_fn()
+        if preexec_fn is not None:
+            popen_kwargs['preexec_fn'] = preexec_fn
 
         try:
             try:
@@ -1033,6 +1752,7 @@ class DownloadBase(ABC):
                 proc = None
 
             if proc is not None:
+                self._register_proc(proc, graceful_stop=_send_graceful_stop, wake_event=closed_event)
                 proc_pid = getattr(proc, 'pid', None)
                 _write_mesio_log(self.plugin_msg, f"启动 mesio 录制进程 (pid={proc_pid})")
                 if isinstance(proc_pid, int) and not isinstance(proc_pid, bool) and proc_pid > 0:
@@ -1040,6 +1760,8 @@ class DownloadBase(ABC):
                     try:
                         _write_mesio_meta(meta_path, session_meta)
                     except OSError as e:
+                        if _is_disk_full_error(e):
+                            self._disk_full_triggered = True
                         logger.warning(f"{self.plugin_msg}: 更新 mesio 进程 PID 元数据失败: {e}")
 
                 if proc.stdout is not None:
@@ -1051,15 +1773,38 @@ class DownloadBase(ABC):
                     log_thread.start()
 
                 while True:
-                    closed_event.wait(timeout=_MESIO_POLL_INTERVAL)
+                    if not stop_requested and not self._stop_event.is_set() and not self._disk_full_triggered:
+                        poll_wait = _MESIO_POLL_INTERVAL
+                        if stall_timeout_sec > 0:
+                            poll_wait = min(_MESIO_POLL_INTERVAL, max(0.02, stall_timeout_sec / 4.0))
+                        closed_event.wait(timeout=poll_wait)
+                    elif stop_requested:
+                        closed_event.wait(timeout=0.2)
                     closed_event.clear()
 
                     exited = proc.poll() is not None
                     moved = _flush_closed_segments(final=exited)
                     segments_moved += moved
 
+                    cur_tmp_bytes = sum(size for _, _, _, size in _list_sorted_mesio_media(session_tmp_dir))
+                    prev_moved, prev_bytes = last_progress_state
+                    if segments_moved > prev_moved or cur_tmp_bytes > prev_bytes:
+                        last_progress_ts = time.monotonic()
+                        last_progress_state = (segments_moved, cur_tmp_bytes)
+
                     if not exited and not stop_requested:
-                        if moved > 0 or _has_nonempty_session_media():
+                        if self._disk_full_triggered:
+                            logger.error(f"{self.plugin_msg}: 检测到磁盘写满，通知 mesio 立即停止以止损")
+                            stop_requested = True
+                            stop_deadline = time.monotonic() + 15.0
+                            _send_graceful_stop()
+                        elif self._stop_event.is_set():
+                            logger.info(f"{self.plugin_msg}: 收到主动停止信号，通知 mesio 优雅停止")
+                            stop_requested = True
+                            stop_deadline = time.monotonic() + 15.0
+                            _send_graceful_stop()
+
+                        if not stop_requested and (moved > 0 or _has_nonempty_session_media()):
                             low_disk = _get_low_disk_soft_info(self.plugin_msg)
                             if low_disk is not None:
                                 free_gb, disk_upload_threshold_gb = low_disk
@@ -1075,6 +1820,15 @@ class DownloadBase(ABC):
                         if not stop_requested and self.time_range and not check_timerange(self.fname, url=self.url, fallback_time_range=self.time_range):
                             logger.info(f"{self.plugin_msg}: 超出录制时间范围，通知 mesio 优雅停止")
                             stopped_by_timerange = True
+                            stop_requested = True
+                            stop_deadline = time.monotonic() + 15.0
+                            _send_graceful_stop()
+
+                        if not stop_requested and stall_timeout_sec > 0 and (time.monotonic() - last_progress_ts) >= stall_timeout_sec:
+                            logger.warning(
+                                f"{self.plugin_msg}: mesio 录制流疑似假死/黑洞流（连续 {stall_timeout_sec:g}s 无新分段且临时目录无字节增长），触发优雅停机以重连"
+                            )
+                            stalled_triggered = True
                             stop_requested = True
                             stop_deadline = time.monotonic() + 15.0
                             _send_graceful_stop()
@@ -1096,17 +1850,20 @@ class DownloadBase(ABC):
         finally:
             if proc is not None:
                 try:
-                    if proc.poll() is None:
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                            proc.wait(timeout=5)
-                    else:
-                        proc.wait(timeout=1)
-                except Exception:
-                    pass
+                    try:
+                        if proc.poll() is None:
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                proc.wait(timeout=5)
+                        else:
+                            proc.wait(timeout=1)
+                    except Exception:
+                        pass
+                finally:
+                    self._unregister_proc(proc)
                 if log_thread is not None and log_thread.is_alive():
                     log_thread.join(timeout=3)
                 if proc.stdout is not None:
@@ -1135,6 +1892,12 @@ class DownloadBase(ABC):
             except OSError:
                 pass
 
+        if self._disk_full_triggered:
+            return False
+
+        if self._stop_event.is_set():
+            return False
+
         if proc is None:
             if shutil.which("ffmpeg"):
                 return self.ffmpeg_download()
@@ -1147,6 +1910,9 @@ class DownloadBase(ABC):
             self.plugin_msg,
             f"mesio 录制进程退出 (returncode={proc.returncode}, segments_moved={segments_moved})",
         )
+
+        if stalled_triggered:
+            return False
 
         if proc.returncode == 2 and segments_moved == 0:
             logger.error(f"{self.plugin_msg}: mesio 参数不兼容或启动失败 (exit code 2)，最近日志:\n{tail_log}")
@@ -1174,7 +1940,9 @@ class DownloadBase(ABC):
             try:
                 with SessionLocal() as db:
                     update_file_list(db, self.database_row_id, final_path)
-            except Exception:
+            except Exception as e:
+                if _is_disk_full_error(e):
+                    self._disk_full_triggered = True
                 logger.warning(f'{self.plugin_msg}: 兜底登记分段到数据库失败 ({final_path})', exc_info=True)
 
     def __download_segment_callback(self, file_name: str):
@@ -1190,7 +1958,9 @@ class DownloadBase(ABC):
         try:
             with SessionLocal() as db:
                 update_file_list(db, self.database_row_id, file_name)
-        except Exception:
+        except Exception as e:
+            if _is_disk_full_error(e):
+                self._disk_full_triggered = True
             logger.warning(f'{self.plugin_msg}: 登记分段到数据库失败 ({file_name})', exc_info=True)
 
         if self.segment_processor:
@@ -1217,25 +1987,50 @@ class DownloadBase(ABC):
     def run(self):
         self._retryable_failure = False
         self._did_download_in_run = False
+        self._disk_full_triggered = False
         try:
+            if self._stop_event.is_set():
+                return False
             if not asyncio.run_coroutine_threadsafe(self.acheck_stream(), loop).result() or not self.should_record():
+                if self._stop_event.is_set() or getattr(self, '_disk_full_triggered', False):
+                    self._retryable_failure = False
+                return False
+            if self._stop_event.is_set():
                 return False
             with SessionLocal() as db:
                 update_room_title(db, self.database_row_id, self.room_title)
             self.danmaku_init()
-            if self.danmaku:
+            if self.danmaku and not self._stop_event.is_set():
                 self.danmaku.start()
+            if self._stop_event.is_set():
+                return False
             self._last_effective_segment_sec = None
             self._did_download_in_run = True
             retval = self.download()
+            if getattr(self, '_disk_full_triggered', False) or self._stop_event.is_set():
+                self._retryable_failure = False
+                return False
             if not retval and not getattr(self, '_mesio_soft_triggered', False) and self.should_record():
                 self.raw_stream_url = None
                 self._retryable_failure = True
             return retval
+        except Exception as exc:
+            if _is_disk_full_error(exc):
+                self._disk_full_triggered = True
+                self._retryable_failure = False
+                logger.error(f"{self.plugin_msg}: 录制运行阶段捕获磁盘写满异常 ({exc})，立即止损")
+                return False
+            raise
         finally:
-            if self.danmaku:
-                self.danmaku.stop()
-                self.danmaku = None
+            dm = self.danmaku
+            if dm is not None:
+                try:
+                    dm.stop()
+                finally:
+                    self.danmaku = None
+            if getattr(self, '_disk_full_triggered', False) or self._stop_event.is_set():
+                self._retryable_failure = False
+                self.on_non_upstream_abort()
 
     def start(self):
         logger.info(f"{self.plugin_msg}: 开始下载")
@@ -1258,17 +2053,23 @@ class DownloadBase(ABC):
         self._retryable_failure = False
         self._did_download_in_run = False
         self._skip_penalty_update = False
+        self._disk_full_triggered = False
 
         while True:
+            if self._stop_event.is_set():
+                break
             self._retryable_failure = False
             self._did_download_in_run = False
+            self._disk_full_triggered = False
             # 下载结果
             try:
                 ret = self.run()
             except (KeyboardInterrupt, SystemExit):
                 raise
-            except BaseException:
+            except BaseException as exc:
                 logger.warning(f"{self.plugin_msg}: 下载失败", exc_info=True)
+                if _is_disk_full_error(exc):
+                    self._disk_full_triggered = True
                 ret = False
             finally:
                 self.close()
@@ -1276,6 +2077,30 @@ class DownloadBase(ABC):
             if ret or getattr(self, '_did_download_in_run', False):
                 # 最后一次下载完成时间
                 end_time = time.localtime()
+
+            if getattr(self, '_disk_full_triggered', False):
+                self._retryable_failure = False
+                self.on_non_upstream_abort()
+                _trigger_disk_full_cooldown()
+                try:
+                    from biliup.common.notify import send_notification
+                    send_notification(
+                        title=f"biliup 磁盘写满告警: {self.fname}",
+                        content=(
+                            f"主播: {self.fname}\nURL: {self.url}\n"
+                            f"录制过程中遇到磁盘空间不足或单文件大小受限（ENOSPC/EFBIG），"
+                            f"已立即停止录制并触发已有分段上传清理。"
+                        ),
+                        streamer_name=self.fname,
+                        error_type="disk_full_write_error",
+                    )
+                except Exception:
+                    logger.debug(f"{self.plugin_msg}: 发送磁盘写满告警失败", exc_info=True)
+                disk_soft_triggered = True
+                break
+
+            if self._stop_event.is_set():
+                break
 
             if ret:
                 consecutive_failures = 0
@@ -1319,11 +2144,14 @@ class DownloadBase(ABC):
             logger.warning(
                 f"{self.plugin_msg}: 检测到可恢复异常/瞬时断流，将在 {backoff} 秒后进行会话内第 {consecutive_failures}/{in_session_retry_max} 次重试..."
             )
-            time.sleep(backoff)
+            if self._stop_event.wait(backoff):
+                self._retryable_failure = False
+                break
 
-        self.download_cover(
-            time.strftime(self.gen_download_filename().encode("unicode-escape").decode(), end_time if end_time else time.localtime()
-                          ).encode().decode("unicode-escape"))
+        if not getattr(self, '_disk_full_triggered', False) and not self._stop_event.is_set():
+            self.download_cover(
+                time.strftime(self.gen_download_filename().encode("unicode-escape").decode(), end_time if end_time else time.localtime()
+                              ).encode().decode("unicode-escape"))
         # 更新数据库中封面存储路径
         with SessionLocal() as db:
             update_cover_path(db, self.database_row_id, self.live_cover_path)
@@ -1358,7 +2186,9 @@ class DownloadBase(ABC):
         # 获取封面
         if self.use_live_cover and self.live_cover_url is not None:
             try:
-                save_dir = f'cover/{self.__class__.__name__}/{self.fname}/'
+                safe_dir_fname = _sanitize_filename_chars(str(self.fname or 'streamer'), strip_edges=True)
+                safe_dir_fname = _truncate_utf8_bytes(safe_dir_fname, MAX_FILENAME_BODY_BYTES).strip().rstrip('.').strip() or 'streamer'
+                save_dir = f'cover/{self.__class__.__name__}/{safe_dir_fname}/'
                 if not os.path.exists(save_dir):
                     os.makedirs(save_dir)
 
@@ -1372,7 +2202,11 @@ class DownloadBase(ABC):
                     suffix = 'webp'
 
                 if suffix:
-                    live_cover_path = f'{save_dir}{fmtname}.{suffix}'
+                    safe_fmtname = _sanitize_filename_chars(str(fmtname or 'cover'), strip_edges=True)
+                    safe_fmtname = _truncate_preserving_timestamp_and_tail(
+                        safe_fmtname, MAX_FILENAME_BODY_BYTES, preserve_percent_pairs=False
+                    ).strip().rstrip('.').strip() or 'cover'
+                    live_cover_path = f'{save_dir}{safe_fmtname}.{suffix}'
                     if os.path.exists(live_cover_path):
                         self.live_cover_path = live_cover_path
                     else:
@@ -1381,11 +2215,12 @@ class DownloadBase(ABC):
                             f.write(response.content)
 
                     if suffix == 'webp':
+                        jpg_cover_path = f'{save_dir}{safe_fmtname}.jpg'
                         with Image.open(live_cover_path) as img:
                             img = img.convert('RGB')
-                            img.save(f'{save_dir}{fmtname}.jpg', format='JPEG')
+                            img.save(jpg_cover_path, format='JPEG')
                         os.remove(live_cover_path)
-                        live_cover_path = f'{save_dir}{fmtname}.jpg'
+                        live_cover_path = jpg_cover_path
 
                     self.live_cover_path = live_cover_path
                     logger.info(
@@ -1447,21 +2282,58 @@ class DownloadBase(ABC):
         return None
 
     def gen_download_filename(self, is_fmt=False):
-        safe_fname = str(self.fname or '').replace('%', '%%')
-        safe_title = str(self.room_title or '').replace('%', '%%')
-        if self.filename_prefix:  # 判断是否存在自定义录播命名设置
-            filename = (self.filename_prefix.format(streamer=safe_fname, title=safe_title).encode(
-                'unicode-escape').decode()).encode().decode("unicode-escape")
-        else:
-            filename = f'{safe_fname}%Y-%m-%dT%H_%M_%S'
-        filename = get_valid_filename(filename)
+        suffix_str = str(getattr(self, 'suffix', None) or 'flv')
+        reserved_tail = max(15, len(f'.{suffix_str}.part'.encode('utf-8')) + 8)
+        max_body_bytes = max(32, min(MAX_FILENAME_BODY_BYTES, MAX_FILENAME_BYTES - reserved_tail))
+
+        raw_fname = str(self.fname or '')
+        raw_title = str(self.room_title or '')
+
+        def _render_tpl(fname_val: str, title_val: str) -> str:
+            safe_f = fname_val.replace('%', '%%')
+            safe_t = title_val.replace('%', '%%')
+            if self.filename_prefix:  # 判断是否存在自定义录播命名设置
+                return (
+                    self.filename_prefix.format(streamer=safe_f, title=safe_t)
+                    .encode('unicode-escape')
+                    .decode()
+                ).encode().decode('unicode-escape')
+            return f'{safe_f}%Y-%m-%dT%H_%M_%S'
+
+        filename = get_valid_filename(_render_tpl(raw_fname, raw_title))
+        sample_rendered = _estimate_strftime_rendered(filename)
+        tmpl_bytes = len(filename.encode('utf-8'))
+        rendered_bytes = len(sample_rendered.encode('utf-8'))
+
+        if (rendered_bytes > max_body_bytes or (not is_fmt and tmpl_bytes > max_body_bytes)) and self.filename_prefix and '{title}' in self.filename_prefix:
+            base_clean = _sanitize_filename_chars(_render_tpl(raw_fname, ''), strip_edges=True)
+            base_rendered = _estimate_strftime_rendered(base_clean) if base_clean else ''
+            budget_rendered = max(0, max_body_bytes - len(base_rendered.encode('utf-8')))
+            budget_template = max(0, max_body_bytes - len(base_clean.encode('utf-8')))
+            slots = self.filename_prefix.count('{title}')
+            if slots > 1:
+                budget_rendered //= slots
+                budget_template //= slots
+            clean_title = _sanitize_filename_chars(raw_title, strip_edges=True)
+            effective_budget_tmpl = budget_template if not is_fmt else max(budget_template, budget_rendered * 2)
+            compressed_title = _fit_title_to_byte_budget(clean_title, budget_rendered, effective_budget_tmpl)
+            filename = get_valid_filename(_render_tpl(raw_fname, compressed_title))
+            sample_rendered = _estimate_strftime_rendered(filename)
+
         if is_fmt:
             file_time = time.time()
             last_fmt = None
             fmt_file_name = filename
             for _ in range(60):
-                fmt_file_name = time.strftime(filename.encode("unicode-escape").decode(),
-                                              time.localtime(file_time)).encode().decode("unicode-escape")
+                raw_fmt = _safe_strftime_value(filename, time.localtime(file_time))
+                raw_fmt = _sanitize_filename_chars(raw_fmt, strip_edges=True) or raw_fmt.strip()
+                fmt_file_name = _truncate_preserving_timestamp_and_tail(
+                    raw_fmt,
+                    max_body_bytes,
+                    preserve_percent_pairs=False,
+                ).strip().rstrip('.').strip()
+                if fmt_file_name in {'', '.', '..'}:
+                    fmt_file_name = 'record'
                 if not (
                     os.path.exists(f"{fmt_file_name}.{self.suffix}")
                     or os.path.exists(f"{fmt_file_name}.{self.suffix}.part")
@@ -1472,14 +2344,33 @@ class DownloadBase(ABC):
                 last_fmt = fmt_file_name
                 file_time += 1
             base_fmt = last_fmt or fmt_file_name
+            max_with_dedup = max(32, MAX_FILENAME_BYTES - len(f'.{suffix_str}.part'.encode('utf-8')))
             for idx in itertools.count(1):
-                candidate = f"{base_fmt}_p{idx:03d}"
+                dedup_suffix = f"_p{idx:03d}"
+                candidate = f"{base_fmt}{dedup_suffix}"
+                if len(candidate.encode('utf-8')) > max_with_dedup:
+                    candidate = _truncate_preserving_timestamp_and_tail(
+                        base_fmt,
+                        max_with_dedup,
+                        tail=dedup_suffix,
+                        preserve_percent_pairs=False,
+                    )
                 if not (
                     os.path.exists(f"{candidate}.{self.suffix}")
                     or os.path.exists(f"{candidate}.{self.suffix}.part")
                 ):
                     return candidate
         else:
+            expansion_margin = max(0, len(sample_rendered.encode('utf-8')) - len(filename.encode('utf-8')))
+            target_tmpl_bytes = max(16, max_body_bytes - expansion_margin)
+            if len(filename.encode('utf-8')) > target_tmpl_bytes:
+                filename = _truncate_preserving_timestamp_and_tail(
+                    filename,
+                    target_tmpl_bytes,
+                    preserve_percent_pairs=True,
+                ).strip().rstrip('.').strip()
+                if filename in {'', '.', '..'}:
+                    raise RuntimeError("Could not derive file name from '%s'" % raw_fname)
             return filename
 
     def update_headers(self, headers):
@@ -1532,7 +2423,7 @@ def stream_gears_download(url, headers, file_name, segment_time=None, file_size=
         )
 
 
-def sync_download(stream_url, headers, segment_duration=60, max_file_size=100, output_prefix="segment", stream_info=None, file_name_callback: Callable[[str], None] = None, database_row_id=0):
+def sync_download(stream_url, headers, segment_duration=60, max_file_size=100, output_prefix="segment", stream_info=None, file_name_callback: Callable[[str], None] = None, database_row_id=0, abort_event: Optional[threading.Event] = None, register_proc=None, unregister_proc=None):
     logger.info(f"启动同步下载器 max_file_size {max_file_size}MB")
     video_queue = queue.SimpleQueue()
 
@@ -1571,7 +2462,8 @@ def sync_download(stream_url, headers, segment_duration=60, max_file_size=100, o
         logger.info(f"{stream_info['name']} 上传器结束")
         # video_queue = queue.SimpleQueue()
 
-    downloader = SyncDownloader(stream_url, headers, segment_duration, max_file_size, output_prefix, video_queue)
+    downloader = SyncDownloader(stream_url, headers, segment_duration, max_file_size, output_prefix, video_queue,
+                                abort_event=abort_event, register_proc=register_proc, unregister_proc=unregister_proc)
 
     # 启动上传器
     upload_thread = threading.Thread(target=upload, args=(video_queue, stream_info, downloader.stop_event), daemon=True)
@@ -1584,15 +2476,12 @@ def sync_download(stream_url, headers, segment_duration=60, max_file_size=100, o
 def get_valid_filename(name):
     """
     Return the given string converted to a string that can be used for a clean
-    filename. Remove leading and trailing spaces; convert other spaces to
-    underscores; and remove anything that is not an alphanumeric, dash,
-    underscore, or dot.
-    # >>> get_valid_filename("john's portrait in 2004.jpg")
+    filename. Normalize control whitespace to spaces, collapse runs of spaces,
+    strip leading/trailing spaces and trailing dots, and remove unsupported characters.
     >>> get_valid_filename("{self.fname}%Y-%m-%dT%H_%M_%S")
     '{self.fname}%Y-%m-%dT%H_%M_%S'
     """
-    # s = str(name).strip().replace(" ", "_") #因为有些人会在主播名中间加入空格，为了避免和录播完毕自动改名冲突，所以注释掉
-    s = re.sub(r"(?u)[^-\w.%{}\[\]【】「」（）・°、。+\s]", "", str(name))
+    s = _sanitize_filename_chars(name, strip_edges=True)
     if s in {"", ".", ".."}:
         raise RuntimeError("Could not derive file name from '%s'" % name)
     return s

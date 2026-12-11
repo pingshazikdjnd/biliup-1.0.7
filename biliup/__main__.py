@@ -2,6 +2,7 @@
 # coding:utf8
 import argparse
 import asyncio
+from collections.abc import Mapping
 import logging.config
 import platform
 import shutil
@@ -10,7 +11,7 @@ import sys
 
 import biliup.common.reload
 from biliup.config import config
-from biliup import __version__, LOG_CONF, IS_FROZEN
+from biliup import __version__, LOG_CONF, IS_FROZEN, inject_system_truststore
 from biliup.common.Daemon import Daemon
 from biliup.common.reload import AutoReload
 from biliup.common.log import DebugLevelFilter
@@ -135,6 +136,10 @@ def arg_parser():
 
 
 async def main(args):
+    inject_system_truststore()
+    handler_mod = sys.modules.get('biliup.handler')
+    if handler_mod is not None and hasattr(handler_mod, 'reset_upload_shutdown'):
+        handler_mod.reset_upload_shutdown()
     try:
         from biliup.common.youtube_tools import activate_yt_dlp_override
         activate_yt_dlp_override()
@@ -198,28 +203,87 @@ async def main(args):
             while main_task.cancelling():
                 main_task.uncancel()
     finally:
-        if sigterm_registered and sigterm is not None:
-            try:
-                loop.remove_signal_handler(sigterm)
-            except Exception:
-                pass
+        # 1. 取消并短暂收敛 PluginInfo.coroutines
+        try:
+            from biliup.app import context
+            plugin_info = context.get('PluginInfo') if hasattr(context, 'get') else None
+            coroutines = getattr(plugin_info, 'coroutines', None) if plugin_info is not None else None
+            pending_tasks = []
+            if isinstance(coroutines, Mapping):
+                for task in list(coroutines.values()):
+                    if task is None:
+                        continue
+                    try:
+                        if callable(getattr(task, 'done', None)) and task.done():
+                            continue
+                        if callable(getattr(task, 'cancel', None)):
+                            task.cancel()
+                            if asyncio.isfuture(task):
+                                pending_tasks.append(task)
+                    except Exception:
+                        logging.getLogger('biliup').debug('停机清理阶段取消探活任务失败', exc_info=True)
+            if pending_tasks:
+                try:
+                    await asyncio.wait(pending_tasks, timeout=1.0)
+                except Exception:
+                    pass
+        except Exception:
+            logging.getLogger('biliup').warning('停机清理阶段收敛 PluginInfo.coroutines 失败', exc_info=True)
+
+        # 2. 停止源码监控与热重载调度器
         if detector is not None and getattr(detector, 'task', None) is not None and not detector.task.done():
             detector.stop()
+
+        # 3. 主动终止活跃下载会话并唤醒上传延迟等待，防止停机期间继续发起上传
+        download_mod = sys.modules.get('biliup.engine.download')
+        if download_mod is not None and hasattr(download_mod, 'stop_all_active_downloads'):
+            try:
+                await asyncio.to_thread(download_mod.stop_all_active_downloads, timeout=3.0)
+            except Exception:
+                logging.getLogger('biliup').warning('停机清理阶段终止活跃下载失败', exc_info=True)
+        handler_mod = sys.modules.get('biliup.handler')
+        if handler_mod is not None and hasattr(handler_mod, 'request_upload_shutdown'):
+            try:
+                handler_mod.request_upload_shutdown()
+            except Exception:
+                logging.getLogger('biliup').warning('通知上传任务停机失败', exc_info=True)
+
+        # 4. 关闭事件管理器与线程池（不阻塞等待正在撤退的线程）
         try:
             event_manager.stop(wait=False)
         except Exception:
             pass
+
+        # 5. 清理 Web 服务 runner（带短超时兜底）
         if runner is not None:
             try:
-                await runner.cleanup()
+                await asyncio.wait_for(runner.cleanup(), timeout=6.0)
             except Exception:
                 logging.getLogger('biliup').warning('关闭 Web 服务清理失败', exc_info=True)
+
+        # 6. 若已导入全局 httpx client，释放连接池
+        util_mod = sys.modules.get('biliup.common.util')
+        util_client = getattr(util_mod, 'client', None) if util_mod is not None else None
+        if util_client is not None and hasattr(util_client, 'aclose'):
+            try:
+                await asyncio.wait_for(util_client.aclose(), timeout=2.0)
+            except Exception:
+                logging.getLogger('biliup').warning('关闭全局 HTTP 客户端失败', exc_info=True)
+
+        # 7. 清理 YouTube PO Token 托管子进程
         yt_tools = sys.modules.get('biliup.common.youtube_tools')
         if yt_tools is not None and hasattr(yt_tools, '_cleanup_managed_processes'):
             try:
                 yt_tools._cleanup_managed_processes()
             except Exception:
                 logging.getLogger('biliup').warning('清理 YouTube PO Token 托管服务失败', exc_info=True)
+
+        # 8. 最后再移除 SIGTERM 信号处理器，保证整个清理流程不受第二次 SIGTERM 强杀中断
+        if sigterm_registered and sigterm is not None:
+            try:
+                loop.remove_signal_handler(sigterm)
+            except Exception:
+                pass
 
 
 class GracefulExit(SystemExit):

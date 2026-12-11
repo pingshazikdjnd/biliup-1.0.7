@@ -2,6 +2,12 @@ import logging
 import re
 
 from .engine.decorators import Plugin
+from .engine.download import (
+    register_active_download,
+    unregister_active_download,
+    stop_active_download,
+    stop_all_active_downloads,
+)
 from .plugins import general
 
 logger = logging.getLogger('biliup')
@@ -35,7 +41,11 @@ def download(fname, url, **kwargs):
                     pg.__dict__[k] = override[k]
         # print(override)
         del override
-    return pg.start()
+    register_active_download(url, pg)
+    try:
+        return pg.start()
+    finally:
+        unregister_active_download(url, pg)
 
 
 def biliup_download(name, url, kwargs: dict):
