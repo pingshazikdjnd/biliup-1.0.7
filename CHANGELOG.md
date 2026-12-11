@@ -8,6 +8,12 @@
 
 # 更新日志
 
+## 1.3.101
+
+### Patch Changes
+
+- fix: 修复 v1.3.1 录播引擎可靠性、优雅停机、API 校验与 WebUI 兼容问题 (#48)
+
 ## 1.3.1
 
 ### Patch Changes
