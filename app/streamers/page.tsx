@@ -247,22 +247,31 @@ export default function Home() {
                     }
                   }
                 >
-                  <div style={{ position: 'absolute', right: 20, top: 9 }}>{item.status}</div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                    <h3
-                      style={{
-                        color: 'var(--semi-color-text-0)',
-                        fontWeight: 500,
-                        maxWidth: '60%',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {item.remark}
-                    </h3>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      marginBottom: 8,
+                    }}
+                  >
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <Typography.Title
+                        heading={5}
+                        ellipsis={{ showTooltip: true }}
+                        style={{
+                          margin: 0,
+                          color: 'var(--semi-color-text-0)',
+                          fontWeight: 500,
+                        }}
+                      >
+                        {item.remark}
+                      </Typography.Title>
+                    </div>
+                    <div style={{ flexShrink: 0 }}>{item.status}</div>
                   </div>
-                  <Text style={{ width: '101%' }} ellipsis={{ showTooltip: true }} type="tertiary">
+                  <Text style={{ width: '100%', display: 'block' }} ellipsis={{ showTooltip: true }} type="tertiary">
                     {item.url}
                   </Text>
                   <div

@@ -19,10 +19,28 @@ import {
 } from '@douyinfe/semi-icons'
 import Image from 'next/image'
 import ThemeButton from '../ui/ThemeButton'
-import { useSystemTheme, useTheme } from './utils'
+import { useSystemTheme, useTheme, usePageTitle } from './utils'
 import { useWindowSize } from 'react-use';
 import { useAuth } from './auth-context'
 import styles from '../page.module.css'
+
+const ROUTE_TITLES: Record<string, string> = {
+  '/': '主页 - biliup',
+  '/streamers': '录播管理 - biliup',
+  '/history': '历史记录 - biliup',
+  '/upload-manager': '投稿管理 - biliup',
+  '/upload-manager/add': '新建投稿模板 - biliup',
+  '/upload-manager/edit': '编辑投稿模板 - biliup',
+  '/dashboard': '空间配置 - biliup',
+  '/job': '直播历史 - biliup',
+  '/logviewer': '实时日志 - biliup',
+  '/status': '任务平台 - biliup',
+}
+
+function resolvePageTitle(pathname: string): string {
+  const normalized = pathname === '/' ? '/' : pathname.replace(/\/+$/, '')
+  return ROUTE_TITLES[normalized] ?? 'biliup'
+}
 
 function resolveSelectedKey(pathname: string): string {
   const firstSegment = pathname.replace(/^\/+/, '').split('/')[0] || ''
@@ -35,6 +53,7 @@ export default function ProtectedLayout({ children }: { children: React.ReactNod
   const { Sider } = SeLayout
   const pathname = usePathname()
   const { logout } = useAuth()
+  usePageTitle(resolvePageTitle(pathname))
   const initialSelectedKey = resolveSelectedKey(pathname)
   const initOpenKeys =
     initialSelectedKey === 'streamers' || initialSelectedKey === 'history' ? ['manager'] : []
@@ -307,7 +326,7 @@ export default function ProtectedLayout({ children }: { children: React.ReactNod
           </Nav.Footer>
         </Nav>
       </Sider>
-      <SeLayout style={{ height: '100vh' }}>{children}</SeLayout>
+      <SeLayout style={{ height: '100vh', minWidth: 0 }}>{children}</SeLayout>
     </SeLayout>
   )
 }

@@ -122,14 +122,17 @@ export function useBiliUsers() {
   return {
     isLoading: usersLoading || profilesLoading,
     usersLoading,
-    hasUsers: usersError ? undefined : (users?.length ?? 0) > 0,
+    hasUsers: usersError || usersLoading ? undefined : (users?.length ?? 0) > 0,
     isError: usersError || profilesError,
     biliUsers: list,
   };
 }
 
-export function useTypeTree() {
-  const { data: archivePre, error, isLoading } = useSWR("/bili/archive/pre", fetcher);
+export function useTypeTree(enabled: boolean = true) {
+  const { data: archivePre, error, isLoading } = useSWR(
+    enabled ? "/bili/archive/pre" : null,
+    fetcher
+  );
   const treeData = archivePre?.data?.typelist?.map((type: BiliType)=> {
     return {
       label: type.name,

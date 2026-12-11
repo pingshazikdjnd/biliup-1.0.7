@@ -18,6 +18,10 @@ filtering_threshold = 20
 ### 视频分段后处理并行
 ### 开启后无法保证分段后处理先后执行顺序
 #segment_processor_parallel = false
+### 拉流读取超时时间，单位：秒（可选；未配置时 ffmpeg/streamlink 默认 20s，mesio 默认 30s）
+#stream_read_timeout = 30
+### 假死流/黑洞流检测超时时间，单位：秒（默认 60s，连续无字节增长与分段输出将主动断流重连；设为 <= 0 关闭，支持主播 override）
+#stream_stall_timeout = 60
 
 #------上传------#
 ### b站提交接口，默认自动选择，可选web，client

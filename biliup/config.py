@@ -1,9 +1,95 @@
 import json
 import pathlib
+import re
 import shutil
 import os
 from collections import UserDict
 from sqlalchemy import select
+
+
+_DUMP_ALLOWED_EXTENSIONS = frozenset({'.toml', '.yaml', '.yml'})
+_MAX_DUMP_PATH_LENGTH = 512
+_MAX_DUMP_PATH_DEPTH = 32
+_MAX_DUMP_COMPONENT_BYTES = 255
+_MAX_DUMP_BASENAME_BYTES = 220
+
+
+class DumpPathError(ValueError):
+    """配置文件导出路径校验异常。"""
+
+    def __init__(self, message: str, status_code: int = 400):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _has_symlink_component(path_str: str) -> bool:
+    """仅检查提交路径本身及其显式父路径段中是否存在符号链接，不向上穿越当前工作目录。"""
+    p = pathlib.Path(path_str)
+    parts = p.parts
+    if not parts:
+        return False
+    cur = pathlib.Path(parts[0])
+    if not p.anchor and os.path.islink(cur):
+        return True
+    for part in parts[1:]:
+        cur = cur / part
+        if os.path.islink(cur):
+            return True
+    return False
+
+
+def resolve_safe_dump_path(file_path, base_dir=None):
+    """校验并将导出路径限制在当前工作目录内，返回 (原始相对路径, realpath 绝对路径)。"""
+    if not isinstance(file_path, str):
+        raise DumpPathError("path 必须为非空字符串", status_code=400)
+    if not file_path.strip() or file_path != file_path.strip():
+        raise DumpPathError("path 不能为空或包含首尾空白", status_code=400)
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in '\u2028\u2029' for ch in file_path):
+        raise DumpPathError("path 包含非法控制字符", status_code=400)
+    try:
+        encoded_path = file_path.encode('utf-8')
+    except UnicodeEncodeError:
+        raise DumpPathError("path 包含非法 Unicode 字符", status_code=400)
+    if len(file_path) > _MAX_DUMP_PATH_LENGTH or len(encoded_path) > _MAX_DUMP_PATH_LENGTH:
+        raise DumpPathError("导出路径长度超出限制", status_code=400)
+    if file_path.endswith(('/', '\\')):
+        raise DumpPathError("导出路径不能以路径分隔符结尾", status_code=400)
+    if re.match(r'^[a-zA-Z]:', file_path):
+        raise DumpPathError("禁止使用带盘符的路径", status_code=403)
+    norm = file_path.replace('\\', '/')
+    if os.path.isabs(file_path) or norm.startswith('/'):
+        raise DumpPathError("禁止使用绝对路径或 UNC 路径", status_code=403)
+    parts = [part for part in norm.split('/') if part]
+    if len(parts) > _MAX_DUMP_PATH_DEPTH:
+        raise DumpPathError("导出路径目录层级过深", status_code=400)
+    if not parts or '..' in parts:
+        raise DumpPathError("禁止路径穿越（..）", status_code=403)
+    for part in parts:
+        if len(part.encode('utf-8')) > _MAX_DUMP_COMPONENT_BYTES:
+            raise DumpPathError("导出路径组件字节长度超出限制", status_code=400)
+    basename = parts[-1]
+    if basename in {'.', '..'}:
+        raise DumpPathError("非法导出文件名", status_code=400)
+    if len(basename.encode('utf-8')) > _MAX_DUMP_BASENAME_BYTES:
+        raise DumpPathError("导出文件名过长", status_code=400)
+    _, ext = os.path.splitext(basename)
+    if ext.lower() not in _DUMP_ALLOWED_EXTENSIONS or len(basename) <= len(ext):
+        raise DumpPathError("导出文件扩展名仅支持 .toml / .yaml / .yml", status_code=400)
+    if _has_symlink_component(file_path):
+        raise DumpPathError("导出路径及父目录禁止包含符号链接", status_code=403)
+
+    cwd_real = os.path.realpath(base_dir or os.getcwd())
+    target_real = os.path.realpath(os.path.join(cwd_real, file_path))
+    parent_real = os.path.dirname(target_real)
+    try:
+        target_in_base = os.path.commonpath([cwd_real, target_real]) == cwd_real
+        parent_in_base = os.path.commonpath([cwd_real, parent_real]) == cwd_real
+    except ValueError:
+        target_in_base = False
+        parent_in_base = False
+    if not target_in_base or not parent_in_base or target_real == cwd_real:
+        raise DumpPathError("导出路径越界，仅允许写入工作目录内", status_code=403)
+    return file_path, target_real
 
 
 try:
@@ -222,20 +308,29 @@ class Config(UserDict):
 
     def dump(self, file):
         """ 转储到旧版配置文件 """
-        if not file:
+        if file is None or file == '':
             file = 'config.toml'
-        if os.path.exists(file):
+        file, target_real = resolve_safe_dump_path(file)
+        if os.path.exists(target_real):
             from datetime import datetime
             import logging
             logger = logging.getLogger('biliup')
-            new_name = f'{file}.backup.{datetime.now().strftime("%Y%m%d%H%M%S")}'
+            ts = datetime.now().strftime("%Y%m%d%H%M%S")
+            suffix_idx = 0
+            while True:
+                collision = '' if suffix_idx == 0 else f'.{suffix_idx}'
+                new_name = f'{file}.backup.{ts}{collision}'
+                backup_real = f'{target_real}.backup.{ts}{collision}'
+                if not os.path.exists(backup_real):
+                    break
+                suffix_idx += 1
             logger.info(f"{file} 文件已存在，已将原文件重命名为 {new_name}")
-            os.rename(file, new_name)
+            os.rename(target_real, backup_real)
         exclude_keys = ['PluginInfo', 'upload_filename', 'url_upload_count', 'file_upload_count', 'sync_downloader_map']
         temp = {k: v for k, v in self.data.items() if k not in exclude_keys}
-        if self.data.get('yaml') or file.endswith(".yaml"):
+        if target_real.lower().endswith(('.yaml', '.yml')):
             import yaml
-            with open(file, 'w+', encoding='utf-8') as stream:
+            with open(target_real, 'w+', encoding='utf-8') as stream:
                 yaml.dump(temp, stream, default_flow_style=False, allow_unicode=True)
         else:
             import tomli_w
@@ -246,7 +341,7 @@ class Config(UserDict):
                     return [_strip_none_for_toml(item) for item in obj if item is not None]
                 return obj
             # print(config)
-            with open(file, 'wb') as stream:
+            with open(target_real, 'wb') as stream:
                 tomli_w.dump(_strip_none_for_toml(temp), stream)
         return file
 

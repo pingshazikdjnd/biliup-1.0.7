@@ -262,11 +262,11 @@ class TestStabilityAndRecovery(unittest.IsolatedAsyncioTestCase):
                 patch.object(bili, 'aget_stream', new=AsyncMock(return_value=stream_ok)), \
                 patch.object(bili, 'acheck_url_healthy', new=AsyncMock(return_value='https://tx.example/live_1.flv?cdn=tx')), \
                 patch.object(bili, 'download', return_value=True) as mock_dl, \
-                patch('biliup.engine.download.time.sleep') as mock_sleep:
+                patch.object(bili._stop_event, 'wait', return_value=False) as mock_wait:
             self._run_with_bg_loop(bili.start)
 
         mock_dl.assert_called_once()
-        self.assertEqual(mock_sleep.call_args_list, [call(5)])
+        self.assertEqual(mock_wait.call_args_list, [call(5)])
         self.assertIsNone(bili.raw_stream_url)
         self.assertFalse(bili._retryable_failure)
 
@@ -294,11 +294,11 @@ class TestStabilityAndRecovery(unittest.IsolatedAsyncioTestCase):
                 patch.object(bili2, 'aget_stream', new=AsyncMock(return_value=stream_ok)), \
                 patch.object(bili2, 'acheck_url_healthy', new=AsyncMock(side_effect=health_results)), \
                 patch.object(bili2, 'download', side_effect=dl_results) as mock_dl2, \
-                patch('biliup.engine.download.time.sleep') as mock_sleep2:
+                patch.object(bili2._stop_event, 'wait', return_value=False) as mock_wait2:
             self._run_with_bg_loop(bili2.start)
 
         self.assertEqual(mock_dl2.call_count, 2)
-        self.assertEqual(mock_sleep2.call_args_list, [call(5), call(10)])
+        self.assertEqual(mock_wait2.call_args_list, [call(5), call(10)])
         # 第 2 轮仅因校验失败（未下载），第 3 轮跳过惩罚升级，因此 level 只从 0->1 升过一次（在第 2 轮进入时）
         self.assertEqual(bilibili_mod._BILIUP_PENALTY_STATE['12346']['level'], 1)
 
@@ -315,11 +315,11 @@ class TestStabilityAndRecovery(unittest.IsolatedAsyncioTestCase):
                 patch.object(bili3, 'check_login_status', new=AsyncMock(return_value=1)), \
                 patch.object(bili3, 'aget_stream', new=AsyncMock(return_value=stream_ok)), \
                 patch.object(bili3, 'download', side_effect=_soft_dl), \
-                patch('biliup.engine.download.time.sleep') as mock_sleep3:
+                patch.object(bili3._stop_event, 'wait', return_value=False) as mock_wait3:
             info_soft = self._run_with_bg_loop(bili3.start)
 
         self.assertTrue(info_soft['disk_soft_triggered'])
-        mock_sleep3.assert_not_called()
+        mock_wait3.assert_not_called()
 
         # 3d. 连续重试达到 in_session_retry_max=4 上限后按 (5, 10, 15, 20) 退避并退出
         bili4 = bilibili_mod.Bililive('bili_cap', 'https://live.bilibili.com/12348')
@@ -327,9 +327,9 @@ class TestStabilityAndRecovery(unittest.IsolatedAsyncioTestCase):
                 patch.object(bilibili_mod.wbi, 'key', 'test_wbi_key'), \
                 patch.object(bilibili_mod.client, 'get', new=AsyncMock(side_effect=httpx.ConnectTimeout('still down'))), \
                 patch.object(bili4, 'update_wbi', new=AsyncMock()), \
-                patch('biliup.engine.download.time.sleep') as mock_sleep4:
+                patch.object(bili4._stop_event, 'wait', return_value=False) as mock_wait4:
             self._run_with_bg_loop(bili4.start)
-        self.assertEqual(mock_sleep4.call_args_list, [call(5), call(10), call(15), call(20)])
+        self.assertEqual(mock_wait4.call_args_list, [call(5), call(10), call(15), call(20)])
 
         # 3e. hls_fmp4 在等待窗口内未拿到流时设置 _retryable_failure = True
         bili5 = bilibili_mod.Bililive('bili_hls_wait', 'https://live.bilibili.com/12349')
@@ -493,7 +493,7 @@ class TestStabilityAndRecovery(unittest.IsolatedAsyncioTestCase):
         def fake_popen_err(cmd, **kwargs):
             part_path = cmd[-1]
             with open(part_path, 'wb') as f:
-                f.write(b'PARTIAL_FLV_DATA')
+                f.write(b'PARTIAL_FLV_DATA' * 128)
             proc = MagicMock()
             proc.stdout.readline.return_value = b''
             proc.returncode = 1
@@ -923,7 +923,7 @@ class TestStabilityAndRecovery(unittest.IsolatedAsyncioTestCase):
             d.stop()
         self.assertFalse(os.path.exists(pidfile))
 
-        # 9f. stop() 在 SIGTERM 循环超过 10s 超时后升级 SIGKILL，轮询退出后清理 pidfile
+        # 9f. stop() 仅发送一次 SIGTERM，超过 10s 超时后升级 SIGKILL，轮询退出后清理 pidfile
         with open(pidfile, 'w', encoding='utf-8') as f:
             f.write('44445\n')
         mono_values = iter([100.0, 100.5, 111.0, 111.0, 111.0, 111.1, 111.2])
@@ -935,7 +935,8 @@ class TestStabilityAndRecovery(unittest.IsolatedAsyncioTestCase):
 
         def _fake_os_kill(target_pid, sig):
             probe_calls[0] += 1
-            if probe_calls[0] == 1:
+            # 前两次在 SIGTERM 等待轮询期间仍存活，升级 SIGKILL 后第 1 次探测存活、第 2 次 ESRCH
+            if probe_calls[0] <= 3:
                 return None
             raise OSError(errno.ESRCH, 'No such process')
 
@@ -951,8 +952,8 @@ class TestStabilityAndRecovery(unittest.IsolatedAsyncioTestCase):
                 d.stop()
 
         self.assertFalse(os.path.exists(pidfile))
-        self.assertEqual(kill_sigs, [daemon_mod.SIGTERM, daemon_mod.SIGTERM, 9])
-        self.assertEqual(probe_calls[0], 2)
+        self.assertEqual(kill_sigs, [daemon_mod.SIGTERM, 9])
+        self.assertEqual(probe_calls[0], 4)
         self.assertIn(call(0.1), daemon_sleep_mock.call_args_list)
         self.assertTrue(any('停止守护进程超时' in msg for msg in warn_logs.output))
 
@@ -1044,11 +1045,11 @@ class TestStabilityAndRecovery(unittest.IsolatedAsyncioTestCase):
                 patch.object(bili, 'check_login_status', new=AsyncMock(return_value=1)), \
                 patch.object(bili, 'aget_stream', new=AsyncMock(return_value=stream_ok)), \
                 patch.object(bili, 'download', return_value=True) as mock_dl, \
-                patch('biliup.engine.download.time.sleep') as mock_sleep:
+                patch.object(bili._stop_event, 'wait', return_value=False) as mock_wait:
             self._run_with_bg_loop(bili.start)
 
         mock_dl.assert_called_once()
-        self.assertEqual(mock_sleep.call_args_list, [call(5), call(10), call(15)])
+        self.assertEqual(mock_wait.call_args_list, [call(5), call(10), call(15)])
         self.assertFalse(bili._retryable_failure)
 
         # HTTP 404 不重试、零延迟退出
@@ -1057,11 +1058,11 @@ class TestStabilityAndRecovery(unittest.IsolatedAsyncioTestCase):
                 patch.object(bilibili_mod.wbi, 'key', 'test_wbi_key'), \
                 patch.object(bilibili_mod.client, 'get', new=AsyncMock(side_effect=_make_http_status_error(404))), \
                 patch.object(bili_404, 'update_wbi', new=AsyncMock()), \
-                patch('biliup.engine.download.time.sleep') as mock_sleep_404:
+                patch.object(bili_404._stop_event, 'wait', return_value=False) as mock_wait_404:
             self._run_with_bg_loop(bili_404.start)
 
         self.assertFalse(bili_404._retryable_failure)
-        mock_sleep_404.assert_not_called()
+        mock_wait_404.assert_not_called()
 
     # 12. 冷启动 wbi.key is None 且首轮 update_wbi() 失败时不抛 ValueError 并可重试恢复
     def test_12_wbi_cold_start_none_key_no_valueerror_and_recovers(self):
@@ -1098,12 +1099,12 @@ class TestStabilityAndRecovery(unittest.IsolatedAsyncioTestCase):
                 patch.object(bilibili_mod.client, 'get', new=AsyncMock(side_effect=room_resps)) as room_get_mock, \
                 patch.object(bili, 'aget_stream', new=AsyncMock(return_value=stream_ok)), \
                 patch.object(bili, 'download', return_value=True) as mock_dl, \
-                patch('biliup.engine.download.time.sleep') as mock_sleep:
+                patch.object(bili._stop_event, 'wait', return_value=False) as mock_wait:
             with self.assertLogs('biliup', level='WARNING') as wbi_warns:
                 self._run_with_bg_loop(bili.start)
 
         mock_dl.assert_called_once()
-        self.assertEqual(mock_sleep.call_args_list, [call(5)])
+        self.assertEqual(mock_wait.call_args_list, [call(5)])
         self.assertEqual(room_get_mock.await_count, 2)
         self.assertIsNotNone(bilibili_mod.wbi.key)
         self.assertTrue(any('WBI key' in msg for msg in wbi_warns.output))
@@ -1156,7 +1157,7 @@ class TestStabilityAndRecovery(unittest.IsolatedAsyncioTestCase):
             dl_no_dst.database_row_id = add_stream_info(db, dl_no_dst.fname, dl_no_dst.url, time.localtime())
 
         with patch('biliup.engine.download.SessionLocal', self._TestSession), \
-                patch('biliup.engine.download.subprocess.Popen', side_effect=_make_popen_with_part(1, b'PART1')), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=_make_popen_with_part(1, b'PART1' * 256)), \
                 patch('biliup.engine.download._rename_with_retry', side_effect=PermissionError('win lock')):
             ret1 = dl_no_dst.ffmpeg_download()
 
@@ -1178,7 +1179,7 @@ class TestStabilityAndRecovery(unittest.IsolatedAsyncioTestCase):
 
         with patch('biliup.engine.download.SessionLocal', self._TestSession), \
                 patch.object(dl_has_dst, 'gen_download_filename', return_value='perm_has_dst'), \
-                patch('biliup.engine.download.subprocess.Popen', side_effect=_make_popen_with_part(1, b'PART2')), \
+                patch('biliup.engine.download.subprocess.Popen', side_effect=_make_popen_with_part(1, b'PART2' * 256)), \
                 patch('biliup.engine.download._rename_with_retry', side_effect=PermissionError('target locked')):
             ret2 = dl_has_dst.ffmpeg_download()
 

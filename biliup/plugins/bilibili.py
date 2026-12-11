@@ -2,6 +2,7 @@ import time
 import json
 import re
 import asyncio
+import threading
 from urllib.parse import urlparse
 
 import httpx
@@ -19,6 +20,7 @@ STREAM_NAME_REGEXP = r"/live-bvc/\d+/(live_[^/\.]+)"
 WBI_WEB_LOCATION = "444.8"
 TRANSCODE_QN_WHITELIST = {80, 150, 250, 400, 401}
 _BILIUP_PENALTY_STATE = {}  # 新增：全局状态机字典，用于记录各直播间的惩罚等级与拉流时间
+_BILIUP_PENALTY_LOCK = threading.Lock()
 
 @Plugin.download(regexp=r'https?://(b23\.tv|live\.bilibili\.com)')
 class Bililive(DownloadBase):
@@ -48,10 +50,28 @@ class Bililive(DownloadBase):
         self.bili_wait_transcode = config.get('bili_wait_transcode', False)
         self.bili_transcode_fallback_ffmpeg = config.get('bili_transcode_fallback_ffmpeg', False)
         self._transcode_recheck_count = 0
+        self._penalty_rollback_info = None
         try:
             self.bili_wait_transcode_timeout = max(0, int(config.get('bili_wait_transcode_timeout', 120)))
         except (ValueError, TypeError):
             self.bili_wait_transcode_timeout = 120
+
+    def on_non_upstream_abort(self):
+        """本地磁盘写满或外部主动停录退出时，经 CAS 校验回滚本次拉流打卡时间戳，避免误算为上游 600s 内断流或覆盖其他会话记录。"""
+        info = getattr(self, '_penalty_rollback_info', None)
+        if not info:
+            return
+        self._penalty_rollback_info = None
+        if len(info) == 3:
+            room_id_str, prev_last_time, written_ts = info
+        else:
+            room_id_str, prev_last_time = info
+            written_ts = None
+        with _BILIUP_PENALTY_LOCK:
+            state = _BILIUP_PENALTY_STATE.get(room_id_str)
+            if isinstance(state, dict):
+                if written_ts is None or state.get('last_time') == written_ts:
+                    state['last_time'] = prev_last_time
 
     def _select_target_qn(self, stream_urls: dict):
         """根据期望画质选择实际目标画质键；bili_qn == 0 时选择当前可用的最低画质。"""
@@ -208,6 +228,7 @@ class Bililive(DownloadBase):
             return True
         else:
             self.__login_mid = await self.check_login_status()
+            self._penalty_rollback_info = None
 
         # 复用原画 m3u8 流
         if  self.raw_stream_url is not None \
@@ -218,7 +239,13 @@ class Bililive(DownloadBase):
             if url is not None:
                 logger.debug(f"{self.plugin_msg}: 复用 {url}")
                 self.raw_stream_url = url
-                _BILIUP_PENALTY_STATE.setdefault(str(self.__real_room_id), {'level': 0, 'last_time': 0})['last_time'] = time.time()
+                room_id_str = str(self.__real_room_id)
+                with _BILIUP_PENALTY_LOCK:
+                    state = _BILIUP_PENALTY_STATE.setdefault(room_id_str, {'level': 0, 'last_time': 0})
+                    prev_last_time = state.get('last_time', 0)
+                    written_ts = time.time()
+                    state['last_time'] = written_ts
+                self._penalty_rollback_info = (room_id_str, prev_last_time, written_ts)
                 self.live_start_time = live_start_time
                 self._transcode_recheck_count = 0
                 return True
@@ -227,38 +254,39 @@ class Bililive(DownloadBase):
 
         # ================= 新增：状态机分级惩罚与600秒自愈窗口判定 =================
         room_id_str = str(self.__real_room_id)
-        state = _BILIUP_PENALTY_STATE.setdefault(room_id_str, {'level': 0, 'last_time': 0})
-        if not getattr(self, '_skip_penalty_update', False):
-            current_time = time.time()
-            last_time = state['last_time']
+        with _BILIUP_PENALTY_LOCK:
+            state = _BILIUP_PENALTY_STATE.setdefault(room_id_str, {'level': 0, 'last_time': 0})
+            if not getattr(self, '_skip_penalty_update', False):
+                current_time = time.time()
+                last_time = state['last_time']
 
-            if last_time > 0:
-                heal_window = 600
-                if isinstance(self.segment_time, str) and ':' in self.segment_time:
-                    try:
-                        h, m, s = map(int, self.segment_time.strip().split(':'))
-                        seg_sec = h * 3600 + m * 60 + s
-                        if 0 < seg_sec < heal_window:
-                            heal_window = max(60, seg_sec - 30)
-                    except (ValueError, TypeError):
-                        pass
-                last_eff = getattr(self, '_last_effective_segment_sec', None)
-                if isinstance(last_eff, int) and not isinstance(last_eff, bool) and 0 < last_eff < heal_window:
-                    heal_window = max(60, last_eff - 30)
-                if (current_time - last_time) >= heal_window:
-                    if state['level'] != 0:
-                        logger.info(f"{self.plugin_msg}: 录制已稳定超过自愈窗口({heal_window}s)，网络自愈，惩罚等级重置为 Level 0 (正常模式)")
-                    state['level'] = 0
-                else:
-                    if state['level'] == 0:
-                        state['level'] = 1
-                        logger.warning(f"{self.plugin_msg}: 距离上次拉流不足{heal_window}秒即断开！升级至 Level 1 惩罚期，优先使用回退 API。")
-                    elif state['level'] == 1:
-                        state['level'] = 2
-                        logger.warning(f"{self.plugin_msg}: 连回退 API 也出现快速断流！升级至 Level 2 探测期，强制换回官方 API 以打破死锁。")
-                    elif state['level'] == 2:
+                if last_time > 0:
+                    heal_window = 600
+                    if isinstance(self.segment_time, str) and ':' in self.segment_time:
+                        try:
+                            h, m, s = map(int, self.segment_time.strip().split(':'))
+                            seg_sec = h * 3600 + m * 60 + s
+                            if 0 < seg_sec < heal_window:
+                                heal_window = max(60, seg_sec - 30)
+                        except (ValueError, TypeError):
+                            pass
+                    last_eff = getattr(self, '_last_effective_segment_sec', None)
+                    if isinstance(last_eff, int) and not isinstance(last_eff, bool) and 0 < last_eff < heal_window:
+                        heal_window = max(60, last_eff - 30)
+                    if (current_time - last_time) >= heal_window:
+                        if state['level'] != 0:
+                            logger.info(f"{self.plugin_msg}: 录制已稳定超过自愈窗口({heal_window}s)，网络自愈，惩罚等级重置为 Level 0 (正常模式)")
                         state['level'] = 0
-                        logger.warning(f"{self.plugin_msg}: 探测期依然快速断流，重置惩罚等级回 Level 0 重新循环。")
+                    else:
+                        if state['level'] == 0:
+                            state['level'] = 1
+                            logger.warning(f"{self.plugin_msg}: 距离上次拉流不足{heal_window}秒即断开！升级至 Level 1 惩罚期，优先使用回退 API。")
+                        elif state['level'] == 1:
+                            state['level'] = 2
+                            logger.warning(f"{self.plugin_msg}: 连回退 API 也出现快速断流！升级至 Level 2 探测期，强制换回官方 API 以打破死锁。")
+                        elif state['level'] == 2:
+                            state['level'] = 0
+                            logger.warning(f"{self.plugin_msg}: 探测期依然快速断流，重置惩罚等级回 Level 0 重新循环。")
         # =========================================================================
 
         # --- 等待转码流逻辑 (替换原第 154 行) ---
@@ -388,7 +416,12 @@ class Bililive(DownloadBase):
             self._transcode_recheck_count = 0
 
         # ================= 新增：成功拉流全局打卡更新时间戳 =================
-        _BILIUP_PENALTY_STATE[str(self.__real_room_id)]['last_time'] = time.time()
+        with _BILIUP_PENALTY_LOCK:
+            state = _BILIUP_PENALTY_STATE.setdefault(room_id_str, {'level': 0, 'last_time': 0})
+            prev_last_time = state.get('last_time', 0)
+            written_ts = time.time()
+            state['last_time'] = written_ts
+        self._penalty_rollback_info = (room_id_str, prev_last_time, written_ts)
         self.live_start_time = live_start_time
         # ====================================================================
 

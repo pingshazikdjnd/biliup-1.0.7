@@ -199,11 +199,22 @@ class Daemon(object):
             logger.error(f'权限不足，无法校验 PID {pid} 身份，保留 PID 文件 {self.pidfile} 并放弃停止')
             sys.exit(1)
 
-        # 杀进程
+        # 杀进程：仅发送一次 SIGTERM，随后轮询进程退出状态，避免每 0.1s 重复发送信号打断优雅清理
         deadline = time.monotonic() + 10.0
         try:
+            os.killpg(os.getpgid(pid), SIGTERM)
             while True:
-                os.killpg(os.getpgid(pid), SIGTERM)
+                try:
+                    os.kill(pid, 0)
+                except OSError as probe_err:
+                    if isinstance(probe_err, ProcessLookupError) or probe_err.errno == errno.ESRCH:
+                        self.delpid()
+                        break
+                    if probe_err.errno != errno.EPERM:
+                        raise
+                if not _is_live_biliup_pid(pid):
+                    self.delpid()
+                    break
                 if time.monotonic() >= deadline:
                     logger.warning(f'停止守护进程超时 (pid={pid})，尝试强制终止')
                     sigkill = getattr(signal, 'SIGKILL', None)

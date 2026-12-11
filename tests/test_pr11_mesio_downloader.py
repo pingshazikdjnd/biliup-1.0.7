@@ -170,6 +170,7 @@ class TestPR11MesioDownloader(unittest.TestCase):
 
     def tearDown(self):
         handler_mod.clear_pending_soft_upload_urls()
+        handler_mod.reset_upload_shutdown()
         UploadBase.reset_last_claimed_videos()
         self._engine.dispose()
         os.chdir(self._orig_cwd)
@@ -669,9 +670,9 @@ class TestPR11MesioDownloader(unittest.TestCase):
         def fake_popen(cmd, **kwargs):
             sdir = _extract_session_dir(cmd)
             with open(os.path.join(sdir, 'seg_000.flv'), 'wb') as f:
-                f.write(b'H' * 100)
+                f.write(b'H' * 1024)
             with open(os.path.join(sdir, 'seg_001.flv'), 'wb') as f:
-                f.write(b'T' * 50)
+                f.write(b'T' * 1024)
 
             def on_poll(proc, count):
                 if count == 2:

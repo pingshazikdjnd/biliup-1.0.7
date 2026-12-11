@@ -18,7 +18,7 @@ from .common.notify import send_notification
 from .common.tools import NamedLock, get_file_birth_timestamp, get_file_create_timestamp, processor
 from .common.util import check_timerange
 from .database.db import get_stream_info_by_filename, SessionLocal
-from .downloader import biliup_download
+from .downloader import biliup_download, get_url_generation
 from .engine.event import Event
 from .engine.upload import UploadBase
 from .uploader import upload, fmt_title_and_desc, resolve_streamer_entry
@@ -43,6 +43,26 @@ def clear_notified_exhausted_files():
 _soft_upload_lock = threading.Lock()
 _pending_soft_upload_urls: Set[str] = set()
 _upload_delay_events: Dict[str, threading.Event] = {}
+_upload_shutdown_event = threading.Event()
+
+
+def request_upload_shutdown() -> None:
+    """标记上传阶段停机并唤醒所有处于上传延迟等待中的线程，避免停机期间继续发起新上传。"""
+    with _soft_upload_lock:
+        _upload_shutdown_event.set()
+        for evt in _upload_delay_events.values():
+            evt.set()
+
+
+def reset_upload_shutdown() -> None:
+    """重置上传停机标记并清理残留软水位标记（主要供程序重入与单元测试隔离使用）。"""
+    with _soft_upload_lock:
+        _upload_shutdown_event.clear()
+        _pending_soft_upload_urls.clear()
+
+
+def is_upload_shutdown_requested() -> bool:
+    return _upload_shutdown_event.is_set()
 
 
 def clear_pending_soft_upload_urls():
@@ -75,22 +95,26 @@ def _consume_pending_soft_upload(url: str) -> bool:
 
 
 def _wait_upload_delay(url: str, delay: int) -> bool:
-    """等待上传延迟；若等待前或等待期间收到软水位标记则立即返回 True。"""
+    """等待上传延迟；若等待前或等待期间收到软水位标记则立即返回 True（收到停机信号则提前唤醒并返回 False）。"""
     delay_event = threading.Event()
     with _soft_upload_lock:
+        if _upload_shutdown_event.is_set():
+            return False
         if url in _pending_soft_upload_urls:
             _pending_soft_upload_urls.discard(url)
             return True
         _upload_delay_events[url] = delay_event
+    woken_by_soft = False
     try:
         delay_event.wait(timeout=delay)
     finally:
         with _soft_upload_lock:
             if _upload_delay_events.get(url) is delay_event:
                 _upload_delay_events.pop(url, None)
-            woken_by_soft = url in _pending_soft_upload_urls
-            if woken_by_soft:
-                _pending_soft_upload_urls.discard(url)
+            if not _upload_shutdown_event.is_set():
+                woken_by_soft = url in _pending_soft_upload_urls
+                if woken_by_soft:
+                    _pending_soft_upload_urls.discard(url)
     return woken_by_soft
 
 
@@ -162,6 +186,7 @@ def pre_processor(name, url):
             return
         url_status[url] = 1
         pending_download_urls.discard(url)
+        gen = get_url_generation(url)
 
     logger.debug(f"{name} - {url} 开播了准备下载")
     try:
@@ -177,7 +202,7 @@ def pre_processor(name, url):
             url_status[url] = 0 if check_timerange(name, url=url) else 2
             pending_download_urls.discard(url)
         raise
-    yield Event(DOWNLOAD, (name, url))
+    yield Event(DOWNLOAD, (name, url, gen))
 
 
 def _resolve_streamer_entry(name: str, url: str = None):
@@ -210,7 +235,7 @@ def _run_downloaded_processor(stream_info):
 
 
 @event_manager.register(DOWNLOAD, block='Asynchronous1')
-def process(name, url):
+def process(name, url, expected_gen=None):
     url_status = context['PluginInfo'].url_status
     upload_stream_info = None
     # 下载开始
@@ -218,11 +243,25 @@ def process(name, url):
         with NamedLock('download_dispatch'):
             url_status[url] = 1
             pending_download_urls.discard(url)
+        gen = get_url_generation(url) if expected_gen is None else expected_gen
         _, streamer_cfg = resolve_streamer_entry(name, url)
         if streamer_cfg is None:
             logger.warning(f"主播配置不存在（可能已被删除），跳过下载: {name} - {url}")
             return
-        stream_info = biliup_download(name, url, streamer_cfg.copy())
+        cfg_url = streamer_cfg.get('url')
+        url_matches = (
+            cfg_url == url
+            or (isinstance(cfg_url, (list, tuple, set)) and url in cfg_url)
+        )
+        if not url_matches:
+            logger.warning(f"主播配置 URL 已变更（不再匹配 {url}），跳过下载: {name} - {url}")
+            return
+        download_cfg = streamer_cfg.copy()
+        download_cfg['_expected_download_gen'] = gen
+        stream_info = biliup_download(name, url, download_cfg)
+        if stream_info is None:
+            logger.info(f"下载会话已取消或失效，跳过后续处理与上传: {name} - {url}")
+            return
         _run_downloaded_processor(stream_info)
         if stream_info.get('disk_soft_triggered'):
             _mark_pending_soft_upload(stream_info.get('url') or url)
@@ -421,6 +460,9 @@ def _resolve_upload_stream_info(stream_info: dict, name: str, file_list: List[Up
 def process_upload(stream_info):
     url = stream_info['url']
     name = stream_info['name']
+    if _upload_shutdown_event.is_set():
+        logger.info(f'{name} -> {url} 收到停机信号，跳过本次上传')
+        return
     url_upload_count = context['url_upload_count']
     is_soft_event = bool(stream_info.get('disk_soft_triggered'))
     # 永远不可能有两个同url的下载线程
@@ -496,6 +538,9 @@ def process_upload(stream_info):
                 waited_delay = True
                 logger.info(f'{name} -> {url} {delay}s 后检测是否上传')
                 woken_by_soft = _wait_upload_delay(url, delay)
+                if _upload_shutdown_event.is_set():
+                    logger.info(f'{name} -> {url} 上传延迟等待因停机唤醒，取消本次上传')
+                    return
                 if woken_by_soft or _consume_pending_soft_upload(url):
                     soft_triggered = True
                     woken_by_soft = True
@@ -519,11 +564,19 @@ def process_upload(stream_info):
                 logger.debug(f'{name} 延迟结束后待传文件已不存在，跳过本次上传')
                 return
 
+        if _upload_shutdown_event.is_set():
+            logger.info(f'{name} -> {url} 收到停机信号，取消本次上传')
+            return
+
         stream_info = _resolve_upload_stream_info(stream_info, name, file_list)
 
         upload_count = UploadBase.get_max_upload_count(file_list)
         filelist = None
         if upload_count < max_upload_limit:
+            if _upload_shutdown_event.is_set():
+                logger.info(f'{name} -> {url} 收到停机信号，回退计数并取消本次上传')
+                _rollback_file_upload_counts(file_list)
+                return
             logger.info(f"开始第{upload_count+1}次上传： {name}")
 
             # 上传webhook部分

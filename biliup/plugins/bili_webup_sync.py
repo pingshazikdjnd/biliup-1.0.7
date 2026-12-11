@@ -16,7 +16,7 @@ import urllib.parse
 from dataclasses import asdict, dataclass, field, InitVar
 from json import JSONDecodeError
 from os.path import splitext, basename
-from typing import Callable, Dict, Union, Any, List
+from typing import Callable, Dict, Union, Any, List, Optional
 from urllib import parse
 from urllib.parse import quote
 
@@ -77,7 +77,15 @@ class BiliWebAsync(UploadBase):
         self.user_cookie = user_cookie
         self.video_queue: queue.SimpleQueue = video_queue
 
-    def upload(self, total_size: int, stop_event: threading.Event, output_prefix: str, file_name_callback: Callable[[str], None] = None, database_row_id=0) -> List[UploadBase.FileInfo]:
+    def upload(
+            self,
+            total_size: int,
+            stop_event: threading.Event,
+            output_prefix: str,
+            file_name_callback: Callable[[str], None] = None,
+            database_row_id=0,
+            abort_event: Optional[threading.Event] = None,
+    ) -> List[UploadBase.FileInfo]:
         # print("开始同步上传")
         logger.info(f"开始同步上传 {database_row_id}")
         file_index = 1
@@ -115,47 +123,74 @@ class BiliWebAsync(UploadBase):
         videos.is_only_self = self.is_only_self
         videos.charging_pay = self.charging_pay
 
+        def _is_aborted() -> bool:
+            return abort_event is not None and abort_event.is_set()
+
         thread_list = []
         while True:
-            # 调试使用 分p 强制停止
-            # if file_index > 10:
-            #     logger.info(f"[consumer debug] 停止下载回调")
-            #     stop_event.set()
-            #     break
+            if _is_aborted() or stop_event.is_set():
+                break
 
             file_name = f"{output_prefix}_{file_index}.mkv"
 
-            # if file_name_callback:
-            # file_name_callback(file_name)
             data_size = 0
             video_upload_queue = queue.SimpleQueue()
+            segment_cancel_event = threading.Event()
 
-            t = threading.Thread(target=bili.upload_stream, args=(video_upload_queue,
-                                 file_name, total_size, self.lines, videos, stop_event, file_name_callback, self.submit_api), daemon=True, name=f"upload_{file_index}")
+            t = threading.Thread(
+                target=bili.upload_stream,
+                args=(
+                    video_upload_queue,
+                    file_name,
+                    total_size,
+                    self.lines,
+                    videos,
+                    stop_event,
+                    file_name_callback,
+                    self.submit_api,
+                ),
+                kwargs={'cancel_event': segment_cancel_event},
+                daemon=True,
+                name=f"upload_{file_index}",
+            )
             thread_list.append(t)
             t.start()
 
+            aborted = False
             while True:
+                if _is_aborted():
+                    segment_cancel_event.set()
+                    video_upload_queue.put(None)
+                    aborted = True
+                    break
                 try:
                     data = self.video_queue.get(timeout=10)
                 except queue.Empty:
-                    break
-
-                if data is None:
+                    if _is_aborted():
+                        segment_cancel_event.set()
+                        aborted = True
                     video_upload_queue.put(None)
                     break
 
+                if data is None:
+                    if _is_aborted():
+                        segment_cancel_event.set()
+                        aborted = True
+                    video_upload_queue.put(None)
+                    break
+
+                if _is_aborted():
+                    segment_cancel_event.set()
+                    video_upload_queue.put(None)
+                    aborted = True
+                    break
+
                 video_upload_queue.put(data)
-                # print(video_upload_queue.empty())
                 data_size += len(data)
-            # print(f"[consumer] 读取 {file_name} {data_size} 字节")
             logger.info(f"[consumer] 读取 {file_name} {data_size} 字节")
             file_index += 1
-            # print("[consumer] bili.video.videos", bili.video.videos)
             logger.info(f"[consumer] bili.video.videos {bili.video.videos}")
-            if data_size < 100:
-                # print(f"[consumer] 停止下载回调")
-                # n = video_upload_queue.get()
+            if aborted or _is_aborted() or stop_event.is_set() or data_size < 100:
                 logger.info(f"[consumer] 停止下载回调")
                 stop_event.set()
                 break
@@ -394,7 +429,8 @@ class BiliBili:
             videos: 'Data' = None,
             stop_event: threading.Event = None,
             file_name_callback: Callable[[str], None] = None,
-            submit_api: Callable[[str], None] = None
+            submit_api: Callable[[str], None] = None,
+            cancel_event: threading.Event = None,
     ):
 
         logger.info(f"{file_name} 开始上传")
@@ -449,9 +485,10 @@ class BiliBili:
                         break
                 else:
                     logger.warning(f"选择的线路 {self._auto_os['os']} 没有返回对应 endpoint，不做修改")
-        video_part = asyncio.run(upload(stream_queue, file_name, total_size, ret))
-        if video_part is None:
-            stop_event.set()
+        video_part = asyncio.run(upload(stream_queue, file_name, total_size, ret, cancel_event=cancel_event))
+        if video_part is None or (cancel_event is not None and cancel_event.is_set()):
+            if video_part is None:
+                stop_event.set()
             # print("异常流 直接退出")
             return
         video_part['title'] = video_part['title'][:80]
@@ -476,7 +513,7 @@ class BiliBili:
         if file_name_callback:
             file_name_callback(self.save_path)
 
-    async def upos_stream(self, stream_queue, file_name, total_size, ret):
+    async def upos_stream(self, stream_queue, file_name, total_size, ret, cancel_event: threading.Event = None):
         # print("--------------, ", file_name)
         chunk_size = ret['chunk_size']
         auth = ret["auth"]
@@ -507,7 +544,11 @@ class BiliBili:
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = []
             chunk_failed = False
-            for index, chunk in enumerate(self.queue_reader_generator(stream_queue, chunk_size, total_size)):
+            for index, chunk in enumerate(
+                self.queue_reader_generator(stream_queue, chunk_size, total_size, cancel_event=cancel_event)
+            ):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
                 if not chunk:
                     break
                 const_time = time.perf_counter() - st
@@ -526,22 +567,38 @@ class BiliBili:
                 }
                 params_clone = params.copy()
                 semaphore.acquire()
-                future = executor.submit(self.upload_chunk_thread,
-                                         url, chunk, params_clone, headers, file_name)
+                future = executor.submit(
+                    self.upload_chunk_thread,
+                    url,
+                    chunk,
+                    params_clone,
+                    headers,
+                    file_name,
+                    cancel_event=cancel_event,
+                )
                 future.add_done_callback(lambda x: semaphore.release())
                 futures.append(future)
                 st = time.perf_counter()
 
                 for f in list(futures):
                     if f.done():
-                        if f.result() is None:
+                        if not f.cancelled() and f.result() is None:
                             chunk_failed = True
                         futures.remove(f)
 
                 # 等待所有分片上传完成，并检查失败分片
+            if cancel_event is not None and cancel_event.is_set():
+                for f in futures:
+                    f.cancel()
             for future in concurrent.futures.as_completed(futures):
+                if future.cancelled():
+                    continue
                 if future.result() is None:
                     chunk_failed = True
+
+            if cancel_event is not None and cancel_event.is_set():
+                logger.warning(f"{file_name} 上传已取消，中止合并分片")
+                return None
 
             if chunk_failed:
                 logger.error(f"{file_name} 存在上传失败的分片，中止合并")
@@ -578,12 +635,24 @@ class BiliBili:
                 time.sleep(10)
         pass
 
-    def upload_chunk_thread(self, url, chunk, params_clone, headers, file_name, max_retries=3, backoff_factor=1):
+    def upload_chunk_thread(
+        self,
+        url,
+        chunk,
+        params_clone,
+        headers,
+        file_name,
+        max_retries=3,
+        backoff_factor=1,
+        cancel_event: Optional[threading.Event] = None,
+    ):
         st = time.perf_counter()
         retries = 0
         while retries < max_retries:
+            if cancel_event is not None and cancel_event.is_set():
+                return None
             try:
-                r = requests.put(url=url, params=params_clone, data=chunk, headers=headers)
+                r = requests.put(url=url, params=params_clone, data=chunk, headers=headers, timeout=(15, 60))
 
                 # 如果上传成功，退出重试循环
                 if r.status_code == 200:
@@ -605,7 +674,11 @@ class BiliBili:
 
                     # 计算退避时间，逐步增加重试间隔
                     backoff_time = backoff_factor ** retries
-                    time.sleep(backoff_time)
+                    if cancel_event is not None:
+                        if cancel_event.wait(backoff_time):
+                            return None
+                    else:
+                        time.sleep(backoff_time)
 
             except Exception as e:
                 retries += 1
@@ -613,13 +686,23 @@ class BiliBili:
 
                 # 计算退避时间，逐步增加重试间隔
                 backoff_time = backoff_factor ** retries
-                time.sleep(backoff_time)
+                if cancel_event is not None:
+                    if cancel_event.wait(backoff_time):
+                        return None
+                else:
+                    time.sleep(backoff_time)
 
         # 如果重试了所有次数仍然失败，记录错误
         logger.error(f"{file_name} - chunks-{params_clone['chunk']} - Upload failed after {max_retries} attempts.")
         return None
 
-    def queue_reader_generator(self, simple_queue: queue.SimpleQueue, chunk_size: int, max_size: int):
+    def queue_reader_generator(
+        self,
+        simple_queue: queue.SimpleQueue,
+        chunk_size: int,
+        max_size: int,
+        cancel_event: threading.Event = None,
+    ):
         """
         从 simple_queue 中读取数据并按 chunk_size 大小分块产出 (yield)
         当队列中获取到 None 或者数据总量达到 max_size 后，就用 0x00 补齐到 chunk_size
@@ -640,12 +723,16 @@ class BiliBili:
             save_file = open(self.save_path, "wb")
 
         while chunks_yielded < total_chunks:
+            if cancel_event is not None and cancel_event.is_set():
+                break
             try:
                 data = simple_queue.get(timeout=10)
             except queue.Empty:
                 break
 
             if data is None:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
                 # 数据流结束，用0x00填充剩余的块
                 remaining_chunks = total_chunks - chunks_yielded
                 if remaining_chunks == total_chunks:

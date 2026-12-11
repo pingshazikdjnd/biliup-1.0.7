@@ -225,6 +225,49 @@ const Global: React.FC = () => {
           }}
           showClear={true}
         />
+        <Form.InputNumber
+          field="stream_read_timeout"
+          label="拉流读取超时（stream_read_timeout）"
+          extraText={
+            <div style={{ fontSize: '14px' }}>
+              单次网络读取超时时间，留空保持默认（ffmpeg / streamlink 默认 20 秒，mesio 默认 30 秒）。
+              <br />
+              单位：秒
+            </div>
+          }
+          placeholder="默认 20 (ffmpeg) / 30 (mesio)"
+          suffix="s"
+          min={1}
+          precision={0}
+          step={5}
+          style={{ width: '100%' }}
+          fieldStyle={{
+            alignSelf: 'stretch',
+            padding: 0,
+          }}
+          showClear={true}
+        />
+        <Form.InputNumber
+          field="stream_stall_timeout"
+          label="假死流看门狗超时（stream_stall_timeout）"
+          extraText={
+            <div style={{ fontSize: '14px' }}>
+              监测文件体积与分段输出的看门狗阈值，连续超过该时长无进展则主动终止并触发重连。默认 60 秒；设为 0 关闭。
+              <br />
+              单位：秒
+            </div>
+          }
+          placeholder="60"
+          suffix="s"
+          min={0}
+          step={5}
+          style={{ width: '100%' }}
+          fieldStyle={{
+            alignSelf: 'stretch',
+            padding: 0,
+          }}
+          showClear={true}
+        />
 
         <Form.InputNumber
           field="delay"
