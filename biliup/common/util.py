@@ -3,11 +3,9 @@ import json
 
 import httpx
 from datetime import datetime, timezone
-from biliup import inject_system_truststore
 from biliup.config import config
 import logging
 
-inject_system_truststore()
 try:
     import ssl
     import truststore # type: ignore

@@ -55,15 +55,20 @@ class Bililive(DownloadBase):
             self.bili_wait_transcode_timeout = 120
 
     def on_non_upstream_abort(self):
-        """本地磁盘写满或外部主动停录退出时，回滚本次拉流打卡时间戳，避免误算为上游 600s 内断流。"""
+        """本地磁盘写满或外部主动停录退出时，经 CAS 校验回滚本次拉流打卡时间戳，避免误算为上游 600s 内断流或覆盖其他会话记录。"""
         info = getattr(self, '_penalty_rollback_info', None)
         if not info:
             return
         self._penalty_rollback_info = None
-        room_id_str, prev_last_time = info
+        if len(info) == 3:
+            room_id_str, prev_last_time, written_ts = info
+        else:
+            room_id_str, prev_last_time = info
+            written_ts = None
         state = _BILIUP_PENALTY_STATE.get(room_id_str)
         if isinstance(state, dict):
-            state['last_time'] = prev_last_time
+            if written_ts is None or state.get('last_time') == written_ts:
+                state['last_time'] = prev_last_time
 
     def _select_target_qn(self, stream_urls: dict):
         """根据期望画质选择实际目标画质键；bili_qn == 0 时选择当前可用的最低画质。"""
@@ -234,8 +239,9 @@ class Bililive(DownloadBase):
                 room_id_str = str(self.__real_room_id)
                 state = _BILIUP_PENALTY_STATE.setdefault(room_id_str, {'level': 0, 'last_time': 0})
                 prev_last_time = state.get('last_time', 0)
-                state['last_time'] = time.time()
-                self._penalty_rollback_info = (room_id_str, prev_last_time)
+                written_ts = time.time()
+                state['last_time'] = written_ts
+                self._penalty_rollback_info = (room_id_str, prev_last_time, written_ts)
                 self.live_start_time = live_start_time
                 self._transcode_recheck_count = 0
                 return True
@@ -407,8 +413,9 @@ class Bililive(DownloadBase):
 
         # ================= 新增：成功拉流全局打卡更新时间戳 =================
         state = _BILIUP_PENALTY_STATE.setdefault(room_id_str, {'level': 0, 'last_time': 0})
-        state['last_time'] = time.time()
-        self._penalty_rollback_info = (room_id_str, prev_last_time)
+        written_ts = time.time()
+        state['last_time'] = written_ts
+        self._penalty_rollback_info = (room_id_str, prev_last_time, written_ts)
         self.live_start_time = live_start_time
         # ====================================================================
 

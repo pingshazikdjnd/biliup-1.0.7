@@ -41,17 +41,36 @@ def _is_valid_http_url(value) -> bool:
     return parsed.scheme.lower() in ('http', 'https') and bool(parsed.netloc)
 
 
-def _extract_live_stream_url(info: dict) -> Optional[str]:
-    """防御性提取直播流地址，优先顶层 manifest_url，其次依次检索 requested_formats 与 formats。"""
+def _is_hls_candidate(url_lower: str, proto: str = '') -> bool:
+    return 'm3u8' in proto or 'hls' in proto or '.m3u8' in url_lower
+
+
+def _is_flv_candidate(url_lower: str, proto: str = '', ext: str = '') -> bool:
+    return ext == 'flv' or 'flv' in proto or '.flv' in url_lower
+
+
+def _is_dash_candidate(url_lower: str, proto: str = '') -> bool:
+    return 'dash' in proto or 'mpd' in proto or '.mpd' in url_lower
+
+
+def _extract_live_stream_url(info: dict, *, hls_only: bool = False) -> Optional[str]:
+    """防御性提取直播流地址，优先 HLS/FLV，避免将 DASH .mpd 喂给 stream-gears。"""
     if not isinstance(info, dict):
         return None
+    dash_manifest = None
     top_manifest = info.get('manifest_url')
     if _is_valid_http_url(top_manifest):
-        return top_manifest.strip()
+        top_clean = top_manifest.strip()
+        top_lower = top_clean.lower()
+        top_proto = str(info.get('protocol') or '').lower()
+        if _is_dash_candidate(top_lower, top_proto):
+            dash_manifest = top_clean
+        else:
+            return top_clean
 
-    dash_manifest = None
     other_manifest = None
     hls_url = None
+    flv_url = None
     video_url = None
     fallback_url = None
 
@@ -71,10 +90,11 @@ def _extract_live_stream_url(info: dict) -> Optional[str]:
             if _is_valid_http_url(m_url):
                 m_clean = m_url.strip()
                 m_lower = m_clean.lower()
-                if 'm3u8' in proto or 'hls' in proto or '.m3u8' in m_lower:
+                if _is_hls_candidate(m_lower, proto):
                     return m_clean
-                if ('dash' in proto or 'mpd' in proto or '.mpd' in m_lower) and dash_manifest is None:
-                    dash_manifest = m_clean
+                if _is_dash_candidate(m_lower, proto):
+                    if dash_manifest is None:
+                        dash_manifest = m_clean
                 elif other_manifest is None:
                     other_manifest = m_clean
 
@@ -86,14 +106,18 @@ def _extract_live_stream_url(info: dict) -> Optional[str]:
                 acodec = fmt.get('acodec')
                 if vcodec == 'none' and acodec == 'none':
                     continue
-                if ('m3u8' in proto or 'hls' in proto or '.m3u8' in f_lower) and hls_url is None:
+                if _is_hls_candidate(f_lower, proto) and hls_url is None:
                     hls_url = f_clean
+                elif _is_flv_candidate(f_lower, proto, ext) and not _is_dash_candidate(f_lower, proto) and flv_url is None:
+                    flv_url = f_clean
                 elif vcodec != 'none' and video_url is None:
                     video_url = f_clean
                 elif fallback_url is None:
                     fallback_url = f_clean
 
-    return dash_manifest or other_manifest or hls_url or video_url or fallback_url
+    if hls_only:
+        return hls_url or flv_url
+    return hls_url or flv_url or dash_manifest or other_manifest or video_url or fallback_url
 
 @Plugin.download(regexp=VALID_URL_LIVE)
 class YoutubeLive(DownloadBase):
@@ -130,7 +154,8 @@ class YoutubeLive(DownloadBase):
             self.room_title = info.get('fulltitle') or info.get('title') or self.fname
             self.live_cover_url = info.get('thumbnail')
             self.__webpage_url = info.get('webpage_url') or self.url
-            self.raw_stream_url = _extract_live_stream_url(info)
+            use_hls_only = (not is_check) and (self.downloader == 'stream-gears')
+            self.raw_stream_url = _extract_live_stream_url(info, hls_only=use_hls_only)
             if not self.__webpage_url:
                 logger.error(f"{self.plugin_msg}: 提取错误，缺少有效的 webpage_url -> {info}")
                 return False

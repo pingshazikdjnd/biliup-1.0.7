@@ -14,13 +14,28 @@ _PR_SET_PDEATHSIG = 1
 
 
 def _build_pdeathsig_preexec_fn(sig: int = signal.SIGTERM):
-    """Linux 下构建子进程 PR_SET_PDEATHSIG preexec_fn；非 Linux 安全返回 None。"""
+    """Linux 下构建子进程 PR_SET_PDEATHSIG preexec_fn；非 Linux 安全返回 None。
+
+    设计权衡说明：
+    1. 仅用于与调用线程同生命周期的录播子进程（ffmpeg / streamlink / mesio / ytarchive），
+       区别于 `youtube_tools.py` 中跨任务存活的托管后台服务进程。
+    2. 相比引入跨平台独立原生 launcher，这里采用极简 `preexec_fn`：所有 `ctypes.CDLL` 符号解析
+       和 `parent_pid` 捕获均在 `fork()` 前完成，`_preexec()` 内部仅调用 `prctl` 与 `getppid`/`kill`，
+       绝不执行日志写入、I/O 或获取任何 Python 锁，以规避多线程 `fork()` 死锁风险。
+    3. 因 `fork()` 后不可安全写日志或抛异常上报，`prctl` 的返回值无法在子进程钩子内记录日志。
+    """
     if not sys.platform.startswith('linux'):
         return None
     try:
         libc = ctypes.CDLL(None)
         prctl = libc.prctl
-        prctl.argtypes = (ctypes.c_int, ctypes.c_ulong)
+        prctl.argtypes = (
+            ctypes.c_int,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+        )
         prctl.restype = ctypes.c_int
     except Exception:
         return None
@@ -30,7 +45,7 @@ def _build_pdeathsig_preexec_fn(sig: int = signal.SIGTERM):
 
     def _preexec() -> None:
         # 严格禁止在 fork 后的 preexec_fn 中写日志或获取锁，避免多线程 fork 死锁
-        prctl(_PR_SET_PDEATHSIG, target_sig)
+        prctl(_PR_SET_PDEATHSIG, target_sig, 0, 0, 0)
         if os.getppid() != parent_pid:
             os.kill(os.getpid(), target_sig)
 

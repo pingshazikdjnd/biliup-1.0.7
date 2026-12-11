@@ -140,6 +140,9 @@ async def main(args):
     handler_mod = sys.modules.get('biliup.handler')
     if handler_mod is not None and hasattr(handler_mod, 'reset_upload_shutdown'):
         handler_mod.reset_upload_shutdown()
+    download_mod_init = sys.modules.get('biliup.engine.download')
+    if download_mod_init is not None and hasattr(download_mod_init, 'reset_download_shutdown'):
+        download_mod_init.reset_download_shutdown()
     try:
         from biliup.common.youtube_tools import activate_yt_dlp_override
         activate_yt_dlp_override()
@@ -147,7 +150,8 @@ async def main(args):
         logging.getLogger('biliup').warning('初始化 yt-dlp 本地版本覆盖失败', exc_info=True)
 
     from biliup.app import event_manager
-    from biliup.engine.download import recover_stale_mesio_tmp
+    from biliup.engine.download import recover_stale_mesio_tmp, reset_download_shutdown
+    reset_download_shutdown()
 
     # 启动时删除临时文件夹，并恢复异常退出残留的 mesio 分段录像
     shutil.rmtree('./cache/temp', ignore_errors=True)
@@ -234,19 +238,19 @@ async def main(args):
         if detector is not None and getattr(detector, 'task', None) is not None and not detector.task.done():
             detector.stop()
 
-        # 3. 主动终止活跃下载会话并唤醒上传延迟等待，防止停机期间继续发起上传
-        download_mod = sys.modules.get('biliup.engine.download')
-        if download_mod is not None and hasattr(download_mod, 'stop_all_active_downloads'):
-            try:
-                await asyncio.to_thread(download_mod.stop_all_active_downloads, timeout=3.0)
-            except Exception:
-                logging.getLogger('biliup').warning('停机清理阶段终止活跃下载失败', exc_info=True)
+        # 3. 先标记上传停机再终止活跃下载会话，封死停录收尾期间触发新上传的窗口
         handler_mod = sys.modules.get('biliup.handler')
         if handler_mod is not None and hasattr(handler_mod, 'request_upload_shutdown'):
             try:
                 handler_mod.request_upload_shutdown()
             except Exception:
                 logging.getLogger('biliup').warning('通知上传任务停机失败', exc_info=True)
+        download_mod = sys.modules.get('biliup.engine.download')
+        if download_mod is not None and hasattr(download_mod, 'stop_all_active_downloads'):
+            try:
+                await asyncio.to_thread(download_mod.stop_all_active_downloads, timeout=3.0)
+            except Exception:
+                logging.getLogger('biliup').warning('停机清理阶段终止活跃下载失败', exc_info=True)
 
         # 4. 关闭事件管理器与线程池（不阻塞等待正在撤退的线程）
         try:

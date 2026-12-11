@@ -950,9 +950,199 @@ class TestEngineReliabilityFixes(unittest.TestCase):
             'override': {'downloader': 'mesio'},
         }
         new_diff = {**old_snap, 'override': {'downloader': 'mesio', 'stream_stall_timeout': 30}}
+        new_cookie = {**old_snap, 'override': {'downloader': 'mesio', 'bili_cookie_file': 'b.json'}}
         new_same = {**old_snap, 'remark': 'new_remark', 'override': {'downloader': 'mesio'}}
         self.assertTrue(web_mod._should_stop_active_download_on_update(old_snap, new_diff))
+        self.assertTrue(web_mod._should_stop_active_download_on_update(old_snap, new_cookie))
         self.assertFalse(web_mod._should_stop_active_download_on_update(old_snap, new_same))
+
+    def test_pr_review_reliability_fixes(self):
+        import errno
+        import io
+        import queue
+        import sqlite3
+        from biliup.engine.sync_downloader import SyncDownloader
+        import biliup.plugins.bili_webup_sync as sync_up_mod
+
+        # 1. SQLite SQLITE_FULL + SQLAlchemy .orig wrapper + keyword detection
+        class _FakeSQLiteErr(Exception):
+            sqlite_errorcode = getattr(sqlite3, 'SQLITE_FULL', 13)
+
+        class _FakeSAWrapper(Exception):
+            def __init__(self, orig):
+                super().__init__('wrapper')
+                self.orig = orig
+
+        self.assertTrue(download_mod._is_disk_full_error(_FakeSAWrapper(_FakeSQLiteErr('full'))))
+        self.assertTrue(download_mod._is_disk_full_error('OperationalError: database or disk is full'))
+
+        # 2. Bililive CAS rollback does NOT clobber newer session timestamp
+        bili_cas = bilibili_mod.Bililive('cas_up', 'https://live.bilibili.com/99001')
+        bilibili_mod._BILIUP_PENALTY_STATE['99001'] = {'level': 0, 'last_time': 1000.0}
+        bili_cas._penalty_rollback_info = ('99001', 0, 500.0)
+        bili_cas.on_non_upstream_abort()
+        self.assertEqual(bilibili_mod._BILIUP_PENALTY_STATE['99001']['last_time'], 1000.0)
+
+        bili_cas._penalty_rollback_info = ('99001', 123.0, 1000.0)
+        bili_cas.on_non_upstream_abort()
+        self.assertEqual(bilibili_mod._BILIUP_PENALTY_STATE['99001']['last_time'], 123.0)
+
+        # 3. End-segment danmaku preserved: _begin_stop does NOT call dm.stop(), save runs before stop
+        events = []
+
+        class _DanmakuOrderDL(download_mod.DownloadBase):
+            async def acheck_stream(self, is_check=False):
+                return True
+
+            def danmaku_init(self):
+                dm = MagicMock()
+                dm.start.side_effect = lambda: events.append('dm.start')
+                dm.save.side_effect = lambda path: events.append('dm.save')
+                dm.stop.side_effect = lambda: events.append('dm.stop')
+                self.danmaku = dm
+
+            def download(self):
+                self._begin_stop()
+                events.append('after_begin_stop')
+                self.danmaku.save('seg.xml')
+                return False
+
+        dl_dm = _DanmakuOrderDL('dm_up', 'https://example.test/dm', suffix='flv')
+        self._run_with_bg_loop(dl_dm.run)
+        self.assertEqual(events, ['dm.start', 'after_begin_stop', 'dm.save', 'dm.stop'])
+
+        # 4. Late-registered process escalates to kill() if graceful stop times out
+        late_proc = MagicMock()
+        late_proc.poll.return_value = None
+        late_proc.wait.side_effect = [subprocess.TimeoutExpired(cmd='ffmpeg', timeout=2.0), -9]
+        dl_late = _DanmakuOrderDL('late_up', 'https://example.test/late', suffix='flv')
+        dl_late._stop_event.set()
+        dl_late._register_proc(late_proc)
+        late_proc.terminate.assert_called_once()
+        late_proc.kill.assert_called_once()
+
+        # 5. _explicit_overrides preserves explicit override equal to initial global; inf/nan fallback
+        config.data['stream_read_timeout'] = 30
+        config.data['stream_stall_timeout'] = 45
+        dl_ov = _DanmakuOrderDL('ov_up', 'https://example.test/ov', suffix='flv')
+        dl_ov._explicit_overrides = {'stream_read_timeout'}
+        config.data['stream_read_timeout'] = None
+        config.data['stream_stall_timeout'] = None
+        self.assertEqual(dl_ov._get_stream_read_timeout(20), 30)
+        self.assertEqual(dl_ov._get_stream_stall_timeout(), 60.0)
+
+        dl_ov.stream_read_timeout = float('inf')
+        dl_ov.stream_stall_timeout = float('nan')
+        self.assertEqual(dl_ov._get_stream_read_timeout(20), 20)
+        self.assertEqual(dl_ov._get_stream_stall_timeout(), 60.0)
+
+        # 6. ffmpeg_segment_download captures ENOSPC from stderr
+        class _SegErrProc:
+            def __init__(self, args, **kwargs):
+                self.args = args
+                self.stdout = io.BytesIO(b'')
+                self.stderr = io.BytesIO(b'av_interleaved_write_frame(): No space left on device\n')
+                self.returncode = 1
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        dl_seg = _DanmakuOrderDL('seg_up', 'https://example.test/seg', suffix='flv')
+        dl_seg.raw_stream_url = 'https://cdn.example/live.flv'
+        with patch('biliup.engine.download.subprocess.Popen', side_effect=lambda a, **kw: _SegErrProc(a, **kw)):
+            ok_seg = dl_seg.ffmpeg_segment_download()
+        self.assertFalse(ok_seg)
+        self.assertTrue(dl_seg._disk_full_triggered)
+
+        # 7. _finalize_ffmpeg_segment propagates rename ENOSPC -> ffmpeg_download returns False
+        class _ZeroExitProc:
+            def __init__(self, args, **kwargs):
+                with open(args[-1], 'wb') as f:
+                    f.write(b'X' * 2048)
+                self.stdout = io.BytesIO(b'')
+                self.returncode = 0
+
+            def poll(self):
+                return 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        dl_ren = _DanmakuOrderDL('ren_up', 'https://example.test/ren', suffix='flv')
+        dl_ren.raw_stream_url = 'https://cdn.example/live.flv'
+        with patch('biliup.engine.download.subprocess.Popen', side_effect=lambda a, **kw: _ZeroExitProc(a, **kw)), \
+                patch('biliup.engine.download._rename_with_retry', side_effect=OSError(errno.ENOSPC, 'No space left on device')):
+            ok_ren = dl_ren.ffmpeg_download()
+        self.assertFalse(ok_ren)
+        self.assertTrue(dl_ren._disk_full_triggered)
+
+        # 8. SyncDownloader.run() returns False on abort & sets stop_event + puts None in finally
+        vq = queue.SimpleQueue()
+        abort_ev = threading.Event()
+        abort_ev.set()
+        sd = SyncDownloader(stream_url='https://cdn.example/live.flv', video_queue=vq, abort_event=abort_ev)
+        self.assertFalse(sd.run())
+        self.assertTrue(sd.stop_event.is_set())
+        self.assertIsNone(vq.get_nowait())
+
+        # BiliWebAsync.upload exits cleanly when stop_event is already set without spawning extra threads
+        up_q = queue.SimpleQueue()
+        up_stop = threading.Event()
+        up_stop.set()
+        fake_bili = MagicMock()
+        with patch.object(sync_up_mod, 'BiliBili', return_value=fake_bili):
+            u = sync_up_mod.BiliWebAsync(
+                principal='',
+                data={'title': 't', 'format_title': 't', 'name': 'n', 'url': 'https://cdn.example/live.flv'},
+                video_queue=up_q,
+                submit_api='client',
+                lines='AUTO',
+            )
+            u.upload(total_size=1024, stop_event=up_stop, output_prefix='p')
+        fake_bili.upload_stream.assert_not_called()
+
+        # BiliWebAsync.upload on queue.Empty sends None + sets cancel_event and breaks outer loop
+        class _EmptyQueue:
+            def get(self, timeout=None):
+                raise queue.Empty()
+
+        up_stop2 = threading.Event()
+        captured_upload = {}
+
+        def _fake_upload_stream(vq_arg, *_args, cancel_event=None, **_kwargs):
+            captured_upload['sentinel'] = vq_arg.get(timeout=2)
+            captured_upload['cancelled'] = bool(cancel_event and cancel_event.is_set())
+
+        fake_bili2 = MagicMock()
+        fake_bili2.upload_stream.side_effect = _fake_upload_stream
+        with patch.object(sync_up_mod, 'BiliBili', return_value=fake_bili2):
+            u2 = sync_up_mod.BiliWebAsync(
+                principal='',
+                data={'title': 't', 'format_title': 't', 'name': 'n', 'url': 'https://cdn.example/live.flv'},
+                video_queue=_EmptyQueue(),
+                submit_api='client',
+                lines='AUTO',
+            )
+            u2.upload(total_size=1024, stop_event=up_stop2, output_prefix='p')
+        fake_bili2.upload_stream.assert_called_once()
+        self.assertIsNone(captured_upload['sentinel'])
+        self.assertTrue(captured_upload['cancelled'])
+        self.assertTrue(up_stop2.is_set())
 
 
 if __name__ == '__main__':

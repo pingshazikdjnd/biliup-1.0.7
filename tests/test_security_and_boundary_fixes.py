@@ -532,7 +532,10 @@ class TestDaemonShutdownAndApiValidationFixes(unittest.IsolatedAsyncioTestCase):
             k: (v if k == 'PluginInfo' else copy.deepcopy(v))
             for k, v in app_mod.context.items()
         }
-        self._engine = create_engine('sqlite:///:memory:', connect_args={'check_same_thread': False})
+        self._engine = create_engine(
+            f'sqlite:///{os.path.join(self._tmpdir.name, "test_sec_boundary.sqlite3")}',
+            connect_args={'check_same_thread': False},
+        )
         BaseModel.metadata.create_all(self._engine)
         self._TestSession = sessionmaker(bind=self._engine, autocommit=False)
 
@@ -768,8 +771,15 @@ class TestDaemonShutdownAndApiValidationFixes(unittest.IsolatedAsyncioTestCase):
         self.assertIn('util_aclose', order)
         self.assertIn('yt_cleanup', order)
         self.assertEqual(order[-1], 'remove_signal_handler')
+        self.assertLess(order.index('request_upload_shutdown'), order.index('stop_downloads'))
         self.assertLess(order.index('stop_downloads'), order.index('em_stop:False'))
         self.assertLess(order.index('request_upload_shutdown'), order.index('em_stop:False'))
+
+        # reset_upload_shutdown also clears _pending_soft_upload_urls
+        handler_mod._mark_pending_soft_upload('https://example.test/stale-soft')
+        self.assertIn('https://example.test/stale-soft', handler_mod._pending_soft_upload_urls)
+        handler_mod.reset_upload_shutdown()
+        self.assertEqual(len(handler_mod._pending_soft_upload_urls), 0)
         self.assertLess(order.index('em_stop:False'), order.index('runner_cleanup'))
         self.assertLess(order.index('runner_cleanup'), order.index('util_aclose'))
         self.assertLess(order.index('util_aclose'), order.index('yt_cleanup'))
@@ -832,11 +842,32 @@ class TestDaemonShutdownAndApiValidationFixes(unittest.IsolatedAsyncioTestCase):
             })
             self.assertEqual(ok_cfg.status, 200)
             ok_cfg_sec = await client.put('/v1/configuration', json={
-                'file_size': '',
+                'file_size': '2048',
+                'pool1_size': '4',
                 'segment_time': '120',
+                'stream_read_timeout': '25',
+                'stream_stall_timeout': '0',
                 'filename_prefix': '',
             })
             self.assertEqual(ok_cfg_sec.status, 200)
+            saved_cfg = await (await client.get('/v1/configuration')).json()
+            self.assertEqual(saved_cfg['file_size'], 2048)
+            self.assertEqual(saved_cfg['pool1_size'], 4)
+            self.assertEqual(saved_cfg['segment_time'], '00:02:00')
+            self.assertEqual(saved_cfg['stream_read_timeout'], 25)
+            self.assertEqual(saved_cfg['stream_stall_timeout'], 0)
+
+            for bad_timeout in [
+                {'stream_read_timeout': 0},
+                {'stream_read_timeout': -5},
+                {'stream_read_timeout': 'inf'},
+                {'stream_read_timeout': True},
+                {'stream_stall_timeout': -1},
+                {'stream_stall_timeout': 'nan'},
+                {'stream_stall_timeout': False},
+            ]:
+                r_bad = await client.put('/v1/configuration', json=bad_timeout)
+                self.assertEqual(r_bad.status, 400, f'Expected 400 for {bad_timeout}')
 
             # 2. POST /v1/streamers 校验
             for bad_streamer in [
@@ -848,10 +879,14 @@ class TestDaemonShutdownAndApiValidationFixes(unittest.IsolatedAsyncioTestCase):
                 {'remark': '主播正常', 'url': 'ftp://live.bilibili.com/101'},
                 {'remark': '主播正常', 'url': 'not-a-url'},
                 {'remark': '主播正常', 'url': 'http://'},
+                {'remark': '主播正常', 'url': 'http://example.com:99999/live'},
+                {'remark': '主播正常', 'url': 'http://[::1/live'},
                 {'remark': '主播正常', 'url': 'https://live.bilibili.com/101', 'filename_prefix': '../../evil:name*?|<>'},
                 {'remark': '主播正常', 'url': 'https://live.bilibili.com/101', 'override': 'not-dict'},
                 {'remark': '主播正常', 'url': 'https://live.bilibili.com/101', 'override': {'file_size': -10}},
                 {'remark': '主播正常', 'url': 'https://live.bilibili.com/101', 'override': {'segment_time': 'not-a-time'}},
+                {'remark': '主播正常', 'url': 'https://live.bilibili.com/101', 'override': {'stream_read_timeout': 0}},
+                {'remark': '主播正常', 'url': 'https://live.bilibili.com/101', 'override': {'stream_stall_timeout': -2}},
                 {'remark': '主播正常', 'url': 'https://live.bilibili.com/101', 'override': {'filename_prefix': '../bad:name'}},
             ]:
                 resp = await client.post('/v1/streamers', json=bad_streamer)
@@ -894,6 +929,48 @@ class TestDaemonShutdownAndApiValidationFixes(unittest.IsolatedAsyncioTestCase):
             })
             self.assertEqual(ok_put.status, 200)
 
+            # 4. 历史遗留含特殊字符的备注，未修改备注时 PUT 允许编辑其他字段，修改为新非法备注仍拦截
+            with self._TestSession() as db:
+                legacy = LiveStreamers(remark='legacy:主播/old', url='https://live.bilibili.com/202')
+                db.add(legacy)
+                db.commit()
+                legacy_id = legacy.id
+
+            ok_legacy = await client.put('/v1/streamers', json={
+                'id': legacy_id,
+                'remark': 'legacy:主播/old',
+                'url': 'https://live.bilibili.com/202',
+                'format': 'flv',
+            })
+            self.assertEqual(ok_legacy.status, 200)
+
+            bad_legacy_rename = await client.put('/v1/streamers', json={
+                'id': legacy_id,
+                'remark': 'new:bad/name',
+                'url': 'https://live.bilibili.com/202',
+            })
+            self.assertEqual(bad_legacy_rename.status, 400)
+
+            # 5. PUT 异步停录期间被并发 DELETE 时，不应将已删除主播重新加回 PluginInfo
+            fake_pi.add.reset_mock()
+
+            def _delete_during_stop(_url):
+                with self._TestSession() as db:
+                    rec = db.get(LiveStreamers, legacy_id)
+                    if rec is not None:
+                        db.delete(rec)
+                        db.commit()
+                return True
+
+            with patch('biliup.downloader.stop_active_download', side_effect=_delete_during_stop):
+                r_race = await client.put('/v1/streamers', json={
+                    'id': legacy_id,
+                    'remark': 'legacy:主播/old',
+                    'url': 'https://live.bilibili.com/203',
+                })
+                self.assertEqual(r_race.status, 200)
+            fake_pi.add.assert_not_called()
+
     async def test_post_dump_boundary_and_symlink_protection(self):
         import biliup.config as config_mod
 
@@ -923,7 +1000,12 @@ class TestDaemonShutdownAndApiValidationFixes(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await client.post('/v1/dump', data=b'{bad')).status, 400)
             self.assertEqual((await client.post('/v1/dump', json=['x'])).status, 400)
             self.assertEqual((await client.post('/v1/dump', json={})).status, 400)
-            for bad_path in [None, 123, '', '   ', 'a\nb.toml', 'backup.txt', '.toml', 'config.py']:
+            for bad_path in [
+                None, 123, '', '   ', 'a\nb.toml', 'backup.txt', '.toml', 'config.py',
+                'config.toml/', 'config.toml\\',
+                ('a/' * 35) + 'deep.toml',
+                'x' * 520 + '.toml',
+            ]:
                 resp = await client.post('/v1/dump', json={'path': bad_path})
                 self.assertEqual(resp.status, 400, f'Expected 400 for dump path={bad_path!r}')
 
@@ -951,11 +1033,30 @@ class TestDaemonShutdownAndApiValidationFixes(unittest.IsolatedAsyncioTestCase):
                     sym_resp = await client.post('/v1/dump', json={'path': symlink_name})
                     self.assertIn(sym_resp.status, (400, 403))
 
-            # 合法 backup.toml -> 200 且落盘
+            # 合法 backup.toml -> 200 且落盘；同秒重复导出不覆盖既有备份，且扩展名决定格式
+            config.data['yaml'] = True
             ok_resp = await client.post('/v1/dump', json={'path': 'backup.toml'})
             self.assertEqual(ok_resp.status, 200)
             self.assertEqual(await ok_resp.json(), {'path': 'backup.toml'})
-            self.assertTrue(os.path.isfile(os.path.join(self._tmpdir.name, 'backup.toml')))
+            backup_toml = os.path.join(self._tmpdir.name, 'backup.toml')
+            self.assertTrue(os.path.isfile(backup_toml))
+            with open(backup_toml, 'rb') as f:
+                parsed_toml = config_mod.tomllib.load(f)
+            self.assertEqual(parsed_toml.get('lines'), 'tx')
+
+            # 同秒连续导出两次，验证冲突后缀 .1 避免覆盖已有备份
+            class _FrozenDatetime:
+                @classmethod
+                def now(cls):
+                    return SimpleNamespace(strftime=lambda _fmt: '20261211120000')
+
+            with patch('datetime.datetime', _FrozenDatetime):
+                r2 = await client.post('/v1/dump', json={'path': 'backup.toml'})
+                r3 = await client.post('/v1/dump', json={'path': 'backup.toml'})
+            self.assertEqual(r2.status, 200)
+            self.assertEqual(r3.status, 200)
+            self.assertTrue(os.path.isfile(os.path.join(self._tmpdir.name, 'backup.toml.backup.20261211120000')))
+            self.assertTrue(os.path.isfile(os.path.join(self._tmpdir.name, 'backup.toml.backup.20261211120000.1')))
 
         # 直接调用 config.dump 也受边界保护
         with self.assertRaises(ValueError):

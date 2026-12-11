@@ -44,7 +44,12 @@ def isolated_env(tmp_path, monkeypatch):
     pending_snapshot = set(app_mod.pending_download_urls)
     with download_mod._active_downloads_lock:
         active_snapshot = dict(download_mod._active_downloads)
+        shutting_down_snapshot = download_mod._downloads_shutting_down
+        gen_snapshot = dict(download_mod._url_invalidation_gen)
         download_mod._active_downloads.clear()
+        download_mod._downloads_shutting_down = False
+        download_mod._url_invalidation_gen.clear()
+    download_mod.clear_disk_full_cooldown()
 
     config.data.clear()
     config.data.update({
@@ -66,10 +71,14 @@ def isolated_env(tmp_path, monkeypatch):
     try:
         yield tmp_path, TestSession
     finally:
+        download_mod.clear_disk_full_cooldown()
         engine.dispose()
         with download_mod._active_downloads_lock:
             download_mod._active_downloads.clear()
             download_mod._active_downloads.update(active_snapshot)
+            download_mod._downloads_shutting_down = shutting_down_snapshot
+            download_mod._url_invalidation_gen.clear()
+            download_mod._url_invalidation_gen.update(gen_snapshot)
         app_mod.pending_download_urls.clear()
         app_mod.pending_download_urls.update(pending_snapshot)
         if has_pi:
@@ -174,6 +183,67 @@ def test_youtube_live_requested_formats_and_url_fallback_priority():
     assert youtube_mod._extract_live_stream_url({
         'formats': [{'protocol': 'mhtml', 'url': 'https://sb.example/sb.mhtml'}],
     }) is None
+
+    # HLS url must outrank DASH .mpd even when DASH appears first in formats
+    assert youtube_mod._extract_live_stream_url({
+        'formats': [
+            {'protocol': 'http_dash_segments', 'manifest_url': 'https://dash.example/live.mpd'},
+            {'protocol': 'm3u8_native', 'url': 'https://hls.example/stream.m3u8', 'vcodec': 'avc1'},
+        ],
+    }) == 'https://hls.example/stream.m3u8'
+
+    # hls_only=True (used by stream-gears) must never return a DASH .mpd manifest
+    assert youtube_mod._extract_live_stream_url({
+        'manifest_url': 'https://dash.example/top.mpd',
+        'formats': [
+            {'protocol': 'http_dash_segments', 'manifest_url': 'https://dash.example/live.mpd'},
+        ],
+    }, hls_only=True) is None
+
+    assert youtube_mod._extract_live_stream_url({
+        'manifest_url': 'https://dash.example/top.mpd',
+        'formats': [
+            {'protocol': 'm3u8_native', 'url': 'https://hls.example/live.m3u8', 'vcodec': 'avc1'},
+        ],
+    }, hls_only=True) == 'https://hls.example/live.m3u8'
+
+
+def test_youtube_live_stream_gears_rejects_dash_only_formats(monkeypatch, isolated_env):
+    info = {
+        'live_status': 'is_live',
+        'title': 'DASH Only Live',
+        'webpage_url': 'https://www.youtube.com/watch?v=dash_only',
+        'formats': [
+            {'protocol': 'http_dash_segments', 'manifest_url': 'https://dash.example/live.mpd'},
+        ],
+    }
+
+    class _FakeYDL:
+        def __init__(self, opts):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def extract_info(self, url, download=False):
+            return copy.deepcopy(info)
+
+    monkeypatch.setattr(youtube_mod, 'get_yt_dlp', lambda: SimpleNamespace(YoutubeDL=_FakeYDL))
+    monkeypatch.setattr(youtube_mod, 'yt_dlp', SimpleNamespace(YoutubeDL=_FakeYDL))
+
+    yt_sg = youtube_mod.YoutubeLive('yt_dash', 'https://www.youtube.com/@chan/live')
+    yt_sg.downloader = 'stream-gears'
+    assert asyncio.run(yt_sg.acheck_stream(is_check=True)) is True
+    assert asyncio.run(yt_sg.acheck_stream(is_check=False)) is False
+    assert yt_sg.raw_stream_url is None
+
+    yt_sl = youtube_mod.YoutubeLive('yt_dash_sl', 'https://www.youtube.com/@chan/live')
+    yt_sl.downloader = 'streamlink'
+    assert asyncio.run(yt_sl.acheck_stream(is_check=False)) is True
+    assert yt_sl.raw_stream_url == 'https://dash.example/live.mpd'
 
 
 @pytest.mark.parametrize(
@@ -290,6 +360,15 @@ def test_main_injects_truststore_before_yt_dlp_override_and_util_calls_it(tmp_pa
     monkeypatch.setattr(yt_tools, '_cleanup_managed_processes', MagicMock())
     monkeypatch.setattr(download_mod, 'recover_stale_mesio_tmp', MagicMock())
 
+    import biliup.common.util as util_mod
+    fake_client = MagicMock()
+
+    async def _fake_aclose():
+        call_order.append('client_aclose')
+
+    fake_client.aclose = _fake_aclose
+    monkeypatch.setattr(util_mod, 'client', fake_client)
+
     fake_em = MagicMock()
     monkeypatch.setattr(app_mod, 'event_manager', fake_em)
 
@@ -311,21 +390,22 @@ def test_main_injects_truststore_before_yt_dlp_override_and_util_calls_it(tmp_pa
     monkeypatch.setattr(web_mod, 'service', fake_service)
     monkeypatch.setattr(main_mod, 'AutoReload', _ImmediateDetector)
 
-    asyncio.run(main_mod.main(SimpleNamespace(no_http=False)))
+    try:
+        asyncio.run(main_mod.main(SimpleNamespace(no_http=False)))
+    finally:
+        download_mod.reset_download_shutdown()
+        if 'biliup.handler' in sys.modules:
+            sys.modules['biliup.handler'].reset_upload_shutdown()
+
     assert call_order[:2] == ['truststore', 'yt_dlp_override']
-    if 'biliup.handler' in sys.modules:
-        sys.modules['biliup.handler'].reset_upload_shutdown()
+    assert 'client_aclose' in call_order
 
-    # Reloading biliup.common.util inside an active event loop triggers inject_system_truststore()
-    import biliup.common.util as util_mod
-    reload_calls = []
-
-    async def reload_util():
-        with patch.object(biliup, 'inject_system_truststore', side_effect=lambda: reload_calls.append(True) or True):
-            importlib.reload(util_mod)
-
-    asyncio.run(reload_util())
-    assert reload_calls == [True]
+    # biliup.common.util constructs an explicit SSLContext without monkey-patching global ssl at import time
+    assert not hasattr(util_mod, 'inject_system_truststore')
+    if util_mod.truststore is not None:
+        assert isinstance(util_mod._ssl_context, util_mod.truststore.SSLContext)
+    else:
+        assert util_mod._ssl_context is True
 
 
 # ---------------------------------------------------------------------------
@@ -334,6 +414,8 @@ def test_main_injects_truststore_before_yt_dlp_override_and_util_calls_it(tmp_pa
 
 def test_download_base_request_stop_cancels_retry_loop_and_clears_retryable(isolated_env):
     _, TestSession = isolated_env
+
+    first_download_returned = threading.Event()
 
     class _FlakyDownloader(download_mod.DownloadBase):
         def __init__(self):
@@ -347,6 +429,7 @@ def test_download_base_request_stop_cancels_retry_loop_and_clears_retryable(isol
         def download(self):
             self.run_calls += 1
             if self.run_calls == 1:
+                first_download_returned.set()
                 return False
             return True
 
@@ -356,7 +439,8 @@ def test_download_base_request_stop_cancels_retry_loop_and_clears_retryable(isol
 
     # Trigger stop while waiting in retry backoff (5s) -> must abort quickly without sleeping 5s
     def _stop_soon():
-        time.sleep(0.08)
+        first_download_returned.wait(timeout=5.0)
+        time.sleep(0.05)
         downloader_mod.stop_active_download(dl.url, timeout=1.0)
 
     stopper = threading.Thread(target=_stop_soon, daemon=True)
@@ -418,6 +502,22 @@ def test_downloader_registry_identity_guard_and_stop_all(isolated_env):
     assert dl1._stop_event.is_set()
     assert dl2._stop_event.is_set()
 
+    # After stop_all_active_downloads(mark_shutdown=True), new registrations are rejected
+    dl_blocked = _DummyDL('u3', 'https://example.test/3', suffix='flv')
+    assert downloader_mod.register_active_download(dl_blocked.url, dl_blocked) is False
+    assert dl_blocked._stop_event.is_set()
+    with patch.object(downloader_mod.Plugin, 'download_plugins', []):
+        with patch.object(downloader_mod.general, '__plugin__', _DummyDL):
+            assert downloader_mod.download('blocked', 'https://example.test/blocked') is None
+
+    # Resetting shutdown allows registrations again, while invalidated URL gen still rejects stale dispatches
+    downloader_mod.reset_download_shutdown()
+    gen_before = downloader_mod.get_url_generation('https://example.test/gen')
+    downloader_mod.invalidate_download_url('https://example.test/gen')
+    dl_stale = _DummyDL('stale', 'https://example.test/gen', suffix='flv')
+    assert downloader_mod.register_active_download(dl_stale.url, dl_stale, expected_gen=gen_before) is False
+    assert dl_stale._stop_event.is_set()
+
     # downloader.download registers and cleans up in finally
     class _QuickDL(download_mod.DownloadBase):
         def start(self):
@@ -467,6 +567,7 @@ def test_subprocess_registration_graceful_stop_and_kill_fallback(isolated_env):
     def _fake_popen(cmd, **kwargs):
         p = MagicMock()
         p.stdout.readline.return_value = b''
+        p.stderr.readline.return_value = b''
         p.returncode = 1
         p.poll.return_value = 1
         p.__enter__.return_value = p
@@ -792,9 +893,10 @@ def test_build_pdeathsig_preexec_fn_linux_and_non_linux(monkeypatch):
     assert cdll_calls == [None]
     fake_prctl.assert_not_called()
 
-    # Same parent PID -> prctl invoked, os.kill not invoked
+    # Same parent PID -> prctl invoked with 5-arg ABI, os.kill not invoked
     preexec()
-    fake_prctl.assert_called_once_with(1, int(signal.SIGTERM))
+    assert len(fake_prctl.argtypes) == 5
+    fake_prctl.assert_called_once_with(1, int(signal.SIGTERM), 0, 0, 0)
     kill_mock.assert_not_called()
 
     # Parent died before prctl (ppid changed) -> self-kill immediately
@@ -824,6 +926,7 @@ def test_downloaders_attach_pdeathsig_preexec_fn_when_provided(isolated_env, mon
         popen_kwargs_list.append((cmd[0], kwargs.get('preexec_fn')))
         p = MagicMock()
         p.stdout.readline.return_value = b''
+        p.stderr.readline.return_value = b''
         p.returncode = 0
         p.poll.return_value = 0
         p.wait.return_value = 0

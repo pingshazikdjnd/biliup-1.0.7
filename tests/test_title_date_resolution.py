@@ -268,7 +268,7 @@ class TestTitleDateResolution(unittest.TestCase):
             def __init__(self, args, **kwargs):
                 out_part = args[-1]
                 with open(out_part, 'wb') as f:
-                    f.write(b'partial-flv-bytes' * 80)
+                    f.write(b'partial-flv-bytes')
                 self.stdout = io.BytesIO(b'')
                 self.returncode = 1
 

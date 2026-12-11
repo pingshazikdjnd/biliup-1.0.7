@@ -176,77 +176,122 @@ def _is_unset_config_val(val) -> bool:
     return val is None or (isinstance(val, str) and val == '')
 
 
-def _validate_non_negative_int(val, field_name: str) -> None:
+def _seconds_to_hhmmss(total_sec: int) -> str:
+    hours, rem = divmod(total_sec, 3600)
+    minutes, seconds = divmod(rem, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def _validate_non_negative_int(val, field_name: str):
     if _is_unset_config_val(val):
-        return
+        return val
     if isinstance(val, bool):
         raise web.HTTPBadRequest(text=f"{field_name} 不能为布尔值")
     if isinstance(val, int):
         if val < 0:
             raise web.HTTPBadRequest(text=f"{field_name} 不能为负数")
-        return
+        return val
     if isinstance(val, str):
         stripped = val.strip()
         if stripped.isascii() and stripped.isdigit():
-            return
+            return int(stripped)
     raise web.HTTPBadRequest(text=f"{field_name} 必须为非负整数")
 
 
-def _validate_positive_int(val, field_name: str) -> None:
+def _validate_positive_int(val, field_name: str):
     if _is_unset_config_val(val):
-        return
+        return val
     if isinstance(val, bool):
         raise web.HTTPBadRequest(text=f"{field_name} 不能为布尔值")
     if isinstance(val, int):
         if val <= 0:
             raise web.HTTPBadRequest(text=f"{field_name} 必须为正整数")
-        return
+        return val
     if isinstance(val, str):
         stripped = val.strip()
         if stripped.isascii() and stripped.isdigit() and int(stripped) > 0:
-            return
+            return int(stripped)
     raise web.HTTPBadRequest(text=f"{field_name} 必须为正整数")
 
 
-def _validate_non_negative_number(val, field_name: str) -> None:
+def _validate_non_negative_number(val, field_name: str):
     if _is_unset_config_val(val):
-        return
+        return val
     if isinstance(val, bool):
         raise web.HTTPBadRequest(text=f"{field_name} 不能为布尔值")
-    num = None
-    if isinstance(val, (int, float)):
-        num = float(val)
-    elif isinstance(val, str):
+    if isinstance(val, int):
+        if val < 0:
+            raise web.HTTPBadRequest(text=f"{field_name} 必须为非负数值")
+        return val
+    if isinstance(val, float):
+        if not math.isfinite(val) or val < 0:
+            raise web.HTTPBadRequest(text=f"{field_name} 必须为非负数值")
+        return val
+    if isinstance(val, str):
         stripped = val.strip()
         if stripped:
+            if stripped.isascii() and stripped.isdigit():
+                return int(stripped)
             try:
                 num = float(stripped)
             except ValueError:
                 num = None
-    if num is None or not math.isfinite(num) or num < 0:
-        raise web.HTTPBadRequest(text=f"{field_name} 必须为非负数值")
+            if num is not None and math.isfinite(num) and num >= 0:
+                return num
+    raise web.HTTPBadRequest(text=f"{field_name} 必须为非负数值")
 
 
-def _validate_segment_time(val, field_name: str = 'segment_time') -> None:
+def _validate_positive_number(val, field_name: str):
     if _is_unset_config_val(val):
-        return
+        return val
+    if isinstance(val, bool):
+        raise web.HTTPBadRequest(text=f"{field_name} 不能为布尔值")
+    if isinstance(val, int):
+        if val <= 0:
+            raise web.HTTPBadRequest(text=f"{field_name} 必须为正数")
+        return val
+    if isinstance(val, float):
+        if not math.isfinite(val) or val <= 0:
+            raise web.HTTPBadRequest(text=f"{field_name} 必须为正数")
+        return val
+    if isinstance(val, str):
+        stripped = val.strip()
+        if stripped:
+            if stripped.isascii() and stripped.isdigit():
+                ival = int(stripped)
+                if ival > 0:
+                    return ival
+                raise web.HTTPBadRequest(text=f"{field_name} 必须为正数")
+            try:
+                num = float(stripped)
+            except ValueError:
+                num = None
+            if num is not None and math.isfinite(num) and num > 0:
+                return num
+    raise web.HTTPBadRequest(text=f"{field_name} 必须为正数")
+
+
+def _validate_segment_time(val, field_name: str = 'segment_time'):
+    if _is_unset_config_val(val):
+        return val
     if isinstance(val, bool):
         raise web.HTTPBadRequest(text=f"{field_name} 不能为布尔值")
     if isinstance(val, int):
         if val > 0:
-            return
+            return _seconds_to_hhmmss(val)
         raise web.HTTPBadRequest(text=f"{field_name} 必须大于 0")
     if isinstance(val, str):
         stripped = val.strip()
         if stripped.isascii() and stripped.isdigit():
-            if int(stripped) > 0:
-                return
+            total_sec = int(stripped)
+            if total_sec > 0:
+                return _seconds_to_hhmmss(total_sec)
             raise web.HTTPBadRequest(text=f"{field_name} 必须大于 0")
         parts = stripped.split(':')
         if len(parts) == 3 and all(p and p.isascii() and p.isdigit() for p in parts):
             hours, minutes, seconds = int(parts[0]), int(parts[1]), int(parts[2])
             if minutes < 60 and seconds < 60 and (hours * 3600 + minutes * 60 + seconds) > 0:
-                return
+                return stripped
     raise web.HTTPBadRequest(
         text=f"{field_name} 格式无效，应为 HH:MM:SS（分/秒 00-59 且总时长 > 0）或正整数秒"
     )
@@ -277,8 +322,13 @@ def _validate_http_url(val) -> None:
     cleaned = val.strip()
     if any(ch.isspace() for ch in cleaned):
         raise web.HTTPBadRequest(text="url 不能包含空白字符")
-    parsed = urlparse(cleaned)
-    if parsed.scheme.lower() not in ('http', 'https') or not parsed.netloc or not parsed.hostname:
+    try:
+        parsed = urlparse(cleaned)
+        hostname = parsed.hostname
+        _ = parsed.port
+    except ValueError:
+        raise web.HTTPBadRequest(text="url 必须为合法的 http:// 或 https:// 地址")
+    if parsed.scheme.lower() not in ('http', 'https') or not parsed.netloc or not hostname:
         raise web.HTTPBadRequest(text="url 必须为合法的 http:// 或 https:// 地址")
 
 
@@ -288,9 +338,17 @@ def _validate_override_fields(override) -> None:
     if not isinstance(override, dict):
         raise web.HTTPBadRequest(text="override 必须为 JSON 对象")
     if 'file_size' in override:
-        _validate_non_negative_int(override['file_size'], 'override.file_size')
+        override['file_size'] = _validate_non_negative_int(override['file_size'], 'override.file_size')
     if 'segment_time' in override:
-        _validate_segment_time(override['segment_time'], 'override.segment_time')
+        override['segment_time'] = _validate_segment_time(override['segment_time'], 'override.segment_time')
+    if 'stream_read_timeout' in override:
+        override['stream_read_timeout'] = _validate_positive_number(
+            override['stream_read_timeout'], 'override.stream_read_timeout'
+        )
+    if 'stream_stall_timeout' in override:
+        override['stream_stall_timeout'] = _validate_non_negative_number(
+            override['stream_stall_timeout'], 'override.stream_stall_timeout'
+        )
     if 'filename_prefix' in override:
         _validate_safe_filename_component(
             override['filename_prefix'], 'override.filename_prefix', allow_empty=True
@@ -299,24 +357,35 @@ def _validate_override_fields(override) -> None:
 
 def _validate_configuration_payload(data: dict) -> None:
     if 'file_size' in data:
-        _validate_non_negative_int(data['file_size'], 'file_size')
+        data['file_size'] = _validate_non_negative_int(data['file_size'], 'file_size')
     if 'segment_time' in data:
-        _validate_segment_time(data['segment_time'], 'segment_time')
+        data['segment_time'] = _validate_segment_time(data['segment_time'], 'segment_time')
     for key in ('pool1_size', 'pool2_size'):
         if key in data:
-            _validate_positive_int(data[key], key)
-    for key in ('event_loop_interval', 'delay', 'disk_stop_threshold_gb', 'disk_upload_threshold_gb'):
+            data[key] = _validate_positive_int(data[key], key)
+    if 'stream_read_timeout' in data:
+        data['stream_read_timeout'] = _validate_positive_number(
+            data['stream_read_timeout'], 'stream_read_timeout'
+        )
+    for key in (
+        'event_loop_interval',
+        'delay',
+        'disk_stop_threshold_gb',
+        'disk_upload_threshold_gb',
+        'stream_stall_timeout',
+    ):
         if key in data:
-            _validate_non_negative_number(data[key], key)
+            data[key] = _validate_non_negative_number(data[key], key)
     if 'filename_prefix' in data:
         _validate_safe_filename_component(data['filename_prefix'], 'filename_prefix', allow_empty=True)
 
 
-def _validate_streamer_payload(data: dict) -> None:
+def _validate_streamer_payload(data: dict, *, legacy_remark: Optional[str] = None) -> None:
     remark = data.get('remark')
     if not isinstance(remark, str) or not remark.strip():
         raise web.HTTPBadRequest(text="备注不能为空")
-    _validate_safe_filename_component(remark, field_name='remark', allow_empty=False)
+    if legacy_remark is None or remark != legacy_remark:
+        _validate_safe_filename_component(remark, field_name='remark', allow_empty=False)
     _validate_http_url(data.get('url'))
     if 'filename_prefix' in data:
         _validate_safe_filename_component(
@@ -817,6 +886,8 @@ _STREAM_AFFECTING_OVERRIDE_KEYS = frozenset({
     'stream_stall_timeout',
     'proxy',
     'user',
+    'bili_cookie',
+    'bili_cookie_file',
     'bili_qn',
     'bili_protocol',
     'bili_cdn',
@@ -891,18 +962,19 @@ def _should_stop_active_download_on_update(old_snapshot: dict, new_data: dict) -
 @routes.put('/v1/streamers')
 async def lives(request):
     from biliup.app import context
-    from biliup.downloader import stop_active_download
+    from biliup.downloader import invalidate_download_url, stop_active_download
     try:
         json_data = await request.json()
     except Exception:
         raise web.HTTPBadRequest(text="Invalid JSON body")
     if not isinstance(json_data, dict) or json_data.get('id') is None:
         raise web.HTTPBadRequest(text="Invalid request body")
-    _validate_streamer_payload(json_data)
+    streamer_id = json_data['id']
     with SessionLocal() as db:
-        old = db.get(LiveStreamers, json_data['id'])
+        old = db.get(LiveStreamers, streamer_id)
         if old is None:
             raise web.HTTPNotFound(text="Streamer not found")
+        _validate_streamer_payload(json_data, legacy_remark=old.remark)
         old_url = old.url
         old_snapshot = {
             'url': old.url,
@@ -936,21 +1008,30 @@ async def lives(request):
         except Exception as e:
             raise web.HTTPBadRequest(text=str(e))
         config.load_from_db(db)
-        result_dict = db.get(LiveStreamers, json_data['id']).as_dict()
+        result_dict = db.get(LiveStreamers, streamer_id).as_dict()
+    expected_url = json_data['url']
+    expected_remark = json_data['remark']
     plugin_info = context.get('PluginInfo')
     if plugin_info is not None:
         plugin_info.delete(old_url)
     if should_stop:
+        invalidate_download_url(old_url)
         await asyncio.to_thread(stop_active_download, old_url)
     if plugin_info is not None:
-        plugin_info.add(json_data['remark'], json_data['url'])
+        if should_stop:
+            with SessionLocal() as db:
+                current = db.get(LiveStreamers, streamer_id)
+                if current is not None and current.url == expected_url:
+                    plugin_info.add(current.remark, current.url)
+        else:
+            plugin_info.add(expected_remark, expected_url)
     return web.json_response(result_dict)
 
 
 @routes.delete('/v1/streamers/{id}')
 async def streamers(request):
     from biliup.app import context
-    from biliup.downloader import stop_active_download
+    from biliup.downloader import invalidate_download_url, stop_active_download
     with SessionLocal() as db:
         org = db.get(LiveStreamers, request.match_info['id'])
         if org is None:
@@ -958,6 +1039,7 @@ async def streamers(request):
         org_url = org.url
         db.delete(org)
         db.commit()
+        invalidate_download_url(org_url)
         try:
             config.load_from_db(db)
         finally:

@@ -5,10 +5,12 @@ import inspect
 import itertools
 import json
 import logging
+import math
 import os
 import queue
 import re
 import signal
+import sqlite3
 import subprocess
 import threading
 import time
@@ -68,6 +70,7 @@ _DISK_FULL_KEYWORDS = (
     'efbig',
     'there is not enough space on the disk',
     'disk full',
+    'database or disk is full',
 )
 _disk_full_lock = threading.Lock()
 _disk_full_cooldown_until = 0.0
@@ -116,9 +119,10 @@ def _get_disk_full_cooldown_remaining() -> float:
 
 
 def _is_disk_full_error(err_or_msg) -> bool:
-    """统一识别日志文本与 OSError 中的磁盘写满 / 文件大小超限错误。"""
+    """统一识别日志文本、OSError 与 SQLite/SQLAlchemy 异常中的磁盘写满 / 文件大小超限错误。"""
     if err_or_msg is None:
         return False
+    sqlite_full_code = getattr(sqlite3, 'SQLITE_FULL', 13)
     if isinstance(err_or_msg, BaseException):
         seen = set()
         stack = [err_or_msg]
@@ -132,9 +136,14 @@ def _is_disk_full_error(err_or_msg) -> bool:
                     return True
                 if os.name == 'nt' and getattr(cur, 'winerror', None) == 112:
                     return True
+            if getattr(cur, 'sqlite_errorcode', None) == sqlite_full_code:
+                return True
             msg = str(cur).lower()
             if any(kw in msg for kw in _DISK_FULL_KEYWORDS):
                 return True
+            orig = getattr(cur, 'orig', None)
+            if isinstance(orig, BaseException):
+                stack.append(orig)
             if cur.__cause__ is not None:
                 stack.append(cur.__cause__)
             if cur.__context__ is not None:
@@ -285,13 +294,49 @@ def _fit_title_to_byte_budget(clean_title: str, budget_rendered: int, budget_tem
 # 模块级活跃下载会话注册表（严禁放入 event_manager.context 或 config，避免 /v1/status JSON 序列化异常）
 _active_downloads_lock = threading.Lock()
 _active_downloads: Dict[str, 'DownloadBase'] = {}
+_downloads_shutting_down: bool = False
+_url_invalidation_gen: Dict[str, int] = {}
 
 
-def register_active_download(url: str, instance: 'DownloadBase') -> None:
-    if not url or instance is None:
-        return
+def reset_download_shutdown() -> None:
+    """复位全局下载停机标记与 URL 失效代际（程序启动与测试隔离使用）。"""
+    global _downloads_shutting_down
     with _active_downloads_lock:
+        _downloads_shutting_down = False
+        _url_invalidation_gen.clear()
+
+
+def get_url_generation(url: str) -> int:
+    if not url:
+        return 0
+    with _active_downloads_lock:
+        return _url_invalidation_gen.get(url, 0)
+
+
+def invalidate_download_url(url: str) -> int:
+    if not url:
+        return 0
+    with _active_downloads_lock:
+        new_gen = _url_invalidation_gen.get(url, 0) + 1
+        _url_invalidation_gen[url] = new_gen
+        return new_gen
+
+
+def register_active_download(
+    url: str,
+    instance: 'DownloadBase',
+    expected_gen: Optional[int] = None,
+) -> bool:
+    if not url or instance is None:
+        return False
+    with _active_downloads_lock:
+        if _downloads_shutting_down or (
+            expected_gen is not None and _url_invalidation_gen.get(url, 0) != expected_gen
+        ):
+            instance._stop_event.set()
+            return False
         _active_downloads[url] = instance
+        return True
 
 
 def unregister_active_download(url: str, instance: 'DownloadBase') -> None:
@@ -313,27 +358,77 @@ def stop_active_download(url: str, timeout: float = 5.0) -> bool:
     return True
 
 
-def stop_all_active_downloads(timeout: float = 5.0) -> int:
+def _finish_stop_procs(procs: List, deadline: float, log_prefix: str = '') -> None:
+    survivors = []
+    for proc in procs:
+        if proc is None:
+            continue
+        try:
+            if hasattr(proc, 'poll') and proc.poll() is not None:
+                continue
+        except Exception:
+            continue
+        remaining = max(0.0, deadline - time.monotonic())
+        timed_out = False
+        if hasattr(proc, 'wait'):
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+            except Exception:
+                timed_out = hasattr(proc, 'poll') and proc.poll() is None
+        else:
+            timed_out = hasattr(proc, 'poll') and proc.poll() is None
+        if timed_out or (hasattr(proc, 'poll') and proc.poll() is None):
+            survivors.append(proc)
+
+    if not survivors:
+        return
+
+    for proc in survivors:
+        try:
+            if hasattr(proc, 'kill'):
+                proc.kill()
+        except Exception:
+            logger.debug(f"{log_prefix}强制结束子进程失败", exc_info=True)
+
+    reap_deadline = time.monotonic() + 2.0
+    for proc in survivors:
+        if not hasattr(proc, 'wait'):
+            continue
+        try:
+            if hasattr(proc, 'poll') and proc.poll() is not None:
+                continue
+        except Exception:
+            pass
+        reap_remaining = max(0.0, reap_deadline - time.monotonic())
+        try:
+            proc.wait(timeout=reap_remaining)
+        except Exception:
+            logger.debug(f"{log_prefix}回收已强杀子进程失败", exc_info=True)
+
+
+def stop_all_active_downloads(timeout: float = 5.0, *, mark_shutdown: bool = True) -> int:
+    global _downloads_shutting_down
     with _active_downloads_lock:
+        if mark_shutdown:
+            _downloads_shutting_down = True
         instances = list(_active_downloads.values())
     if not instances:
         return 0
     deadline = time.monotonic() + max(0.0, float(timeout))
-    pending_entries = []
+    all_procs = []
     for inst in instances:
         try:
             if hasattr(inst, '_begin_stop') and hasattr(inst, '_finish_stop'):
-                pending_entries.append((inst, inst._begin_stop()))
+                all_procs.extend(inst._begin_stop())
             else:
                 remaining = max(0.0, deadline - time.monotonic())
                 inst.request_stop(timeout=remaining)
         except Exception:
             logger.debug(f"停止活跃下载会话失败: {getattr(inst, 'url', inst)}", exc_info=True)
-    for inst, procs in pending_entries:
-        try:
-            inst._finish_stop(procs, deadline)
-        except Exception:
-            logger.debug(f"等待活跃下载子进程退出失败: {getattr(inst, 'url', inst)}", exc_info=True)
+    if all_procs:
+        _finish_stop_procs(all_procs, deadline, log_prefix='批量停录: ')
     return len(instances)
 
 
@@ -807,6 +902,7 @@ class DownloadBase(ABC):
         self._stop_event = threading.Event()
         self._proc_lock = threading.Lock()
         self._active_procs: Dict[int, tuple] = {}
+        self._explicit_overrides: set = set()
 
         self.platform = self.__class__.__name__
         self.plugin_msg = f"[{self.platform}]{self.fname} - {self.url}"
@@ -824,7 +920,31 @@ class DownloadBase(ABC):
             self._active_procs[id(proc)] = (proc, graceful_stop, wake_event)
             stop_now = self._stop_event.is_set()
         if stop_now:
+            if wake_event is not None:
+                try:
+                    wake_event.set()
+                except Exception:
+                    pass
             self._send_proc_graceful_stop(proc, graceful_stop)
+            exited = False
+            try:
+                if hasattr(proc, 'poll') and proc.poll() is not None:
+                    exited = True
+                elif hasattr(proc, 'wait'):
+                    proc.wait(timeout=2.0)
+                    exited = not (hasattr(proc, 'poll') and proc.poll() is None)
+            except subprocess.TimeoutExpired:
+                exited = False
+            except Exception:
+                exited = not (hasattr(proc, 'poll') and proc.poll() is None)
+            if not exited:
+                try:
+                    if hasattr(proc, 'kill'):
+                        proc.kill()
+                    if hasattr(proc, 'wait'):
+                        proc.wait(timeout=1.0)
+                except Exception:
+                    logger.debug(f"{self.plugin_msg}: 强制结束晚注册子进程失败", exc_info=True)
 
     def _unregister_proc(self, proc) -> None:
         if proc is None:
@@ -862,12 +982,8 @@ class DownloadBase(ABC):
     def _begin_stop(self) -> List:
         self._ensure_lifecycle_state()
         self._stop_event.set()
-        dm = getattr(self, 'danmaku', None)
-        if dm is not None:
-            try:
-                dm.stop()
-            except Exception:
-                logger.debug(f"{self.plugin_msg}: 停止弹幕客户端失败", exc_info=True)
+        # 不在此处提前调用 danmaku.stop()，避免删除临时 XML 导致子进程退出收尾保存末段弹幕丢失；
+        # 弹幕客户端由 run() 的 finally 块在分段保存完成后统一关闭。
         with self._proc_lock:
             entries = list(self._active_procs.values())
         for proc, graceful_stop, wake_event in entries:
@@ -880,33 +996,7 @@ class DownloadBase(ABC):
         return [proc for proc, _, _ in entries]
 
     def _finish_stop(self, procs: List, deadline: float) -> None:
-        for proc in procs:
-            if proc is None:
-                continue
-            try:
-                if hasattr(proc, 'poll') and proc.poll() is not None:
-                    continue
-            except Exception:
-                continue
-            remaining = max(0.0, deadline - time.monotonic())
-            timed_out = False
-            if hasattr(proc, 'wait'):
-                try:
-                    proc.wait(timeout=remaining)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                except Exception:
-                    timed_out = hasattr(proc, 'poll') and proc.poll() is None
-            else:
-                timed_out = hasattr(proc, 'poll') and proc.poll() is None
-            if timed_out or (hasattr(proc, 'poll') and proc.poll() is None):
-                try:
-                    if hasattr(proc, 'kill'):
-                        proc.kill()
-                    if hasattr(proc, 'wait'):
-                        proc.wait(timeout=2)
-                except Exception:
-                    logger.debug(f"{self.plugin_msg}: 强制结束子进程失败", exc_info=True)
+        _finish_stop_procs(procs, deadline, log_prefix=f"{self.plugin_msg}: ")
 
     def request_stop(self, timeout: float = 5.0) -> None:
         deadline = time.monotonic() + max(0.0, float(timeout))
@@ -919,42 +1009,55 @@ class DownloadBase(ABC):
 
     def _get_stream_read_timeout(self, default_sec: int) -> int:
         d = self.__dict__
+        explicit = d.get('_explicit_overrides')
         inst_val = d.get('stream_read_timeout', _MISSING)
         init_val = d.get('_init_stream_read_timeout', _MISSING)
-        if inst_val is not _MISSING and inst_val != init_val:
+        is_explicit = (
+            isinstance(explicit, set)
+            and 'stream_read_timeout' in explicit
+            and inst_val not in (_MISSING, None, '')
+        ) or (inst_val is not _MISSING and inst_val != init_val)
+        if is_explicit:
             raw = inst_val
         else:
             live_val = config.get('stream_read_timeout')
-            raw = live_val if live_val not in (None, '') else (default_sec if inst_val is _MISSING else inst_val)
+            raw = live_val if live_val not in (None, '') else default_sec
         if raw in (None, '') or isinstance(raw, bool):
             return default_sec
         try:
-            sec = int(float(raw))
+            fval = float(raw)
+            if not math.isfinite(fval):
+                return default_sec
+            sec = int(fval)
             return sec if sec > 0 else default_sec
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             return default_sec
 
     def _get_stream_stall_timeout(self) -> float:
         d = self.__dict__
+        explicit = d.get('_explicit_overrides')
         inst_val = d.get('stream_stall_timeout', _MISSING)
         init_val = d.get('_init_stream_stall_timeout', _MISSING)
-        if inst_val is not _MISSING and inst_val != init_val:
+        is_explicit = (
+            isinstance(explicit, set)
+            and 'stream_stall_timeout' in explicit
+            and inst_val not in (_MISSING, None, '')
+        ) or (inst_val is not _MISSING and inst_val != init_val)
+        if is_explicit:
             raw = inst_val
         else:
             live_val = config.get('stream_stall_timeout')
-            if live_val not in (None, ''):
-                raw = live_val
-            elif inst_val is not _MISSING:
-                raw = inst_val
-            else:
-                raw = 60
+            raw = live_val if live_val not in (None, '') else 60
         if raw in (None, ''):
             return 60.0
         if isinstance(raw, bool):
             return 60.0 if raw else 0.0
         try:
-            return float(raw)
-        except (ValueError, TypeError):
+            fval = float(raw)
+            if not math.isfinite(fval):
+                return 60.0
+            return fval
+        except (ValueError, TypeError, OverflowError):
             return 60.0
 
     def _remove_invalid_media_file(self, file_path: str, size: int, reason: str) -> None:
@@ -1077,16 +1180,19 @@ class DownloadBase(ABC):
                     if not self.file_size:
                         self.file_size = 2 * 1024 * 1024 * 1024
                     self.file_size = ((self.file_size + min_size - 1) // min_size) * min_size  # 向上取整
-                    sync_download(self.raw_stream_url, self.stream_headers,
-                                max_file_size=int(self.file_size / 1024 / 1024),
-                                output_prefix=self.gen_download_filename(True),
-                                stream_info=stream_info,
-                                file_name_callback=lambda file_name: self.__download_segment_callback(file_name),
-                                database_row_id=self.database_row_id,
-                                abort_event=self._stop_event,
-                                register_proc=self._register_proc,
-                                unregister_proc=self._unregister_proc)
-                    return not self._stop_event.is_set()
+                    sync_ok = sync_download(
+                        self.raw_stream_url,
+                        self.stream_headers,
+                        max_file_size=int(self.file_size / 1024 / 1024),
+                        output_prefix=self.gen_download_filename(True),
+                        stream_info=stream_info,
+                        file_name_callback=lambda file_name: self.__download_segment_callback(file_name),
+                        database_row_id=self.database_row_id,
+                        abort_event=self._stop_event,
+                        register_proc=self._register_proc,
+                        unregister_proc=self._unregister_proc,
+                    )
+                    return bool(sync_ok) and (not self._stop_event.is_set())
                 # streamlink无法处理flv,所以回退到ffmpeg
                 if self.downloader == 'streamlink' and '.flv' not in parsed_url_path:
                     return self.ffmpeg_download(use_streamlink=True)
@@ -1105,11 +1211,10 @@ class DownloadBase(ABC):
         return True
 
     def ffmpeg_segment_download(self):
-        # TODO 无日志
-        # , '-report'
+        self._disk_full_triggered = False
         # ffmpeg 输入参数
         input_args = [
-            '-loglevel', 'quiet', '-y'
+            '-loglevel', 'error', '-y'
         ]
         # ffmpeg 输出参数
         output_args = [
@@ -1144,15 +1249,39 @@ class DownloadBase(ABC):
         popen_kwargs = {
             'stdin': subprocess.DEVNULL,
             'stdout': subprocess.PIPE,
-            'stderr': subprocess.DEVNULL,
+            'stderr': subprocess.PIPE,
         }
         preexec_fn = _build_pdeathsig_preexec_fn()
         if preexec_fn is not None:
             popen_kwargs['preexec_fn'] = preexec_fn
         with subprocess.Popen(args, **popen_kwargs) as proc:
             self._register_proc(proc)
+            stderr_thread = None
+            if proc.stderr is not None:
+                def _drain_stderr():
+                    try:
+                        for raw_err in iter(proc.stderr.readline, b''):
+                            if not isinstance(raw_err, (bytes, bytearray)):
+                                break
+                            err_line = raw_err.rstrip().decode(errors='ignore')
+                            if err_line:
+                                logger.debug(err_line)
+                            if _is_disk_full_error(err_line):
+                                self._disk_full_triggered = True
+                                logger.error(
+                                    f"{self.plugin_msg}: ffmpeg_segment 检测到磁盘写满错误 ({err_line})，立即停止以止损"
+                                )
+                                self._send_proc_graceful_stop(proc)
+                                break
+                    except Exception:
+                        pass
+
+                stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+                stderr_thread.start()
             try:
                 for line in iter(proc.stdout.readline, b''):  # b'\n'-separated lines
+                    if self._disk_full_triggered or self._stop_event.is_set():
+                        break
                     try:
                         ffmpeg_file_name = line.rstrip().decode(errors='ignore')
                         self._stop_event.wait(1)
@@ -1167,12 +1296,31 @@ class DownloadBase(ABC):
                             self._send_proc_graceful_stop(proc)
                             break
                         logger.error(f'分段事件失败：{self.__class__.__name__} - {self.fname}', exc_info=True)
-                    if self._stop_event.is_set():
+                    if self._stop_event.is_set() or self._disk_full_triggered:
                         break
             finally:
+                if (self._disk_full_triggered or self._stop_event.is_set()) and proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=2)
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
+                if stderr_thread is not None and stderr_thread.is_alive() and threading.current_thread() is not stderr_thread:
+                    stderr_thread.join(timeout=2.0)
+                if proc.stderr is not None:
+                    try:
+                        proc.stderr.close()
+                    except Exception:
+                        pass
                 self._unregister_proc(proc)
 
-        return (not self._stop_event.is_set()) and proc.returncode == 0
+        return (not self._stop_event.is_set()) and (not self._disk_full_triggered) and proc.returncode == 0
 
     def ffmpeg_download(self, use_streamlink=False):
         self._disk_full_triggered = False
@@ -1389,7 +1537,7 @@ class DownloadBase(ABC):
                     watchdog_stop.set()
                     if watchdog_thread is not None and watchdog_thread.is_alive() and threading.current_thread() is not watchdog_thread:
                         watchdog_thread.join(timeout=5)
-                    if (self._disk_full_triggered or stall_state['triggered']) and proc.poll() is None:
+                    if (self._disk_full_triggered or stall_state['triggered'] or self._stop_event.is_set()) and proc.poll() is None:
                         try:
                             proc.terminate()
                             proc.wait(timeout=5)
@@ -1414,7 +1562,7 @@ class DownloadBase(ABC):
                         self._remove_invalid_media_file(part_path, 0, reason='0 字节空文件')
                     else:
                         self._finalize_ffmpeg_segment(part_path, final_path)
-                return not self._stop_event.is_set()
+                return (not self._stop_event.is_set()) and (not self._disk_full_triggered)
             else:
                 if os.path.isfile(part_path):
                     try:
@@ -1422,8 +1570,8 @@ class DownloadBase(ABC):
                     except OSError:
                         part_size = 0
                     min_valid = max(0, int(MIN_VALID_MEDIA_BYTES))
-                    if part_size == 0 or part_size < min_valid:
-                        reason = '0 字节空文件' if part_size == 0 else ('磁盘写满极小残片' if self._disk_full_triggered else '异常退出极小残片')
+                    if part_size == 0 or (self._disk_full_triggered and part_size < min_valid):
+                        reason = '0 字节空文件' if part_size == 0 else '磁盘写满极小残片'
                         self._remove_invalid_media_file(part_path, part_size, reason=reason)
                     else:
                         self._finalize_ffmpeg_segment(part_path, final_path)
@@ -1644,8 +1792,8 @@ class DownloadBase(ABC):
                 seg_ts = _record_seg_start_time(src_path, norm_src, name)
 
                 if final:
-                    if size == 0 or (is_abnormal and size < min_valid):
-                        reason = '0 字节空文件' if size == 0 else ('磁盘写满极小残片' if disk_full else '异常退出极小残片')
+                    if size == 0 or (disk_full and size < min_valid):
+                        reason = '0 字节空文件' if size == 0 else '磁盘写满极小残片'
                         try:
                             os.remove(src_path)
                             if size > 0:
@@ -1934,7 +2082,16 @@ class DownloadBase(ABC):
         return True
 
     def _finalize_ffmpeg_segment(self, part_path: str, final_path: str):
-        if self.download_file_rename(part_path, final_path):
+        renamed = False
+        try:
+            _rename_with_retry(part_path, final_path)
+            logger.info(f'更名 {part_path} 为 {final_path}')
+            renamed = True
+        except Exception as e:
+            if _is_disk_full_error(e):
+                self._disk_full_triggered = True
+            logger.error(f'更名 {part_path} 为 {final_path} 失败', exc_info=True)
+        if renamed:
             self.__download_segment_callback(final_path)
         elif self.database_row_id and os.path.isfile(part_path):
             try:
@@ -2398,9 +2555,14 @@ def stream_gears_download(url, headers, file_name, segment_time=None, file_size=
 
     segment = stream_gears.PySegment()
     if segment_time:
-        seg_time = segment_time.split(':')
-        # print(int(seg_time[0]) * 60 * 60 + int(seg_time[1]) * 60 + int(seg_time[2]))
-        segment.time = int(seg_time[0]) * 60 * 60 + int(seg_time[1]) * 60 + int(seg_time[2])
+        if isinstance(segment_time, int) and not isinstance(segment_time, bool):
+            segment.time = segment_time
+        elif isinstance(segment_time, str) and segment_time.strip().isascii() and segment_time.strip().isdigit():
+            segment.time = int(segment_time.strip())
+        else:
+            seg_time = str(segment_time).split(':')
+            # print(int(seg_time[0]) * 60 * 60 + int(seg_time[1]) * 60 + int(seg_time[2]))
+            segment.time = int(seg_time[0]) * 60 * 60 + int(seg_time[1]) * 60 + int(seg_time[2])
     if file_size:
         segment.size = file_size
     if file_size is None and segment_time is None:
@@ -2469,8 +2631,9 @@ def sync_download(stream_url, headers, segment_duration=60, max_file_size=100, o
     upload_thread = threading.Thread(target=upload, args=(video_queue, stream_info, downloader.stop_event), daemon=True)
     upload_thread.start()
 
-    downloader.run()
+    sync_ok = downloader.run()
     logger.info(f"{stream_info['name']} 下载器结束")
+    return bool(sync_ok)
 
 
 def get_valid_filename(name):

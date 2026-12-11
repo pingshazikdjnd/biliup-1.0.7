@@ -8,6 +8,8 @@ from sqlalchemy import select
 
 
 _DUMP_ALLOWED_EXTENSIONS = frozenset({'.toml', '.yaml', '.yml'})
+_MAX_DUMP_PATH_LENGTH = 512
+_MAX_DUMP_PATH_DEPTH = 32
 
 
 class DumpPathError(ValueError):
@@ -42,12 +44,18 @@ def resolve_safe_dump_path(file_path, base_dir=None):
         raise DumpPathError("path 不能为空或包含首尾空白", status_code=400)
     if any(ord(ch) < 32 or ord(ch) == 127 or ch in '\u2028\u2029' for ch in file_path):
         raise DumpPathError("path 包含非法控制字符", status_code=400)
+    if len(file_path) > _MAX_DUMP_PATH_LENGTH:
+        raise DumpPathError("导出路径长度超出限制", status_code=400)
+    if file_path.endswith(('/', '\\')):
+        raise DumpPathError("导出路径不能以路径分隔符结尾", status_code=400)
     if re.match(r'^[a-zA-Z]:', file_path):
         raise DumpPathError("禁止使用带盘符的路径", status_code=403)
     norm = file_path.replace('\\', '/')
     if os.path.isabs(file_path) or norm.startswith('/'):
         raise DumpPathError("禁止使用绝对路径或 UNC 路径", status_code=403)
     parts = [part for part in norm.split('/') if part]
+    if len(parts) > _MAX_DUMP_PATH_DEPTH:
+        raise DumpPathError("导出路径目录层级过深", status_code=400)
     if not parts or '..' in parts:
         raise DumpPathError("禁止路径穿越（..）", status_code=403)
     basename = parts[-1]
@@ -296,13 +304,20 @@ class Config(UserDict):
             from datetime import datetime
             import logging
             logger = logging.getLogger('biliup')
-            new_name = f'{file}.backup.{datetime.now().strftime("%Y%m%d%H%M%S")}'
-            backup_real = f'{target_real}.backup.{datetime.now().strftime("%Y%m%d%H%M%S")}'
+            ts = datetime.now().strftime("%Y%m%d%H%M%S")
+            suffix_idx = 0
+            while True:
+                collision = '' if suffix_idx == 0 else f'.{suffix_idx}'
+                new_name = f'{file}.backup.{ts}{collision}'
+                backup_real = f'{target_real}.backup.{ts}{collision}'
+                if not os.path.exists(backup_real):
+                    break
+                suffix_idx += 1
             logger.info(f"{file} 文件已存在，已将原文件重命名为 {new_name}")
             os.rename(target_real, backup_real)
         exclude_keys = ['PluginInfo', 'upload_filename', 'url_upload_count', 'file_upload_count', 'sync_downloader_map']
         temp = {k: v for k, v in self.data.items() if k not in exclude_keys}
-        if file.lower().endswith(('.yaml', '.yml')) or (self.data.get('yaml') and not file.lower().endswith('.toml')):
+        if target_real.lower().endswith(('.yaml', '.yml')):
             import yaml
             with open(target_real, 'w+', encoding='utf-8') as stream:
                 yaml.dump(temp, stream, default_flow_style=False, allow_unicode=True)

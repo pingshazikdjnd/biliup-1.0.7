@@ -18,7 +18,7 @@ from .common.notify import send_notification
 from .common.tools import NamedLock, get_file_birth_timestamp, get_file_create_timestamp, processor
 from .common.util import check_timerange
 from .database.db import get_stream_info_by_filename, SessionLocal
-from .downloader import biliup_download
+from .downloader import biliup_download, get_url_generation
 from .engine.event import Event
 from .engine.upload import UploadBase
 from .uploader import upload, fmt_title_and_desc, resolve_streamer_entry
@@ -55,9 +55,10 @@ def request_upload_shutdown() -> None:
 
 
 def reset_upload_shutdown() -> None:
-    """重置上传停机标记（主要供程序重入与单元测试隔离使用）。"""
+    """重置上传停机标记并清理残留软水位标记（主要供程序重入与单元测试隔离使用）。"""
     with _soft_upload_lock:
         _upload_shutdown_event.clear()
+        _pending_soft_upload_urls.clear()
 
 
 def is_upload_shutdown_requested() -> bool:
@@ -241,11 +242,17 @@ def process(name, url):
         with NamedLock('download_dispatch'):
             url_status[url] = 1
             pending_download_urls.discard(url)
+        gen = get_url_generation(url)
         _, streamer_cfg = resolve_streamer_entry(name, url)
         if streamer_cfg is None:
             logger.warning(f"主播配置不存在（可能已被删除），跳过下载: {name} - {url}")
             return
-        stream_info = biliup_download(name, url, streamer_cfg.copy())
+        download_cfg = streamer_cfg.copy()
+        download_cfg['_expected_download_gen'] = gen
+        stream_info = biliup_download(name, url, download_cfg)
+        if stream_info is None:
+            logger.info(f"下载会话已取消或失效，跳过后续处理与上传: {name} - {url}")
+            return
         _run_downloaded_processor(stream_info)
         if stream_info.get('disk_soft_triggered'):
             _mark_pending_soft_upload(stream_info.get('url') or url)
