@@ -22,11 +22,18 @@ class DumpPathError(ValueError):
         self.status_code = status_code
 
 
-def _has_symlink_component(path_str: str) -> bool:
+def _has_symlink_component(path_str: str, base_dir=None) -> bool:
     """仅检查提交路径本身及其显式父路径段中是否存在符号链接，不向上穿越当前工作目录。"""
     p = pathlib.Path(path_str)
     parts = p.parts
     if not parts:
+        return False
+    if base_dir is not None and not p.anchor:
+        cur = pathlib.Path(base_dir)
+        for part in parts:
+            cur = cur / part
+            if os.path.islink(cur):
+                return True
         return False
     cur = pathlib.Path(parts[0])
     if not p.anchor and os.path.islink(cur):
@@ -38,58 +45,91 @@ def _has_symlink_component(path_str: str) -> bool:
     return False
 
 
-def resolve_safe_dump_path(file_path, base_dir=None):
-    """校验并将导出路径限制在当前工作目录内，返回 (原始相对路径, realpath 绝对路径)。"""
+def resolve_safe_workspace_path(
+    file_path,
+    *,
+    base_dir=None,
+    allowed_extensions=None,
+    max_path_length: int = _MAX_DUMP_PATH_LENGTH,
+    max_path_depth: int = _MAX_DUMP_PATH_DEPTH,
+    max_component_bytes: int = _MAX_DUMP_COMPONENT_BYTES,
+    max_basename_bytes=None,
+    check_parent_in_base: bool = False,
+    label: str = "文件",
+    allowed_ext_hint=None,
+):
+    """校验并将相对路径限制在当前工作目录内，返回 (原始相对路径, realpath 绝对路径)。"""
     if not isinstance(file_path, str):
-        raise DumpPathError("path 必须为非空字符串", status_code=400)
+        raise DumpPathError(f"{label}路径必须为非空字符串", status_code=400)
     if not file_path.strip() or file_path != file_path.strip():
-        raise DumpPathError("path 不能为空或包含首尾空白", status_code=400)
+        raise DumpPathError(f"{label}路径不能为空或包含首尾空白", status_code=400)
     if any(ord(ch) < 32 or ord(ch) == 127 or ch in '\u2028\u2029' for ch in file_path):
-        raise DumpPathError("path 包含非法控制字符", status_code=400)
+        raise DumpPathError(f"{label}路径包含非法控制字符", status_code=400)
     try:
         encoded_path = file_path.encode('utf-8')
     except UnicodeEncodeError:
-        raise DumpPathError("path 包含非法 Unicode 字符", status_code=400)
-    if len(file_path) > _MAX_DUMP_PATH_LENGTH or len(encoded_path) > _MAX_DUMP_PATH_LENGTH:
-        raise DumpPathError("导出路径长度超出限制", status_code=400)
+        raise DumpPathError(f"{label}路径包含非法 Unicode 字符", status_code=400)
+    if len(file_path) > max_path_length or len(encoded_path) > max_path_length:
+        raise DumpPathError(f"{label}路径长度超出限制", status_code=400)
     if file_path.endswith(('/', '\\')):
-        raise DumpPathError("导出路径不能以路径分隔符结尾", status_code=400)
+        raise DumpPathError(f"{label}路径不能以路径分隔符结尾", status_code=400)
     if re.match(r'^[a-zA-Z]:', file_path):
         raise DumpPathError("禁止使用带盘符的路径", status_code=403)
     norm = file_path.replace('\\', '/')
     if os.path.isabs(file_path) or norm.startswith('/'):
         raise DumpPathError("禁止使用绝对路径或 UNC 路径", status_code=403)
     parts = [part for part in norm.split('/') if part]
-    if len(parts) > _MAX_DUMP_PATH_DEPTH:
-        raise DumpPathError("导出路径目录层级过深", status_code=400)
+    if len(parts) > max_path_depth:
+        raise DumpPathError(f"{label}路径目录层级过深", status_code=400)
     if not parts or '..' in parts:
         raise DumpPathError("禁止路径穿越（..）", status_code=403)
     for part in parts:
-        if len(part.encode('utf-8')) > _MAX_DUMP_COMPONENT_BYTES:
-            raise DumpPathError("导出路径组件字节长度超出限制", status_code=400)
+        if len(part.encode('utf-8')) > max_component_bytes:
+            raise DumpPathError(f"{label}路径组件字节长度超出限制", status_code=400)
     basename = parts[-1]
     if basename in {'.', '..'}:
-        raise DumpPathError("非法导出文件名", status_code=400)
-    if len(basename.encode('utf-8')) > _MAX_DUMP_BASENAME_BYTES:
-        raise DumpPathError("导出文件名过长", status_code=400)
-    _, ext = os.path.splitext(basename)
-    if ext.lower() not in _DUMP_ALLOWED_EXTENSIONS or len(basename) <= len(ext):
-        raise DumpPathError("导出文件扩展名仅支持 .toml / .yaml / .yml", status_code=400)
-    if _has_symlink_component(file_path):
-        raise DumpPathError("导出路径及父目录禁止包含符号链接", status_code=403)
+        raise DumpPathError(f"非法{label}路径", status_code=400)
+    if max_basename_bytes is not None and len(basename.encode('utf-8')) > max_basename_bytes:
+        raise DumpPathError(f"{label}文件名过长", status_code=400)
+    if allowed_extensions is not None:
+        _, ext = os.path.splitext(basename)
+        if ext.lower() not in allowed_extensions or len(basename) <= len(ext):
+            raise DumpPathError(allowed_ext_hint or f"{label}扩展名不受支持", status_code=400)
+    if _has_symlink_component(file_path, base_dir=base_dir):
+        raise DumpPathError(f"{label}路径及父目录禁止包含符号链接", status_code=403)
 
     cwd_real = os.path.realpath(base_dir or os.getcwd())
     target_real = os.path.realpath(os.path.join(cwd_real, file_path))
     parent_real = os.path.dirname(target_real)
     try:
         target_in_base = os.path.commonpath([cwd_real, target_real]) == cwd_real
-        parent_in_base = os.path.commonpath([cwd_real, parent_real]) == cwd_real
+        parent_in_base = (
+            os.path.commonpath([cwd_real, parent_real]) == cwd_real
+            if check_parent_in_base
+            else True
+        )
     except ValueError:
         target_in_base = False
         parent_in_base = False
     if not target_in_base or not parent_in_base or target_real == cwd_real:
-        raise DumpPathError("导出路径越界，仅允许写入工作目录内", status_code=403)
+        raise DumpPathError(f"{label}路径越界，仅允许访问工作目录内", status_code=403)
     return file_path, target_real
+
+
+def resolve_safe_dump_path(file_path, base_dir=None):
+    """校验并将导出路径限制在当前工作目录内，返回 (原始相对路径, realpath 绝对路径)。"""
+    return resolve_safe_workspace_path(
+        file_path,
+        base_dir=base_dir,
+        allowed_extensions=_DUMP_ALLOWED_EXTENSIONS,
+        max_path_length=_MAX_DUMP_PATH_LENGTH,
+        max_path_depth=_MAX_DUMP_PATH_DEPTH,
+        max_component_bytes=_MAX_DUMP_COMPONENT_BYTES,
+        max_basename_bytes=_MAX_DUMP_BASENAME_BYTES,
+        check_parent_in_base=True,
+        label="导出文件",
+        allowed_ext_hint="导出文件扩展名仅支持 .toml / .yaml / .yml",
+    )
 
 
 try:

@@ -205,6 +205,136 @@ class TestIssue50WebApiFixes(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured['files'], ['a.mp4', 'sub/clip.flv', 'TEST_UPPER.MP4'])
         self.assertEqual(captured['params']['name'], 'tpl1')
 
+    async def test_uploads_rejects_non_media_workspace_files_with_400(self):
+        sensitive_files = [
+            'cookies.json',
+            'config.toml',
+            'data/data.sqlite3',
+            'notes.txt',
+            'config.yaml',
+            'run.py',
+        ]
+        with patch('biliup.uploader.biliup_uploader') as mock_uploader:
+            for fname in sensitive_files:
+                resp = await self.client.post(
+                    '/v1/uploads',
+                    json={'files': [fname], 'params': {'template_name': 'tpl'}},
+                )
+                self.assertEqual(resp.status, 400, f'expected 400 for {fname!r}')
+            self.assertEqual(mock_uploader.call_count, 0)
+
+    async def test_uploads_validates_cover_path_boundaries_and_registered_absolute_paths(self):
+        outside_img = os.path.join(self._outside_dir.name, 'secret.jpg')
+        with open(outside_img, 'wb') as fh:
+            fh.write(b'\xff\xd8\xff')
+        link_cover = os.path.join(self._tmpdir.name, 'link_cover.jpg')
+
+        # 在数据库中登记一个合法的绝对封面路径（兼容老模板如 /cover/up.jpg）
+        with self._TestSession() as db:
+            db.add(
+                UploadStreamers(
+                    template_name='tpl_registered_cover',
+                    tags=['tag1'],
+                    cover_path='/cover/up.jpg',
+                )
+            )
+            db.commit()
+
+        with patch.object(web_mod, 'SessionLocal', self._TestSession):
+            with patch('biliup.uploader.biliup_uploader') as mock_uploader:
+                # 非法/越界 cover_path -> 400/403 且不启动上传线程
+                bad_cases = [
+                    ('/etc/passwd', 400),
+                    ('cookies.json', 400),
+                    (123, 400),
+                    ('../cover.png', 403),
+                    ('/tmp/outside.jpg', 403),
+                    ('/etc/cover.jpg', 403),
+                ]
+                for bad_cover, expected_status in bad_cases:
+                    resp = await self.client.post(
+                        '/v1/uploads',
+                        json={
+                            'files': ['ok.mp4'],
+                            'params': {'template_name': 'tpl', 'cover_path': bad_cover},
+                        },
+                    )
+                    self.assertEqual(
+                        resp.status,
+                        expected_status,
+                        f'expected {expected_status} for cover_path={bad_cover!r}',
+                    )
+
+                # 软链逃逸 cover_path -> 403
+                symlink_created = False
+                try:
+                    os.symlink(outside_img, link_cover)
+                    symlink_created = True
+                except OSError:
+                    symlink_created = False
+
+                if symlink_created:
+                    resp_sym = await self.client.post(
+                        '/v1/uploads',
+                        json={
+                            'files': ['ok.mp4'],
+                            'params': {'template_name': 'tpl', 'cover_path': 'link_cover.jpg'},
+                        },
+                    )
+                    self.assertEqual(resp_sym.status, 403)
+                else:
+                    with patch('biliup.config.os.path.islink', return_value=True):
+                        resp_sym = await self.client.post(
+                            '/v1/uploads',
+                            json={
+                                'files': ['ok.mp4'],
+                                'params': {'template_name': 'tpl', 'cover_path': 'link_cover.jpg'},
+                            },
+                        )
+                        self.assertEqual(resp_sym.status, 403)
+
+                self.assertEqual(mock_uploader.call_count, 0)
+
+            # 合法工作目录相对图片路径 & 已登记的绝对图片路径 -> 200 并正常启动上传
+            for ok_cover in ('cover/thumb.jpg', '/cover/up.jpg'):
+                done = threading.Event()
+                captured = {}
+
+                def _fake_uploader(files, params, _done=done, _cap=captured):
+                    _cap['files'] = files
+                    _cap['params'] = params
+                    _done.set()
+
+                with patch('biliup.uploader.biliup_uploader', side_effect=_fake_uploader):
+                    resp_ok = await self.client.post(
+                        '/v1/uploads',
+                        json={
+                            'files': ['ok.mp4'],
+                            'params': {'template_name': 'tpl', 'cover_path': ok_cover},
+                        },
+                    )
+                    self.assertEqual(resp_ok.status, 200, f'expected 200 for cover_path={ok_cover!r}')
+                    self.assertTrue(await asyncio.to_thread(done.wait, 5.0))
+                    self.assertEqual(captured['params']['cover_path'], ok_cover)
+
+    async def test_request_json_preserves_413_payload_too_large(self):
+        small_app = web.Application(client_max_size=64)
+        small_app.add_routes(web_mod.routes)
+        small_client = TestClient(TestServer(small_app))
+        await small_client.start_server()
+        try:
+            big_body = json.dumps({'template_name': 'a' * 200, 'tags': []}).encode('utf-8')
+            headers = {'Content-Type': 'application/json'}
+            for method, path in (
+                ('post', '/v1/upload/streamers'),
+                ('put', '/v1/upload/streamers'),
+                ('post', '/v1/uploads'),
+            ):
+                resp = await getattr(small_client, method)(path, data=big_body, headers=headers)
+                self.assertEqual(resp.status, 413, f'expected 413 for {method.upper()} {path}')
+        finally:
+            await small_client.close()
+
     # ------------------------------------------------------------------
     # 2. POST / PUT /v1/upload/streamers 前置参数校验
     # ------------------------------------------------------------------
@@ -277,6 +407,46 @@ class TestIssue50WebApiFixes(unittest.IsolatedAsyncioTestCase):
                 r_bad_name = await req('/v1/upload/streamers', json={'id': record_id, 'template_name': ''})
                 self.assertEqual(r_bad_name.status, 400)
 
+            # 非法 id 类型/范围 -> 400（不触发 db.get 500）
+            for bad_id in ({}, [], True, 0, -1, 'abc'):
+                for method in ('post', 'put'):
+                    req = getattr(self.client, method)
+                    r_bad_id = await req(
+                        '/v1/upload/streamers',
+                        json={'id': bad_id, 'template_name': 't', 'tags': ['a']},
+                    )
+                    self.assertEqual(
+                        r_bad_id.status,
+                        400,
+                        f'expected 400 for {method.upper()} id={bad_id!r}',
+                    )
+
+            # 可选字段非法类型（新建与更新均返回 400 而非 500）
+            invalid_optional_fields = [
+                {'tid': {'bad': 1}},
+                {'tid': True},
+                {'title': 123},
+                {'credits': 'bad'},
+                {'section_id': []},
+                {'copyright': '1'},
+                {'cover_path': ['not-a-str']},
+            ]
+            for extra in invalid_optional_fields:
+                create_payload = {'template_name': 'tpl_opt_err', 'tags': ['a'], **extra}
+                r_create = await self.client.post('/v1/upload/streamers', json=create_payload)
+                self.assertEqual(r_create.status, 400, f'expected 400 on create for {extra!r}')
+
+                update_payload = {'id': record_id, **extra}
+                for method in ('post', 'put'):
+                    r_upd = await getattr(self.client, method)(
+                        '/v1/upload/streamers', json=update_payload
+                    )
+                    self.assertEqual(
+                        r_upd.status,
+                        400,
+                        f'expected 400 on {method.upper()} update for {extra!r}',
+                    )
+
             # 局部更新非必填字段 -> 200 且保留原有 template_name 与 tags
             r_partial = await self.client.put(
                 '/v1/upload/streamers',
@@ -316,6 +486,8 @@ class TestIssue50WebApiFixes(unittest.IsolatedAsyncioTestCase):
         empty_file_path = os.path.join(self._tmpdir.name, 'empty.json')
         bad_json_path = os.path.join(self._tmpdir.name, 'bad_json.json')
         no_cookie_info_path = os.path.join(self._tmpdir.name, 'no_info.json')
+        null_cookie_info_path = os.path.join(self._tmpdir.name, 'null_info.json')
+        list_cookie_info_path = os.path.join(self._tmpdir.name, 'list_info.json')
         empty_cookies_list_path = os.path.join(self._tmpdir.name, 'empty_list.json')
         valid_path = os.path.join(self._tmpdir.name, 'valid.json')
 
@@ -325,6 +497,10 @@ class TestIssue50WebApiFixes(unittest.IsolatedAsyncioTestCase):
             fh.write('{not valid json')
         with open(no_cookie_info_path, 'w', encoding='utf-8') as fh:
             json.dump({'other': 1}, fh)
+        with open(null_cookie_info_path, 'w', encoding='utf-8') as fh:
+            json.dump({'cookie_info': None}, fh)
+        with open(list_cookie_info_path, 'w', encoding='utf-8') as fh:
+            json.dump({'cookie_info': []}, fh)
         with open(empty_cookies_list_path, 'w', encoding='utf-8') as fh:
             json.dump({'cookie_info': {'cookies': []}}, fh)
         _write_valid_cookie(valid_path)
@@ -334,18 +510,22 @@ class TestIssue50WebApiFixes(unittest.IsolatedAsyncioTestCase):
             empty_file_path,
             bad_json_path,
             no_cookie_info_path,
+            null_cookie_info_path,
+            list_cookie_info_path,
             empty_cookies_list_path,
             valid_path,
         ):
             self._register_cookie(p)
 
         with patch.object(web_mod, 'SessionLocal', self._TestSession):
-            # 1) 文件不存在 / 空文件 / 非法 JSON / 缺 cookie_info / cookies: [] -> 422 INVALID_COOKIE
+            # 1) 文件不存在 / 空文件 / 非法 JSON / 缺或非 dict cookie_info / cookies: [] -> 422 INVALID_COOKIE
             for p in (
                 missing_path,
                 empty_file_path,
                 bad_json_path,
                 no_cookie_info_path,
+                null_cookie_info_path,
+                list_cookie_info_path,
                 empty_cookies_list_path,
             ):
                 resp = await self.client.get('/bili/seasons', params={'user': p})
@@ -354,10 +534,11 @@ class TestIssue50WebApiFixes(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(body['status'], 422)
                 self.assertEqual(body['code'], 'INVALID_COOKIE')
 
-            # 2) 上游 list_seasons() 报未登录 (-101) / csrf 失效 (-111) -> 422 INVALID_COOKIE
+            # 2) 上游 list_seasons() 报未登录 (-101) / csrf 失效 (-111) / -403 且含未登录关键词 -> 422 INVALID_COOKIE
             for err_payload in (
                 {'code': -101, 'message': '账号未登录'},
                 {'code': -111, 'message': 'csrf 校验失败'},
+                {'code': -403, 'message': '账号未登录'},
             ):
                 fake_bili = MagicMock()
                 fake_bili.__enter__.return_value = fake_bili
@@ -371,6 +552,34 @@ class TestIssue50WebApiFixes(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(resp.status, 422)
                     body = await resp.json()
                     self.assertEqual(body['code'], 'INVALID_COOKIE')
+
+            # 2b) 上游 -403 纯权限不足（无登录/Cookie 关键词）-> 保留 500
+            fake_bili_403 = MagicMock()
+            fake_bili_403.__enter__.return_value = fake_bili_403
+            fake_bili_403.__exit__.return_value = False
+            fake_bili_403._BiliBili__session = types.SimpleNamespace(
+                cookies=requests.cookies.RequestsCookieJar()
+            )
+            fake_bili_403.list_seasons.side_effect = Exception({'code': -403, 'message': '权限不足'})
+            with patch.object(web_mod, 'BiliBili', return_value=fake_bili_403):
+                resp_403 = await self.client.get('/bili/seasons', params={'user': valid_path})
+                self.assertEqual(resp_403.status, 500)
+
+            # 2c) 上游 list_seasons() 抛出 requests.exceptions.JSONDecodeError / ValueError -> 保留 500（不误判 422）
+            for upstream_exc in (
+                requests.exceptions.JSONDecodeError('Expecting value', '<html>502</html>', 0),
+                ValueError('upstream bad json'),
+            ):
+                fake_bili_bad = MagicMock()
+                fake_bili_bad.__enter__.return_value = fake_bili_bad
+                fake_bili_bad.__exit__.return_value = False
+                fake_bili_bad._BiliBili__session = types.SimpleNamespace(
+                    cookies=requests.cookies.RequestsCookieJar()
+                )
+                fake_bili_bad.list_seasons.side_effect = upstream_exc
+                with patch.object(web_mod, 'BiliBili', return_value=fake_bili_bad):
+                    resp_bad = await self.client.get('/bili/seasons', params={'user': valid_path})
+                    self.assertEqual(resp_bad.status, 500)
 
             # 3) 上游 list_seasons() 返回 None 或缺 seasons -> 200 []
             for raw_ret in (None, {}):
@@ -409,6 +618,22 @@ class TestIssue50WebApiFixes(unittest.IsolatedAsyncioTestCase):
             with patch.object(web_mod, 'BiliBili', return_value=fake_bili_err):
                 resp_500 = await self.client.get('/bili/seasons', params={'user': valid_path})
                 self.assertEqual(resp_500.status, 500)
+
+    async def test_pre_archive_non_dict_cookie_info_returns_422(self):
+        null_info_path = os.path.join(self._tmpdir.name, 'pre_null_info.json')
+        list_info_path = os.path.join(self._tmpdir.name, 'pre_list_info.json')
+        with open(null_info_path, 'w', encoding='utf-8') as fh:
+            json.dump({'cookie_info': None}, fh)
+        with open(list_info_path, 'w', encoding='utf-8') as fh:
+            json.dump({'cookie_info': []}, fh)
+        self._register_cookie(null_info_path)
+        self._register_cookie(list_info_path)
+
+        with patch.object(web_mod, 'SessionLocal', self._TestSession):
+            resp = await self.client.get('/bili/archive/pre')
+            self.assertEqual(resp.status, 422)
+            body = await resp.json()
+            self.assertEqual(body['code'], 'INVALID_COOKIE')
 
 
 if __name__ == '__main__':

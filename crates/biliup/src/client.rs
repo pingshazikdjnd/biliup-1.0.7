@@ -156,6 +156,7 @@ mod tests {
 
     #[test]
     fn reqwest_native_and_webpki_roots_features_enabled() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Compile-time + runtime regression guard: both `rustls-tls-native-roots`
         // and `rustls-tls` (webpki roots) must remain enabled on `reqwest`.
         let client = reqwest::Client::builder()
@@ -244,51 +245,56 @@ mod tests {
         let url = format!("https://127.0.0.1:{}/", addr.port());
 
         // 3. Verify TLS handshake behavior with and without SSL_CERT_FILE.
+        // Note: `reqwest::Client::build()` snapshots native roots synchronously, so
+        // `ENV_LOCK` and `EnvVarGuard` are strictly scoped to synchronous construction
+        // and released before any `.await` (preventing both env races and await_holding_lock).
         let result: Result<(), String> = (async {
-            let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
             // Without SSL_CERT_FILE: unknown self-signed CA must be rejected.
-            {
+            let untrusted_client = {
+                let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 let _guard = EnvVarGuard::set("SSL_CERT_FILE", None);
-                let untrusted_client = StatelessClient::default();
-                let res = untrusted_client.client.get(&url).send().await;
-                if res.is_ok() {
-                    return Err("expected TLS handshake to reject untrusted self-signed CA".into());
-                }
+                StatelessClient::default()
+            };
+            let res = untrusted_client.client.get(&url).send().await;
+            if res.is_ok() {
+                return Err("expected TLS handshake to reject untrusted self-signed CA".into());
             }
 
             // With SSL_CERT_FILE: both StatelessClient and StatefulClient must trust the custom CA.
-            {
+            let (stateless, stateful) = {
+                let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 let _guard = EnvVarGuard::set("SSL_CERT_FILE", Some(&ca_file));
-                let stateless = StatelessClient::default();
-                let resp1 = stateless
-                    .client
-                    .get(&url)
-                    .send()
-                    .await
-                    .map_err(|e| format!("StatelessClient failed with SSL_CERT_FILE: {e}"))?;
-                if resp1.status() != reqwest::StatusCode::OK {
-                    return Err(format!("unexpected status from StatelessClient: {}", resp1.status()));
-                }
-                let body1 = resp1.text().await.map_err(|e| e.to_string())?;
-                if body1 != "ok" {
-                    return Err(format!("unexpected body from StatelessClient: {body1}"));
-                }
+                (
+                    StatelessClient::default(),
+                    StatefulClient::new(HeaderMap::new(), None),
+                )
+            };
+            let resp1 = stateless
+                .client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| format!("StatelessClient failed with SSL_CERT_FILE: {e}"))?;
+            if resp1.status() != reqwest::StatusCode::OK {
+                return Err(format!("unexpected status from StatelessClient: {}", resp1.status()));
+            }
+            let body1 = resp1.text().await.map_err(|e| e.to_string())?;
+            if body1 != "ok" {
+                return Err(format!("unexpected body from StatelessClient: {body1}"));
+            }
 
-                let stateful = StatefulClient::new(HeaderMap::new(), None);
-                let resp2 = stateful
-                    .client
-                    .get(&url)
-                    .send()
-                    .await
-                    .map_err(|e| format!("StatefulClient failed with SSL_CERT_FILE: {e}"))?;
-                if resp2.status() != reqwest::StatusCode::OK {
-                    return Err(format!("unexpected status from StatefulClient: {}", resp2.status()));
-                }
-                let body2 = resp2.text().await.map_err(|e| e.to_string())?;
-                if body2 != "ok" {
-                    return Err(format!("unexpected body from StatefulClient: {body2}"));
-                }
+            let resp2 = stateful
+                .client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| format!("StatefulClient failed with SSL_CERT_FILE: {e}"))?;
+            if resp2.status() != reqwest::StatusCode::OK {
+                return Err(format!("unexpected status from StatefulClient: {}", resp2.status()));
+            }
+            let body2 = resp2.text().await.map_err(|e| e.to_string())?;
+            if body2 != "ok" {
+                return Err(format!("unexpected body from StatefulClient: {body2}"));
             }
             Ok(())
         })
