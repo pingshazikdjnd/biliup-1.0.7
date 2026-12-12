@@ -635,6 +635,79 @@ class TestIssue50WebApiFixes(unittest.IsolatedAsyncioTestCase):
             body = await resp.json()
             self.assertEqual(body['code'], 'INVALID_COOKIE')
 
+    async def test_malformed_cookie_entries_return_422_instead_of_500(self):
+        malformed_payloads = [
+            ('list_name.json', {'cookie_info': {'cookies': [{'name': [], 'value': 'x'}]}}),
+            ('dict_value.json', {'cookie_info': {'cookies': [{'name': 'SESSDATA', 'value': {'bad': 1}}]}}),
+            ('non_dict_entry.json', {'cookie_info': {'cookies': ['not-a-dict']}}),
+            ('empty_name.json', {'cookie_info': {'cookies': [{'name': '', 'value': 'x'}]}}),
+        ]
+        paths = []
+        for fname, payload in malformed_payloads:
+            p = os.path.join(self._tmpdir.name, fname)
+            with open(p, 'w', encoding='utf-8') as fh:
+                json.dump(payload, fh)
+            # 直接调用 _load_cookies_from_file 必须抛出 ValueError 而非 TypeError
+            with self.assertRaises(ValueError):
+                web_mod._load_cookies_from_file(p)
+            self._register_cookie(p)
+            paths.append(p)
+
+        with patch.object(web_mod, 'SessionLocal', self._TestSession):
+            for p in paths:
+                resp = await self.client.get('/bili/seasons', params={'user': p})
+                self.assertEqual(resp.status, 422, f'expected 422 for {p}')
+                body = await resp.json()
+                self.assertEqual(body['status'], 422)
+                self.assertEqual(body['code'], 'INVALID_COOKIE')
+
+            resp_pre = await self.client.get('/bili/archive/pre')
+            self.assertEqual(resp_pre.status, 422)
+            body_pre = await resp_pre.json()
+            self.assertEqual(body_pre['status'], 422)
+            self.assertEqual(body_pre['code'], 'INVALID_COOKIE')
+
+    async def test_uploads_runs_path_validation_in_worker_thread(self):
+        loop_thread_id = threading.get_ident()
+        observed_thread_ids = []
+        orig_validate = web_mod._validate_upload_request_paths
+
+        def _spy_validate(files, cover_path):
+            observed_thread_ids.append(threading.get_ident())
+            return orig_validate(files, cover_path)
+
+        done = threading.Event()
+        with (
+            patch.object(web_mod, '_validate_upload_request_paths', side_effect=_spy_validate),
+            patch('biliup.uploader.biliup_uploader', side_effect=lambda *a, **kw: done.set()) as mock_uploader,
+        ):
+            # 1) 合法请求 -> 200，且校验在工作线程中执行
+            r_ok = await self.client.post(
+                '/v1/uploads',
+                json={'files': ['clip.mp4'], 'params': {'template_name': 'tpl', 'cover_path': 'cover.jpg'}},
+            )
+            self.assertEqual(r_ok.status, 200)
+            self.assertTrue(await asyncio.to_thread(done.wait, 5.0))
+
+            # 2) 非法格式 -> 400，且校验在工作线程中执行
+            r_400 = await self.client.post(
+                '/v1/uploads',
+                json={'files': ['cookies.json'], 'params': {'template_name': 'tpl'}},
+            )
+            self.assertEqual(r_400.status, 400)
+
+            # 3) 越界路径 -> 403，且校验在工作线程中执行
+            r_403 = await self.client.post(
+                '/v1/uploads',
+                json={'files': ['../escape.mp4'], 'params': {'template_name': 'tpl'}},
+            )
+            self.assertEqual(r_403.status, 403)
+            self.assertEqual(mock_uploader.call_count, 1)
+
+        self.assertEqual(len(observed_thread_ids), 3)
+        for tid in observed_thread_ids:
+            self.assertNotEqual(tid, loop_thread_id)
+
 
 if __name__ == '__main__':
     unittest.main()

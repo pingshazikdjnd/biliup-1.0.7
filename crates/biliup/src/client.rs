@@ -129,17 +129,34 @@ mod tests {
     }
 
     impl EnvVarGuard {
-        fn set(key: &'static str, value: Option<&std::path::Path>) -> Self {
+        fn set<V: AsRef<std::ffi::OsStr>>(key: &'static str, value: Option<V>) -> Self {
             let prev = std::env::var_os(key);
             // SAFETY: Guarded by ENV_LOCK across tests in this module.
             unsafe {
                 match value {
-                    Some(v) => std::env::set_var(key, v),
+                    Some(v) => std::env::set_var(key, v.as_ref()),
                     None => std::env::remove_var(key),
                 }
             }
             Self { key, prev }
         }
+
+        fn unset(key: &'static str) -> Self {
+            Self::set::<&std::ffi::OsStr>(key, None)
+        }
+    }
+
+    fn loopback_proxy_bypass_guards() -> Vec<EnvVarGuard> {
+        vec![
+            EnvVarGuard::unset("HTTP_PROXY"),
+            EnvVarGuard::unset("http_proxy"),
+            EnvVarGuard::unset("HTTPS_PROXY"),
+            EnvVarGuard::unset("https_proxy"),
+            EnvVarGuard::unset("ALL_PROXY"),
+            EnvVarGuard::unset("all_proxy"),
+            EnvVarGuard::set("NO_PROXY", Some("127.0.0.1,localhost")),
+            EnvVarGuard::set("no_proxy", Some("127.0.0.1,localhost")),
+        ]
     }
 
     impl Drop for EnvVarGuard {
@@ -250,9 +267,15 @@ mod tests {
         // and released before any `.await` (preventing both env races and await_holding_lock).
         let result: Result<(), String> = (async {
             // Without SSL_CERT_FILE: unknown self-signed CA must be rejected.
+            // Simulate a host environment with an unreachable proxy to verify
+            // `loopback_proxy_bypass_guards` isolates loopback client construction.
             let untrusted_client = {
                 let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                let _guard = EnvVarGuard::set("SSL_CERT_FILE", None);
+                let _outer_proxy = EnvVarGuard::set("HTTPS_PROXY", Some("http://127.0.0.1:9"));
+                let _outer_no_proxy_upper = EnvVarGuard::unset("NO_PROXY");
+                let _outer_no_proxy_lower = EnvVarGuard::unset("no_proxy");
+                let _proxy_bypass = loopback_proxy_bypass_guards();
+                let _cert_guard = EnvVarGuard::unset("SSL_CERT_FILE");
                 StatelessClient::default()
             };
             let res = untrusted_client.client.get(&url).send().await;
@@ -263,7 +286,11 @@ mod tests {
             // With SSL_CERT_FILE: both StatelessClient and StatefulClient must trust the custom CA.
             let (stateless, stateful) = {
                 let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                let _guard = EnvVarGuard::set("SSL_CERT_FILE", Some(&ca_file));
+                let _outer_proxy = EnvVarGuard::set("HTTPS_PROXY", Some("http://127.0.0.1:9"));
+                let _outer_no_proxy_upper = EnvVarGuard::unset("NO_PROXY");
+                let _outer_no_proxy_lower = EnvVarGuard::unset("no_proxy");
+                let _proxy_bypass = loopback_proxy_bypass_guards();
+                let _cert_guard = EnvVarGuard::set("SSL_CERT_FILE", Some(&ca_file));
                 (
                     StatelessClient::default(),
                     StatefulClient::new(HeaderMap::new(), None),

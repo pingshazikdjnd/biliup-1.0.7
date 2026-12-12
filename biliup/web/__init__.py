@@ -97,11 +97,13 @@ def _load_cookies_from_file(path: str) -> dict:
         raise ValueError(f"Invalid cookie file format: {path}")
     cookies = {}
     for item in cookie_list:
-        if isinstance(item, dict):
-            name = item.get("name")
-            value = item.get("value")
-            if name is not None and value is not None:
-                cookies[name] = value
+        if not isinstance(item, dict):
+            raise ValueError(f"Invalid cookie entry in {path}")
+        name = item.get("name")
+        value = item.get("value")
+        if not isinstance(name, str) or not name or not isinstance(value, str):
+            raise ValueError(f"Invalid cookie entry in {path}")
+        cookies[name] = value
     return cookies
 
 # 全局变量存储密码
@@ -1503,6 +1505,14 @@ async def users(request):
     return web.json_response(resp)
 
 
+def _validate_upload_request_paths(files: list, cover_path) -> tuple[list[str], Optional[str]]:
+    validated_files = [_validate_safe_upload_path(f) for f in files]
+    validated_cover = None
+    if cover_path not in (None, ''):
+        validated_cover = _validate_safe_cover_path(cover_path)
+    return validated_files, validated_cover
+
+
 @routes.post('/v1/uploads')
 async def m_upload(request):
     from ..uploader import biliup_uploader
@@ -1511,10 +1521,13 @@ async def m_upload(request):
     params = json_data.get('params')
     if not isinstance(files, list) or not files or not isinstance(params, dict):
         raise web.HTTPBadRequest(text="Missing files or params")
-    validated_files = [_validate_safe_upload_path(f) for f in files]
     upload_params = dict(params)
+    raw_cover_path = upload_params.get('cover_path') if 'cover_path' in upload_params else None
+    validated_files, validated_cover = await asyncio.to_thread(
+        _validate_upload_request_paths, files, raw_cover_path
+    )
     if 'cover_path' in upload_params and upload_params['cover_path'] not in (None, ''):
-        upload_params['cover_path'] = _validate_safe_cover_path(upload_params['cover_path'])
+        upload_params['cover_path'] = validated_cover
     if not upload_params.get('uploader'):
         upload_params['uploader'] = 'biliup-rs'
     upload_params['name'] = upload_params.get('template_name') or upload_params.get('name') or 'manual_upload'
