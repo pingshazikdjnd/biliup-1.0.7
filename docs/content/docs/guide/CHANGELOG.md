@@ -19,6 +19,12 @@ top = false
 - 🔧已修复的问题
 - ⚠️需要手动操作的更新信息
 
+## 1.3.102
+
+### Patch Changes
+
+- fix: 修复 v1.3.101 Web API 校验、异常处理及 stream-gears 自定义根证书兼容问题 (#51)
+
 ## 1.3.101
 
 ### Patch Changes
