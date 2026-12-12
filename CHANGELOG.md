@@ -8,6 +8,12 @@
 
 # 更新日志
 
+## 1.3.102
+
+### Patch Changes
+
+- fix: 修复 v1.3.101 Web API 校验、异常处理及 stream-gears 自定义根证书兼容问题 (#51)
+
 ## 1.3.101
 
 ### Patch Changes
