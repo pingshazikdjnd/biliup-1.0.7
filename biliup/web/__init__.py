@@ -26,7 +26,7 @@ import stream_gears
 from aiohttp import web, ClientTimeout, WSCloseCode
 from aiohttp.client import ClientSession
 from sqlalchemy import select, update
-from sqlalchemy.exc import NoResultFound, MultipleResultsFound
+from sqlalchemy.exc import NoResultFound, MultipleResultsFound, IntegrityError
 from urllib.parse import urlparse
 
 import biliup.common.reload
@@ -364,6 +364,105 @@ def _validate_override_fields(override) -> None:
         _validate_safe_filename_component(
             override['filename_prefix'], 'override.filename_prefix', allow_empty=True
         )
+
+
+_MAX_UPLOAD_PATH_LENGTH = 512
+_MAX_UPLOAD_PATH_DEPTH = 32
+_MAX_UPLOAD_COMPONENT_BYTES = 255
+_INVALID_COOKIE_BILI_CODES = frozenset({-101, -111, -403})
+
+
+class _InvalidCookieError(ValueError):
+    """Cookie 文件内容为空或已失效。"""
+
+
+def _has_symlink_component_in_base(file_path: str, base_dir: Optional[str] = None) -> bool:
+    if base_dir is None:
+        return _has_symlink_component(file_path)
+    p = pathlib.Path(file_path)
+    parts = p.parts
+    if not parts:
+        return False
+    cur = pathlib.Path(base_dir)
+    for part in parts:
+        cur = cur / part
+        if os.path.islink(cur):
+            return True
+    return False
+
+
+def _validate_safe_upload_path(file_path, base_dir: Optional[str] = None) -> str:
+    """校验手动上传文件路径必须落在当前工作目录内，防止路径穿越与符号链接逃逸。"""
+    if not isinstance(file_path, str):
+        raise web.HTTPBadRequest(text="files 中的路径必须为非空字符串")
+    if not file_path.strip() or file_path != file_path.strip():
+        raise web.HTTPBadRequest(text="文件路径不能为空或包含首尾空白")
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch in '\u2028\u2029' for ch in file_path):
+        raise web.HTTPBadRequest(text="文件路径包含非法控制字符")
+    try:
+        encoded_path = file_path.encode('utf-8')
+    except UnicodeEncodeError:
+        raise web.HTTPBadRequest(text="文件路径包含非法 Unicode 字符")
+    if len(file_path) > _MAX_UPLOAD_PATH_LENGTH or len(encoded_path) > _MAX_UPLOAD_PATH_LENGTH:
+        raise web.HTTPBadRequest(text="文件路径长度超出限制")
+    if file_path.endswith(('/', '\\')):
+        raise web.HTTPBadRequest(text="文件路径不能以路径分隔符结尾")
+    if re.match(r'^[a-zA-Z]:', file_path):
+        raise web.HTTPForbidden(text="禁止使用带盘符的路径")
+    norm = file_path.replace('\\', '/')
+    if os.path.isabs(file_path) or norm.startswith('/'):
+        raise web.HTTPForbidden(text="禁止使用绝对路径或 UNC 路径")
+    parts = [part for part in norm.split('/') if part]
+    if len(parts) > _MAX_UPLOAD_PATH_DEPTH:
+        raise web.HTTPBadRequest(text="文件路径目录层级过深")
+    if not parts or '..' in parts:
+        raise web.HTTPForbidden(text="禁止路径穿越（..）")
+    for part in parts:
+        if len(part.encode('utf-8')) > _MAX_UPLOAD_COMPONENT_BYTES:
+            raise web.HTTPBadRequest(text="文件路径组件字节长度超出限制")
+    basename = parts[-1]
+    if basename in {'.', '..'}:
+        raise web.HTTPBadRequest(text="非法文件路径")
+    if _has_symlink_component_in_base(file_path, base_dir=base_dir):
+        raise web.HTTPForbidden(text="文件路径及父目录禁止包含符号链接")
+
+    cwd_real = os.path.realpath(base_dir or os.getcwd())
+    target_real = os.path.realpath(os.path.join(cwd_real, file_path))
+    try:
+        target_in_base = os.path.commonpath([cwd_real, target_real]) == cwd_real
+    except ValueError:
+        target_in_base = False
+    if not target_in_base or target_real == cwd_real:
+        raise web.HTTPForbidden(text="文件路径越界，仅允许上传工作目录内的文件")
+    return file_path
+
+
+def _validate_upload_streamer_payload(data: dict, *, is_update: bool = False) -> None:
+    """校验投稿模板的必填与非空字段，防止数据库 NOT NULL / 约束异常泄漏为 500。"""
+    if not is_update or 'template_name' in data:
+        template_name = data.get('template_name')
+        if not isinstance(template_name, str) or not template_name.strip():
+            raise web.HTTPBadRequest(text="template_name 必须为非空字符串")
+    if not is_update or 'tags' in data:
+        tags = data.get('tags')
+        if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+            raise web.HTTPBadRequest(text="tags 必须为字符串列表")
+
+
+def _is_bili_cookie_error(exc: BaseException) -> bool:
+    """判断 B 站上游异常是否由 Cookie 失效/未登录引起。"""
+    if isinstance(exc, (FileNotFoundError, json.JSONDecodeError, ValueError, _InvalidCookieError)):
+        return True
+    if exc.args and isinstance(exc.args[0], dict):
+        payload = exc.args[0]
+        code = payload.get('code')
+        if isinstance(code, int) and code in _INVALID_COOKIE_BILI_CODES:
+            return True
+        if isinstance(code, int) and code != 0:
+            msg = str(payload.get('message') or payload.get('msg') or '').lower()
+            if any(kw in msg for kw in ('未登录', 'not login', 'csrf', 'cookie')):
+                return True
+    return False
 
 
 def _validate_configuration_payload(data: dict) -> None:
@@ -1112,23 +1211,38 @@ async def streamers(request):
 
 @routes.post('/v1/upload/streamers')
 async def streamers_post(request):
-    json_data = await request.json()
+    try:
+        json_data = await request.json()
+    except Exception:
+        raise web.HTTPBadRequest(text="Invalid JSON body")
+    if not isinstance(json_data, dict):
+        raise web.HTTPBadRequest(text="Invalid request body")
     with SessionLocal() as db:
         record_id = json_data.get("id")
         if record_id is not None:  # 前端未区分更新和新建, 暂时从后端区分
             existing = db.get(UploadStreamers, record_id)
             if existing is None:
                 raise web.HTTPNotFound(text="Upload streamer not found")
+            _validate_upload_streamer_payload(json_data, is_update=True)
             filtered = UploadStreamers.filter_parameters(json_data)
-            db.execute(update(UploadStreamers), [filtered])
-            db.commit()
+            try:
+                db.execute(update(UploadStreamers), [filtered])
+                db.commit()
+            except IntegrityError as exc:
+                db.rollback()
+                raise web.HTTPBadRequest(text=f"无效的投稿模板参数: {exc.orig or exc}")
             id = record_id
         else:
+            _validate_upload_streamer_payload(json_data, is_update=False)
             filtered = UploadStreamers.filter_parameters(json_data)
             filtered.pop("id", None)
             to_save = UploadStreamers(**filtered)
-            db.add(to_save)
-            db.commit()
+            try:
+                db.add(to_save)
+                db.commit()
+            except IntegrityError as exc:
+                db.rollback()
+                raise web.HTTPBadRequest(text=f"无效的投稿模板参数: {exc.orig or exc}")
             id = to_save.id
         config.load_from_db(db)
         return web.json_response(db.get(UploadStreamers, id).as_dict())
@@ -1136,7 +1250,12 @@ async def streamers_post(request):
 
 @routes.put('/v1/upload/streamers')
 async def streamers_put(request):
-    json_data = await request.json()
+    try:
+        json_data = await request.json()
+    except Exception:
+        raise web.HTTPBadRequest(text="Invalid JSON body")
+    if not isinstance(json_data, dict):
+        raise web.HTTPBadRequest(text="Invalid request body")
     record_id = json_data.get("id")
     if record_id is None:
         raise web.HTTPBadRequest(text="Missing id")
@@ -1144,9 +1263,14 @@ async def streamers_put(request):
         existing = db.get(UploadStreamers, record_id)
         if existing is None:
             raise web.HTTPNotFound(text="Upload streamer not found")
+        _validate_upload_streamer_payload(json_data, is_update=True)
         filtered = UploadStreamers.filter_parameters(json_data)
-        db.execute(update(UploadStreamers), [filtered])
-        db.commit()
+        try:
+            db.execute(update(UploadStreamers), [filtered])
+            db.commit()
+        except IntegrityError as exc:
+            db.rollback()
+            raise web.HTTPBadRequest(text=f"无效的投稿模板参数: {exc.orig or exc}")
         config.load_from_db(db)
         return web.json_response(db.get(UploadStreamers, record_id).as_dict())
 
@@ -1279,11 +1403,12 @@ async def m_upload(request):
     params = json_data.get('params')
     if not isinstance(files, list) or not files or not isinstance(params, dict):
         raise web.HTTPBadRequest(text="Missing files or params")
+    validated_files = [_validate_safe_upload_path(f) for f in files]
     upload_params = dict(params)
     if not upload_params.get('uploader'):
         upload_params['uploader'] = 'biliup-rs'
     upload_params['name'] = upload_params.get('template_name') or upload_params.get('name') or 'manual_upload'
-    threading.Thread(target=biliup_uploader, args=(files, upload_params)).start()
+    threading.Thread(target=biliup_uploader, args=(validated_files, upload_params)).start()
     return web.json_response({'status': 'ok'})
 
 
@@ -1394,14 +1519,29 @@ async def pre_archive(request):
 
 def _fetch_seasons(file: str):
     cookies = _load_cookies_from_file(file)
+    if not cookies:
+        raise _InvalidCookieError(f"Empty cookie file: {file}")
     with _bili_client() as bili:
         requests.utils.add_dict_to_cookiejar(bili._BiliBili__session.cookies, cookies)
         seasons_data = bili.list_seasons()
+    if not isinstance(seasons_data, dict):
+        return []
+    raw_seasons = seasons_data.get('seasons')
+    if not isinstance(raw_seasons, list):
+        return []
     result = []
-    for item in seasons_data.get('seasons', []):
-        season = item.get('season', {})
-        sections = item.get('sections', {}).get('sections', [])
-        section_id = sections[0]['id'] if sections else None
+    for item in raw_seasons:
+        if not isinstance(item, dict):
+            continue
+        season = item.get('season')
+        if not isinstance(season, dict):
+            season = {}
+        sections_wrap = item.get('sections')
+        sections = sections_wrap.get('sections') if isinstance(sections_wrap, dict) else []
+        if not isinstance(sections, list):
+            sections = []
+        first_section = sections[0] if sections and isinstance(sections[0], dict) else None
+        section_id = first_section.get('id') if first_section else None
         result.append({
             'season_id': season.get('id'),
             'title': season.get('title', ''),
@@ -1421,12 +1561,30 @@ async def get_seasons(request):
     try:
         result = await asyncio.to_thread(_fetch_seasons, file)
         return web.json_response(result)
-    except FileNotFoundError:
-        return web.json_response({"status": 500, 'error': f"{file} 文件不存在"}, status=500)
+    except (FileNotFoundError, json.JSONDecodeError, ValueError, _InvalidCookieError) as exc:
+        logger.warning('get_seasons unusable cookie %s: %s', file, exc)
+        return web.json_response(
+            {
+                "status": 422,
+                "code": "INVALID_COOKIE",
+                "error": "B 站 Cookie 文件不存在、格式损坏或已失效，请重新登录",
+            },
+            status=422,
+        )
     except requests.Timeout:
         logger.warning('get_seasons timeout for user=%s', file)
         return web.json_response({"status": 504, 'error': "请求上游超时"}, status=504)
     except Exception as e:
+        if _is_bili_cookie_error(e):
+            logger.warning('get_seasons cookie expired or unauthorized for %s: %s', file, e)
+            return web.json_response(
+                {
+                    "status": 422,
+                    "code": "INVALID_COOKIE",
+                    "error": "B 站登录状态已失效，请重新登录",
+                },
+                status=422,
+            )
         logger.exception('get_seasons')
         return web.json_response({"status": 500, 'error': str(e)}, status=500)
 
