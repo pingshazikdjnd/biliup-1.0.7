@@ -57,7 +57,7 @@ flowchart LR
 4. 需要正式发版时，**合并 `Version Packages` PR** 到 `dev-1.0.7`：
    - `release.yml` 检测到无未消费的 changeset 且远端尚无当前版本号对应的 tag（且非基线版本），即自动打 `vX.Y.Z` tag 并推送。
 5. `build-release.yml` 由 `v*` tag 触发：
-   - 并行调用可复用 workflow `ci.yml` 构建全部 Linux / musllinux / Windows / macOS wheels 与 sdist，同时构建 Windows Tauri 安装包。
+   - 并行调用可复用 workflow `ci.yml` 构建全部 Linux / musllinux / Windows wheels 与 sdist，同时构建 Windows Tauri 安装包。
    - 全部核心产物就绪并通过完整性校验（至少含 `.whl`、`*-setup.exe`、`*.msi`）后，执行防篡改溯源签名（artifact attestation）并一次性发布 GitHub Release。
 
 ---
