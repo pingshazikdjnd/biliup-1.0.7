@@ -35,7 +35,7 @@ archive.txt
 watch_process.pid
 biliup/**/public
 *.xml
-!package-lock.json
+package-lock.json
 qrcode.png
 *.log
 /*.ts
@@ -43,11 +43,12 @@ qrcode.png
 data/
 .next
 out
+*.tsbuildinfo
 downloads/
 target
 _internal
 .trae/
 .workbuddy/
-pnpm-lock.yaml
+!pnpm-lock.yaml
 cookies.json
 biliup/database/migration/versions/*.py

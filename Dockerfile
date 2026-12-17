@@ -5,8 +5,9 @@ ARG branch_name=dev-1.0.7
 RUN set -eux; \
 	git clone --depth 1 --branch "$branch_name" "$repo_url" /biliup; \
 	cd /biliup; \
-	npm install; \
-	npm run build
+	npm install -g "$(node -p "require('./package.json').packageManager.split('+')[0]")"; \
+	pnpm install --frozen-lockfile; \
+	pnpm run build
 
 # Deploy Biliup
 FROM python:3.12-slim AS biliup

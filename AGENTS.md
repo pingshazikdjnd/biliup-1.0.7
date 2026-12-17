@@ -10,7 +10,7 @@
 
 | 子系统 | 路径 | 技术栈 | 职责与产物 |
 |---|---|---|---|
-| **Web UI（前端）** | `app/`, `package.json`, `next.config.js` | Next.js 15 (App Router, `output: 'export'`), Semi Design (`@douyinfe/semi-ui`), SWR, TypeScript | 静态导出到 `out/`，再由 `ncp` 复制到 `biliup/web/public` 供 Python 后端托管 |
+| **Web UI（前端）** | `app/`, `package.json`, `next.config.js` | Next.js 15 (App Router, `output: 'export'`), Semi Design (`@douyinfe/semi-ui`), SWR, TypeScript | 静态导出到 `out/`，再由 `pnpm run build` 清空并同步到 `biliup/web/public` 供 Python 后端托管 |
 | **Python 核心与后端** | `biliup/`, `pyproject.toml`, `tests/` | Python `>= 3.11`, `aiohttp`, SQLAlchemy 2 + SQLite (WAL) + Alembic, `yt-dlp`, `streamlink` | 录播调度引擎、平台插件、弹幕录制、上传器、YouTube Challenge/PO Token 工具链、Web API（默认端口 `19159`） |
 | **Rust Workspace** | `Cargo.toml`, `crates/` | Rust（`crates/*` 使用 `edition = "2024"`，`tauri-app/src-tauri` 使用 `edition = "2021"`）, PyO3 `0.30` (`abi3-py311`), Maturin | `crates/stream-gears` 编译为 Python 原生扩展（`pyproject.toml` 通过 Maturin 打包）；`crates/biliup` 与 `crates/biliup-cli` 为独立 Rust 核心库与 CLI/Server |
 | **桌面端壳** | `tauri-app/` | Vite 6, React 18, TypeScript, Tauri v2 | 独立依赖树与构建链，与根目录 Next.js 前端隔离 |
@@ -19,7 +19,7 @@
 - **Python 入口与生命周期**：`biliup/__main__.py`（CLI / Unix Daemon / Windows 前台运行 / 启动恢复与 SIGTERM 清理）、`biliup/app.py`（`EventManager` 双线程池、`PluginInfo`、下载派发状态）、`biliup/handler.py`、`biliup/engine/`（`download.py`, `upload.py`, `sync_downloader.py`, `event.py`）。
 - **Web API 与鉴权**：`biliup/web/__init__.py`（`/v1/*`、`/api/*`、`/static/*` 短时 HMAC-SHA256 签名令牌、托管 `biliup/web/public`）、`biliup/web/aiohttp_basicauth_middleware.py`。
 - **数据库**：`biliup/database/db.py`、`biliup/database/models.py`、`biliup/database/migration/`（SQLite 文件默认位于 `data/data.sqlite3`）。
-- **前端根布局与配置面板**：`app/layout.tsx`（全站唯一 `'use client'` 根布局）、`app/lib/protected-layout.tsx`、`app/lib/auth-context.tsx`、`app/dashboard/page.tsx`、`app/ui/plugins/*.tsx`。
+- **前端根布局与配置面板**：`app/layout.tsx` + `app/client-layout.tsx`（全站唯一 `'use client'` 根布局壳）、`app/lib/protected-layout.tsx`、`app/lib/auth-context.tsx`、`app/dashboard/page.tsx`、`app/ui/plugins/*.tsx`。
 
 ---
 
@@ -31,10 +31,10 @@
 
 1. **严禁只看 `package.json` 判断运行时版本**
    - Next.js 15+ App Router 会忽略 `package.json` 中的 `react@18`，强制使用 `next/dist/compiled/react(-dom)`（React 19）。
-   - 审查或升级框架主版本时，必须核对框架**实际内置的运行时版本**以及 `package-lock.json` / `node_modules` 中重度 UI 库（`@douyinfe/semi-ui`、`react-use`、`react-json-tree`、`qrcode.react` 等）的**真实解析版本**，禁止仅凭 `peerDependencies` 或 `package.json` 范围放行。
+   - 审查或升级框架主版本时，必须核对框架**实际内置的运行时版本**以及 `pnpm-lock.yaml` / `node_modules` 中重度 UI 库（`@douyinfe/semi-ui`、`react-use`、`react-json-tree`、`qrcode.react` 等）的**真实解析版本**，禁止仅凭 `peerDependencies` 或 `package.json` 范围放行。
 2. **Semi Design 与 React 19 适配约束**
    - `@douyinfe/semi-ui` 必须保持支持 React 19 统一适配的版本（`>= 2.95.1`，推荐最新 `2.x`）；**不要**更换包名为 `@douyinfe/semi-ui-19`。
-   - `app/layout.tsx` 必须在 `'use client'` 之后、**所有 `@douyinfe/semi-ui` 导入之前**保留：
+   - `app/client-layout.tsx` 必须在 `'use client'` 之后、**所有 `@douyinfe/semi-ui` 导入之前**保留：
      ```tsx
      import '@douyinfe/semi-ui/react19-adapter'
      ```
@@ -52,9 +52,10 @@
 ## 3. 前端（Next.js Static Export）开发规范
 
 - **纯静态导出限制**：`next.config.js` 开启了 `output: 'export'`，页面由 Python `aiohttp` 直接静态托管。禁止引入依赖 Node 运行时的特性（Server Actions、Next.js API Routes、动态服务端渲染等）。
-- **构建产物同步与忽略**：
-  - `npm run build` 会执行 `next build && ncp ./out ./biliup/web/public`。本地联调 Python WebUI 前，务必先执行 `npm run build` 刷新 `biliup/web/public`。
-  - `.gitignore` 已忽略 `.next`、`out`、`biliup/**/public`，**禁止**强制 `git add -f` 提交构建产物；根目录 `package-lock.json` 受 Git 追踪（`!package-lock.json`），改动 `package.json` 后必须同步更新并提交 `package-lock.json`。
+- **包管理器与构建产物同步/忽略**：
+  - 根目录前端与 `tauri-app/` 统一使用 **`pnpm`** 管理依赖（不要混用 `npm` 或生成 `package-lock.json`），两者的 `pnpm-lock.yaml` 保持独立隔离。
+  - `pnpm run build` 会执行 `next build` 并在清空旧 `biliup/web/public` 后同步 `out/`，避免历次构建的废弃 chunk 越攒越多。本地联调 Python WebUI 前，务必先执行 `pnpm run build` 刷新 `biliup/web/public`；需要清理 `.next` / `out` / `biliup/web/public` 缓存产物时运行 `pnpm run clean`。
+  - `.gitignore` 已忽略 `.next`、`out`、`biliup/**/public` 与 `package-lock.json`，**禁止**强制 `git add -f` 提交构建产物；`pnpm-lock.yaml` 受 Git 追踪（`!pnpm-lock.yaml`），改动 `package.json` 后必须同步更新并提交对应目录的 `pnpm-lock.yaml`。
 - **前后端契约对齐**：新增或修改全局/平台配置项时，必须同步核对以下位置字段名、类型与默认值是否一致：
   - 后端：`biliup/config.py`、`biliup/web/__init__.py`、`public/config.yaml`、`public/config.toml`
   - 前端：`app/dashboard/page.tsx`、`app/ui/plugins/*.tsx`、`app/ui/OverrideModal.tsx`、`app/ui/TemplateFields.tsx`、`app/ui/TemplateModal.tsx`
@@ -81,7 +82,7 @@
 
 - **PyO3 边界**：修改 `crates/stream-gears/src/` 的导出函数或参数签名时，必须同步检查 Python 调用方（`biliup/plugins/stream_gears.py`、`biliup/web/__init__.py` 等）并确保兼容 `abi3-py311`。
 - **自动化发版与版本单一事实源**（详见 `.github/RELEASING.md`）：
-  - 根目录 `package.json`（`name: "biliup"`）是唯一 SemVer 版本源；`npm run version-packages` 会通过 `.github/scripts/sync-version.mjs` 自动同步 `crates/stream-gears/Cargo.toml`、`tauri-app/*`、`Cargo.lock`、`CHANGELOG.md`、`docs/content/docs/guide/CHANGELOG.md` 和 `app/changelog.generated.json`。
+  - 根目录 `package.json`（`name: "biliup"`）是唯一 SemVer 版本源；`pnpm run version-packages` 会通过 `.github/scripts/sync-version.mjs` 自动同步 `crates/stream-gears/Cargo.toml`、`tauri-app/*`、`Cargo.lock`、`CHANGELOG.md`、`docs/content/docs/guide/CHANGELOG.md` 和 `app/changelog.generated.json`。
   - **禁止**在普通功能/修复 PR 中手改版本号或 `app/changelog.generated.json`；只需遵循 Conventional Commits（`feat:` / `fix:` / `chore:` 等）。
   - `crates/biliup` 与 `crates/biliup-cli` 保持独立版本号，不受根同步脚本管控。
 - **CI 触发注意点**：`.github/workflows/ci.yml` 默认**不会**在普通 PR 或分支 push 时自动执行，仅在推送匹配 `v*` 的 tag 时由 `build-release.yml` 调用（同时会触发桌面端打包与 GitHub Release 发布），或通过 `workflow_dispatch` 手动触发。因此**合并 PR 前必须在本地跑完对应校验**，不能指望 PR CI 兜底。
@@ -94,9 +95,9 @@
 
 ### 前端（改动 `app/`, `package.json`, `next.config.js`, `tsconfig.json`）
 ```bash
-npx tsc --noEmit
-npm run lint
-npm run build
+pnpm exec tsc --noEmit
+pnpm run lint
+pnpm run build
 ```
 **交互冒烟必查项**（改动依赖、布局、表单或 UI 组件时，需在真实浏览器中打开 DevTools Console / 监听 `pageerror`，断言 **0 个未捕获异常**）：
 1. `/dashboard` 展开「下载插件（`downloader`）」等 `Form.Select`，**点击页面空白处** → 下拉框必须立即收起（仅测试“点选某一项”不够）。
@@ -126,7 +127,7 @@ node --test .github/scripts/override-release-version.test.mjs
 ## 7. 代码审查 Agent 必查清单
 
 审查本仓库 PR 时，除了业务逻辑外，必须额外核查：
-1. **依赖与隐式运行时对齐**：`package.json` / `package-lock.json` 中前端框架（尤其是 `next`）与 UI 库（`@douyinfe/semi-ui`）是否匹配框架真实内置的 React 版本；`app/layout.tsx` 顶部的 `@douyinfe/semi-ui/react19-adapter` 是否被误删或移位。
+1. **依赖与隐式运行时对齐**：`package.json` / `pnpm-lock.yaml` 中前端框架（尤其是 `next`）与 UI 库（`@douyinfe/semi-ui`）是否匹配框架真实内置的 React 版本；`app/client-layout.tsx` 顶部的 `@douyinfe/semi-ui/react19-adapter` 是否被误删或移位。
 2. **跨层契约一致性**：Python API/配置 Schema、Rust PyO3 导出与前端 TypeScript 表单字段/接口路径是否同步。
 3. **资源与生命周期**：SQLite WAL 释放与 fork 安全、子进程/WebSocket/文件句柄清理、锁与 `asyncio` 事件循环不互相阻塞。
 4. **工作区洁净度**：不得将调试脚本、临时日志、本地 Cookie/数据库文件或 gitignored 产物混入提交；不得顺手改动与任务无关的未追踪文件。
