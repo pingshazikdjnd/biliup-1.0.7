@@ -73,15 +73,15 @@ curl -fL https://github.com/hua0512/rust-srec/releases/download/mesio-v0.8.1/mes
 
 ### frontend
 
-1. 确保 Node.js 版本满足 `^22.13.0 || ^24.0.0 || >=26.0.0`（匹配 `package.json` 声明的开发依赖要求）
-2. 安装依赖：`npm i`
-3. 启动开发服务器：`npm run dev`
+1. 确保 Node.js 版本满足 `^22.13.0 || ^24.0.0 || >=26.0.0`（匹配 `package.json` 声明的开发依赖要求），并已安装 `pnpm`（如 `npm install -g pnpm@10.34.5`）
+2. 安装依赖：`pnpm install`
+3. 启动开发服务器：`pnpm run dev`
 4. 访问：`http://localhost:3000`
 
 ### backend
 
 1. 安装依赖 `maturin dev`
-2. `npm run build` 确保 `/biliup/web/public` 目录存在构建好的前端静态资源
+2. `pnpm run build` 确保 `/biliup/web/public` 目录存在构建好的前端静态资源
 3. 启动 Biliup：`python3 -m biliup`
 
 ## 🤝 Credits

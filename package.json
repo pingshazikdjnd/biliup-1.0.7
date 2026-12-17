@@ -2,18 +2,29 @@
   "name": "biliup",
   "version": "1.3.102",
   "private": true,
+  "packageManager": "pnpm@10.34.5",
   "engines": {
     "node": "^22.13.0 || ^24.0.0 || >=26.0.0"
   },
   "scripts": {
     "dev": "next dev",
-    "build": "next build && ncp ./out ./biliup/web/public",
+    "build": "next build && node -e \"const fs=require('node:fs');fs.rmSync('biliup/web/public',{recursive:true,force:true});fs.cpSync('out','biliup/web/public',{recursive:true})\"",
     "start": "next start",
     "lint": "next lint",
+    "clean": "node -e \"const fs=require('node:fs');for(const p of ['.next','out','biliup/web/public'])fs.rmSync(p,{recursive:true,force:true})\"",
     "changeset": "changeset",
-    "version-packages": "changeset version && node .github/scripts/sync-version.mjs && npm install --package-lock-only --ignore-scripts"
+    "version-packages": "changeset version && node .github/scripts/sync-version.mjs"
+  },
+  "pnpm": {
+    "ignoredBuiltDependencies": [
+      "@parcel/watcher"
+    ],
+    "overrides": {
+      "webworkify-webpack": "https://codeload.github.com/xqq/webworkify-webpack/tar.gz/24d1e719b4a6cac37a518b2bb10fe124527ef4ef"
+    }
   },
   "dependencies": {
+    "@douyinfe/semi-icons": "^2.105.2",
     "@douyinfe/semi-ui": "^2.105.2",
     "artplayer": "^5.2.1",
     "mpegts.js": "^1.8.0",
@@ -33,7 +44,6 @@
     "eslint": "^9.17.0",
     "eslint-config-next": "^15.5.29",
     "eslint-config-prettier": "^9.1.0",
-    "ncp": "^2.0.0",
     "sass": "^1.87.0",
     "typescript": "^5.7.2"
   }

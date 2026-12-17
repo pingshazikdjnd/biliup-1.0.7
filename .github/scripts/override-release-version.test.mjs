@@ -39,20 +39,12 @@ function createFixtureRepo() {
 
   // 基准分支 1.2.3
   writeFile(dir, "package.json", JSON.stringify({ name: "biliup", version: "1.2.3" }, null, 2) + "\n");
-  writeFile(
-    dir,
-    "package-lock.json",
-    JSON.stringify({ name: "biliup", version: "1.2.3", packages: { "": { name: "biliup", version: "1.2.3" } } }, null, 2) + "\n",
-  );
+  writeFile(dir, "pnpm-lock.yaml", "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies: {}\n");
   writeFile(dir, "crates/stream-gears/Cargo.toml", '[package]\nname = "stream-gears"\nversion = "1.2.3"\n');
   writeFile(dir, "tauri-app/src-tauri/Cargo.toml", '[package]\nname = "tauri-app"\nversion = "1.2.3"\n');
   writeFile(dir, "tauri-app/src-tauri/tauri.conf.json", JSON.stringify({ version: "1.2.3" }, null, 2) + "\n");
   writeFile(dir, "tauri-app/package.json", JSON.stringify({ name: "tauri-app", version: "1.2.3" }, null, 2) + "\n");
-  writeFile(
-    dir,
-    "tauri-app/package-lock.json",
-    JSON.stringify({ name: "tauri-app", version: "1.2.3", packages: { "": { version: "1.2.3" } } }, null, 2) + "\n",
-  );
+  writeFile(dir, "tauri-app/pnpm-lock.yaml", "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies: {}\n");
   writeFile(
     dir,
     "Cargo.lock",
@@ -83,11 +75,6 @@ function createFixtureRepo() {
   // 模拟 changesets 机器人创建的发版分支 1.2.4
   git(dir, ["checkout", "-b", "changeset-release/dev-1.0.7"]);
   writeFile(dir, "package.json", JSON.stringify({ name: "biliup", version: "1.2.4" }, null, 2) + "\n");
-  writeFile(
-    dir,
-    "package-lock.json",
-    JSON.stringify({ name: "biliup", version: "1.2.4", packages: { "": { name: "biliup", version: "1.2.4" } } }, null, 2) + "\n",
-  );
   writeFile(
     dir,
     "CHANGELOG.md",
@@ -321,15 +308,17 @@ test("overrideReleaseVersion syncs all files via --target-version and supports r
     assert.ok(res1.changedFiles.includes("app/changelog.generated.json"));
 
     assert.equal(JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8")).version, "1.2.301");
-    const rootLock = JSON.parse(readFileSync(path.join(dir, "package-lock.json"), "utf8"));
-    assert.equal(rootLock.version, "1.2.301");
-    assert.equal(rootLock.packages[""].version, "1.2.301");
+    assert.equal(
+      readFileSync(path.join(dir, "pnpm-lock.yaml"), "utf8"),
+      "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies: {}\n",
+    );
 
     const tauriPkg = JSON.parse(readFileSync(path.join(dir, "tauri-app/package.json"), "utf8"));
     assert.equal(tauriPkg.version, "1.2.301");
-    const tauriLock = JSON.parse(readFileSync(path.join(dir, "tauri-app/package-lock.json"), "utf8"));
-    assert.equal(tauriLock.version, "1.2.301");
-    assert.equal(tauriLock.packages[""].version, "1.2.301");
+    assert.equal(
+      readFileSync(path.join(dir, "tauri-app/pnpm-lock.yaml"), "utf8"),
+      "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies: {}\n",
+    );
     assert.equal(
       JSON.parse(readFileSync(path.join(dir, "tauri-app/src-tauri/tauri.conf.json"), "utf8")).version,
       "1.2.301",

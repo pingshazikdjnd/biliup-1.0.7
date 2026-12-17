@@ -48,13 +48,11 @@ function* iterLinesOutsideFence(lines) {
 }
 export const MANAGED_FILES = [
   "package.json",
-  "package-lock.json",
   "CHANGELOG.md",
   "crates/stream-gears/Cargo.toml",
   "tauri-app/src-tauri/Cargo.toml",
   "tauri-app/src-tauri/tauri.conf.json",
   "tauri-app/package.json",
-  "tauri-app/package-lock.json",
   "Cargo.lock",
   "docs/content/docs/guide/CHANGELOG.md",
   "app/changelog.generated.json",
@@ -361,18 +359,6 @@ function updateJsonVersion(filePath, version) {
   });
 }
 
-function updateNpmLockVersion(filePath, version) {
-  if (!existsSync(filePath)) return false;
-  return writePreservingEol(filePath, (norm) => {
-    const lock = JSON.parse(norm);
-    lock.version = version;
-    if (lock.packages && lock.packages[""]) {
-      lock.packages[""].version = version;
-    }
-    return `${JSON.stringify(lock, null, 2)}\n`;
-  });
-}
-
 function gitShowFile(baseRef, relPath, cwd) {
   const res = spawnSync("git", ["show", `${baseRef}:${relPath}`], {
     cwd,
@@ -580,7 +566,6 @@ export function overrideReleaseVersion({
   }
 
   updateJsonVersion(pkgPath, finalVersion);
-  updateNpmLockVersion(path.join(cwd, "package-lock.json"), finalVersion);
 
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
   const resolvedSyncScript =

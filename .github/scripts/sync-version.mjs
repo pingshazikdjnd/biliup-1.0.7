@@ -68,18 +68,6 @@ function updateJsonVersion(filePath, version) {
   });
 }
 
-function updateNpmLockVersion(filePath, version) {
-  if (!existsSync(filePath)) return;
-  writePreservingEol(filePath, (norm) => {
-    const lock = JSON.parse(norm);
-    lock.version = version;
-    if (lock.packages && lock.packages[""]) {
-      lock.packages[""].version = version;
-    }
-    return `${JSON.stringify(lock, null, 2)}\n`;
-  });
-}
-
 function updateCargoPackageVersion(filePath, version) {
   writePreservingEol(filePath, (norm) => {
     let replaced = false;
@@ -373,7 +361,6 @@ function main() {
   updateCargoPackageVersion("tauri-app/src-tauri/Cargo.toml", version);
   updateJsonVersion("tauri-app/src-tauri/tauri.conf.json", version);
   updateJsonVersion("tauri-app/package.json", version);
-  updateNpmLockVersion("tauri-app/package-lock.json", version);
 
   writePreservingEol("Cargo.lock", (norm) => {
     let updated = updateCargoLockPackageVersion(norm, "stream-gears", version);

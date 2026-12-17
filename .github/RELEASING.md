@@ -6,7 +6,7 @@
 
 ```mermaid
 flowchart LR
-  A["按规范写 PR 标题（或手动 npm run changeset）"] --> B["合并 PR 到 dev-1.0.7"]
+  A["按规范写 PR 标题（或手动 pnpm run changeset）"] --> B["合并 PR 到 dev-1.0.7"]
   B --> C["release.yml：auto-changeset + Changesets"]
   C --> D{"存在未消费的 .changeset/*.md?"}
   D -- 是 --> E["机器人创建/更新 Version Packages PR"]
@@ -27,7 +27,7 @@ flowchart LR
 
 - 此前测试版使用的四段式版本号（`1.0.7.001` ~ `1.0.7.009`）及对应历史 tag 保留不变。
 - 从本方案上线后的下一版开始切换为标准 **SemVer**（下一版为 **`1.0.8`**，tag 为 **`v1.0.8`**）。
-- 根目录 `package.json`（包名 `biliup`）作为唯一版本源，执行 `npm run version-packages` 时自动同步至：
+- 根目录 `package.json`（包名 `biliup`）作为唯一版本源，执行 `pnpm run version-packages` 时自动同步至：
   - `crates/stream-gears/Cargo.toml`（决定 Python wheel 版本号）
   - `tauri-app/src-tauri/Cargo.toml`、`tauri-app/src-tauri/tauri.conf.json`、`tauri-app/package.json`
   - `Cargo.lock`（`stream-gears` 与 `tauri-app`）
@@ -44,7 +44,7 @@ flowchart LR
    - `fix: ...` / `perf: ...` / `revert: ...` → 升 **patch** 版本（例如 `1.0.8` → `1.0.9`）
    - `feat!: ...` 或提交正文含 `BREAKING CHANGE:` → 升 **major** 版本
    - `docs:` / `chore:` / `ci:` / `test:` / `style:` / `refactor:` → **不触发发版**
-   - 如需自定义更详细的 Release 说明，仍可在 PR 中运行 `npm run changeset` 手动生成 `.changeset/*.md`（同一提交存在手动 changeset 时优先采用手动文件）。
+   - 如需自定义更详细的 Release 说明，仍可在 PR 中运行 `pnpm run changeset` 手动生成 `.changeset/*.md`（同一提交存在手动 changeset 时优先采用手动文件）。
 2. PR 合并到 `dev-1.0.7` 后：
    - `.github/workflows/release.yml` 自动读取自上次发版 tag 以来新增的 PR 标题/提交并生成变更条目，由机器人创建或更新 `chore(release): version packages` PR。
    - 若尚未合并 `Version Packages` PR，后续继续合并的 `feat:` / `fix:` PR 会自动汇总追加到同一个 `Version Packages` PR 中。
@@ -52,7 +52,7 @@ flowchart LR
    - **直接编辑 PR 描述（推荐）**：在 `Version Packages` PR 正文的 `# Releases` 下直接把 `## biliup@1.2.4` 改为 `## biliup@1.2.301` 并保存（支持带或不带 `v` 前缀，仅限具备仓库写权限的维护者）。
    - **PR 评论一键改版**：直接在 `Version Packages` PR 下评论 `/version 1.2.301`（支持带或不带 `v` 前缀，仅限仓库所有者、组织成员或协作者，即 `OWNER` / `MEMBER` / `COLLABORATOR` 且具备仓库写权限）。
    - **直接编辑 `package.json`**：在 `Version Packages` PR 中修改根 `package.json` 的 `"version"` 字段并提交。
-   - `.github/workflows/sync-release-pr-version.yml` 会自动校验版本号格式（三段式 SemVer、兼容 Windows MSI `major/minor <= 255` 且 `patch <= 65535`、严格高于基准分支版本，且不与历史日志及远端已有 tag 冲突），同步更新 `CHANGELOG.md`、`package-lock.json`、`Cargo.toml`、`Cargo.lock`、`tauri-app/package.json`、`tauri-app/package-lock.json`、`tauri.conf.json`、文档更新日志、WebUI 内置更新日志以及 PR 描述中的 `## biliup@<版本号>` 标题，并将结果自动推回该 PR 分支。
+   - `.github/workflows/sync-release-pr-version.yml` 会自动校验版本号格式（三段式 SemVer、兼容 Windows MSI `major/minor <= 255` 且 `patch <= 65535`、严格高于基准分支版本，且不与历史日志及远端已有 tag 冲突），同步更新 `CHANGELOG.md`、`Cargo.toml`、`Cargo.lock`、`tauri-app/package.json`、`tauri.conf.json`、文档更新日志、WebUI 内置更新日志以及 PR 描述中的 `## biliup@<版本号>` 标题，并将结果自动推回该 PR 分支。
    - > **注意**：保存 PR 描述或发出 `/version` 后，请等待约 20 秒看到 `Sync Release PR Version` 执行成功并收到机器人 ✅ 或 ℹ️ 回复后再点 Merge；改完版本号后请尽快合并该发版 PR，避免合并前再向 `dev-1.0.7` 合并其他 PR 导致 `changesets/action` 重置发版分支。
 4. 需要正式发版时，**合并 `Version Packages` PR** 到 `dev-1.0.7`：
    - `release.yml` 检测到无未消费的 changeset 且远端尚无当前版本号对应的 tag（且非基线版本），即自动打 `vX.Y.Z` tag 并推送。
@@ -89,7 +89,7 @@ flowchart LR
 - **旧 workflow 整合**：已将原重复的 `releases.yml` 与 `pyinstaller-publish.yml` 整合进 `.github/workflows/build-release.yml` 统一编排，并移除了不使用的 `Termux-publish.yml`；`ci.yml` 改造为可复用的纯构建 workflow（并升级至 `actions/setup-node@v4`）；保留 `Build Old Version.yml` 与 `docs-publish.yml`。
 - **PR 阶段跳过打包**：`ci.yml` 已移除 `pull_request` 与分支 `push` 触发、`docker-publish.yml` 已移除 `pull_request` 触发（`docs-publish.yml` 亦仅对修改 `docs/**` 的非 `changeset-release/*` PR 运行），普通业务 PR 与 `Version Packages` PR 均不执行打包；完整全平台打包仅在合并发版 PR 推送 `v*` tag 后由 `build-release.yml` 单次触发（亦可按需手动 `workflow_dispatch` 触发）。
 - **Docker 发布暂未在 tag 启用**：`.github/workflows/docker-publish.yml` 已移除 `tags: v*` 触发器，原因是其中的 `IMAGE_NAME` 仍指向上游组织镜像 `ghcr.io/biliup/caution`；如需从本 fork 发布 Docker 镜像，请先将 `IMAGE_NAME` 改为你自己的仓库路径后再恢复 tag 触发。
-- **前端内置更新日志自动同步**：`npm run version-packages` 执行 `sync-version.mjs` 时，会自动将包含可展示变更的新版 SemVer 内容同步至 `app/changelog.generated.json`（纯依赖更新的版本会跳过写入，存在无法识别的变更正文时会输出告警），并在 `app/page.tsx` 中与历史 `1.0.7.001 ~ 1.0.7.009` 条目合并展示（自动将最新一条标记为 `Latest` 并跳转到 `vX.Y.Z` tag）；仅当 fork 到其他仓库时需按需调整 `REPO_RELEASES_URL`。
+- **前端内置更新日志自动同步**：`pnpm run version-packages` 执行 `sync-version.mjs` 时，会自动将包含可展示变更的新版 SemVer 内容同步至 `app/changelog.generated.json`（纯依赖更新的版本会跳过写入，存在无法识别的变更正文时会输出告警），并在 `app/page.tsx` 中与历史 `1.0.7.001 ~ 1.0.7.009` 条目合并展示（自动将最新一条标记为 `Latest` 并跳转到 `vX.Y.Z` tag）；仅当 fork 到其他仓库时需按需调整 `REPO_RELEASES_URL`。
 
 ---
 
