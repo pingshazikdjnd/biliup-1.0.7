@@ -54,7 +54,7 @@
 - **纯静态导出限制**：`next.config.js` 开启了 `output: 'export'`，页面由 Python `aiohttp` 直接静态托管。禁止引入依赖 Node 运行时的特性（Server Actions、Next.js API Routes、动态服务端渲染等）。
 - **包管理器与构建产物同步/忽略**：
   - 根目录前端与 `tauri-app/` 统一使用 **`pnpm`** 管理依赖（不要混用 `npm` 或生成 `package-lock.json`），两者的 `pnpm-lock.yaml` 保持独立隔离。
-  - `pnpm run build` 会执行 `next build` 并在清空旧 `biliup/web/public` 后同步 `out/`，避免历次构建的废弃 chunk 越攒越多。本地联调 Python WebUI 前，务必先执行 `pnpm run build` 刷新 `biliup/web/public`；需要清理 `.next` / `out` / `biliup/web/public` 缓存产物时运行 `pnpm run clean`。
+  - `pnpm run build` 会执行 `next build`、在清空旧 `biliup/web/public` 后同步 `out/`，并在拷贝完成后自动删除 `.next` 与 `out`，避免历次构建的废弃 chunk 与增量缓存越攒越多。本地联调 Python WebUI 前，务必先执行 `pnpm run build` 刷新 `biliup/web/public`；日常需要清理轻量前端缓存（保留 `biliup/web/public` 与 Rust `target/`）运行 `pnpm run clean:cache`，需要回收 Rust/PyInstaller/Tauri 重型产物（`target/`、`build/`、`dist/` 等，仍保留 `biliup/web/public`）运行 `pnpm run clean:heavy`，需连同 `biliup/web/public` 一并清空时运行 `pnpm run clean`。
   - `.gitignore` 已忽略 `.next`、`out`、`biliup/**/public` 与 `package-lock.json`，**禁止**强制 `git add -f` 提交构建产物；`pnpm-lock.yaml` 受 Git 追踪（`!pnpm-lock.yaml`），改动 `package.json` 后必须同步更新并提交对应目录的 `pnpm-lock.yaml`。
 - **前后端契约对齐**：新增或修改全局/平台配置项时，必须同步核对以下位置字段名、类型与默认值是否一致：
   - 后端：`biliup/config.py`、`biliup/web/__init__.py`、`public/config.yaml`、`public/config.toml`

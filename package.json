@@ -8,10 +8,12 @@
   },
   "scripts": {
     "dev": "next dev",
-    "build": "next build && node -e \"const fs=require('node:fs');fs.rmSync('biliup/web/public',{recursive:true,force:true});fs.cpSync('out','biliup/web/public',{recursive:true})\"",
+    "build": "next build && node -e \"const fs=require('node:fs');if(!fs.existsSync('out'))throw new Error('Missing out/');fs.rmSync('biliup/web/public',{recursive:true,force:true});fs.cpSync('out','biliup/web/public',{recursive:true});for(const p of ['.next','out'])fs.rmSync(p,{recursive:true,force:true})\"",
     "start": "next start",
     "lint": "next lint",
-    "clean": "node -e \"const fs=require('node:fs');for(const p of ['.next','out','biliup/web/public'])fs.rmSync(p,{recursive:true,force:true})\"",
+    "clean": "node -e \"const fs=require('node:fs');for(const p of ['.next','out','tsconfig.tsbuildinfo','biliup/web/public'])fs.rmSync(p,{recursive:true,force:true})\"",
+    "clean:cache": "node -e \"const fs=require('node:fs');for(const p of ['.next','out','tsconfig.tsbuildinfo','tauri-app/dist'])fs.rmSync(p,{recursive:true,force:true})\"",
+    "clean:heavy": "node -e \"const fs=require('node:fs');for(const p of ['target','tauri-app/src-tauri/target','build','dist','desktop-dist','tauri-app/src-tauri/binaries'])fs.rmSync(p,{recursive:true,force:true})\"",
     "changeset": "changeset",
     "version-packages": "changeset version && node .github/scripts/sync-version.mjs"
   },
