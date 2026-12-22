@@ -37,6 +37,11 @@ from sqlalchemy.exc import (
 from urllib.parse import urlparse
 
 import biliup.common.reload
+from biliup.common.notify import (
+    is_notify_enabled_value,
+    parse_smtp_config,
+    send_test_email,
+)
 from biliup.config import (
     config,
     DumpPathError,
@@ -610,6 +615,19 @@ def _validate_configuration_payload(data: dict) -> None:
             data[key] = _validate_non_negative_number(data[key], key)
     if 'filename_prefix' in data:
         _validate_safe_filename_component(data['filename_prefix'], 'filename_prefix', allow_empty=True)
+    if 'notify_smtp_port' in data and data['notify_smtp_port'] not in (None, ''):
+        parsed_smtp, _, port_error = parse_smtp_config(data, strict_port=True)
+        if port_error:
+            raise web.HTTPBadRequest(text=port_error)
+        data['notify_smtp_port'] = parsed_smtp['port']
+    if is_notify_enabled_value(data.get('notify_email_enabled')):
+        _, missing, port_error = parse_smtp_config(data, strict_port=True)
+        if port_error:
+            raise web.HTTPBadRequest(text=port_error)
+        if missing:
+            raise web.HTTPBadRequest(
+                text=f"开启邮件告警时，以下 SMTP 配置不能为空：{'、'.join(missing)}"
+            )
 
 
 def _validate_streamer_payload(data: dict, *, legacy_remark: Optional[str] = None) -> None:
@@ -1503,6 +1521,52 @@ async def users(request):
         except Exception:
             logger.warning('保存配置后对账 YouTube PO Token 托管服务失败', exc_info=True)
     return web.json_response(resp)
+
+
+@routes.post('/v1/notify/test')
+async def notify_test(request):
+    raw_body = await request.read()
+    if not raw_body or not raw_body.strip():
+        payload = {}
+    else:
+        try:
+            payload = json.loads(raw_body.decode('utf-8'))
+        except Exception:
+            raise web.HTTPBadRequest(text="Invalid JSON body")
+        if not isinstance(payload, dict):
+            raise web.HTTPBadRequest(text="Invalid request body")
+
+    try:
+        result = await asyncio.to_thread(send_test_email, payload or None)
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc))
+    except Exception as exc:
+        logger.warning(f"测试邮件发送失败: {exc}")
+        return web.Response(status=502, text=f"测试邮件发送失败: {exc}")
+
+    recipients = result.get('recipients', [])
+    raw_refused = result.get('refused') or {}
+    refused = {}
+    if isinstance(raw_refused, dict):
+        for addr, detail in raw_refused.items():
+            if isinstance(detail, (tuple, list)) and len(detail) == 2:
+                code, msg = detail
+                msg_text = msg.decode('utf-8', errors='replace') if isinstance(msg, (bytes, bytearray)) else str(msg)
+                refused[str(addr)] = [code, msg_text]
+            elif isinstance(detail, (bytes, bytearray)):
+                refused[str(addr)] = detail.decode('utf-8', errors='replace')
+            else:
+                refused[str(addr)] = str(detail)
+    if refused:
+        message = f"测试邮件已发送，但部分收件人被拒收: {', '.join(refused.keys())}"
+    else:
+        message = f"测试邮件已发送至 {', '.join(recipients)}"
+    return web.json_response({
+        "ok": True,
+        "message": message,
+        "recipients": recipients,
+        "refused": refused,
+    })
 
 
 def _validate_upload_request_paths(files: list, cover_path) -> tuple[list[str], Optional[str]]:

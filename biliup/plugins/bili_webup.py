@@ -174,13 +174,11 @@ class BiliWeb(UploadBase):
                 try:
                     aid = ret.get('data', {}).get('aid')
                     if aid:
-                        info = bili.get_video_info(aid)
-                        cid = info['pages'][0]['cid']
-                        title = info['title']
+                        ep_info = bili.get_archive_episode_info(aid, fallback_title=video.title)
                         result = bili.add_to_season(self.section_id, [{
-                            'aid': aid,
-                            'cid': cid,
-                            'title': title,
+                            'aid': ep_info['aid'],
+                            'cid': ep_info['cid'],
+                            'title': ep_info['title'],
                             'charging_pay': 0,
                         }])
                         logger.info(f"已添加到合集(section_id={self.section_id}): {result}")
@@ -940,6 +938,67 @@ class BiliBili:
             raise Exception(r)
         return r['data']
 
+    def get_archive_episode_info(self, aid, fallback_title: str = '', max_attempts: int = 12, interval: float = 5):
+        """
+        通过创作中心稿件列表接口按 aid 轮询获取刚投稿视频的 cid 和标题（支持转码/审核中的稿件）。
+        避免刚投稿后直接调用公开接口 x/web-interface/view 返回 -404。
+        """
+        target_aid = int(aid)
+        for attempt in range(max_attempts):
+            try:
+                arc_list = self.__session.get(
+                    'https://member.bilibili.com/x/web/archives',
+                    params={'pn': 1, 'ps': 20, 'status': 'is_pubing,pubed,not_pubed'},
+                    timeout=10,
+                ).json()
+            except Exception as exc:
+                logger.warning(f"查询创作中心稿件列表异常(attempt={attempt + 1}/{max_attempts}): {exc}")
+                arc_list = {}
+
+            if isinstance(arc_list, dict) and arc_list.get('code') == 0:
+                archives = (arc_list.get('data') or {}).get('arc_audits') or []
+                for entry in archives:
+                    if not isinstance(entry, dict):
+                        continue
+                    archive_info = entry.get('Archive') or {}
+                    entry_aid = archive_info.get('aid')
+                    try:
+                        matched = entry_aid is not None and int(entry_aid) == target_aid
+                    except (TypeError, ValueError):
+                        matched = False
+                    if not matched:
+                        continue
+
+                    cid_list = entry.get('cid_list') or []
+                    videos = entry.get('Videos') or []
+                    cid = None
+                    if cid_list:
+                        cid = cid_list[0]
+                    elif videos and isinstance(videos[0], dict):
+                        cid = videos[0].get('cid')
+
+                    if cid:
+                        return {
+                            'aid': target_aid,
+                            'cid': cid,
+                            'title': archive_info.get('title') or fallback_title,
+                        }
+                    logger.debug(
+                        f"稿件 aid={target_aid} 已出现在创作中心列表但暂未分配 cid，等待重试 ({attempt + 1}/{max_attempts})"
+                    )
+                    break
+
+            if attempt + 1 < max_attempts:
+                time.sleep(interval)
+
+        # 轮询未命中时兜底尝试一次公开视频接口
+        info = self.get_video_info(target_aid)
+        return {
+            'aid': target_aid,
+            'cid': info['pages'][0]['cid'],
+            'title': info.get('title') or fallback_title,
+        }
+
     def get_video_info(self, aid):
         """
         获取视频信息（标题、cid 等），添加到合集前需要获取
@@ -984,7 +1043,11 @@ class BiliBili:
                 'episodes': episodes,
                 'csrf': self.__bili_jct,
             },
-            headers={'Content-Type': 'application/json; charset=UTF-8'},
+            headers={
+                'Content-Type': 'application/json; charset=UTF-8',
+                'Origin': 'https://member.bilibili.com',
+                'Referer': 'https://member.bilibili.com/platform/upload-manager/article',
+            },
             timeout=10
         ).json()
         if r['code'] != 0:

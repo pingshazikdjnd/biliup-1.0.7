@@ -113,17 +113,17 @@ pub struct Studio {
     #[cfg_attr(feature = "cli", clap(skip))]
     pub aid: Option<u64>,
 
-    /// 是否开启精选评论，仅提交接口为app时可用
+    /// 是否开启精选评论
     #[cfg_attr(feature = "cli", clap(long))]
     #[serde(default)]
     pub up_selection_reply: bool,
 
-    /// 是否关闭评论，仅提交接口为app时可用
+    /// 是否关闭评论
     #[cfg_attr(feature = "cli", clap(long))]
     #[serde(default)]
     pub up_close_reply: bool,
 
-    /// 是否关闭弹幕，仅提交接口为app时可用
+    /// 是否关闭弹幕
     #[cfg_attr(feature = "cli", clap(long))]
     #[serde(default)]
     pub up_close_danmu: bool,
@@ -341,6 +341,45 @@ impl BiliBili {
         }
     }
 
+    /// 通过 Web 接口投稿（与上游一致，使用 /x/vu/web/add/v3）
+    pub async fn submit_by_web(
+        &self,
+        studio: &Studio,
+        proxy: Option<&str>,
+    ) -> Result<ResponseData> {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let csrf = self.get_csrf()?;
+
+        let url_str = "https://member.bilibili.com/x/vu/web/add/v3";
+        let params = [("t", ts.to_string()), ("csrf", csrf.to_string())];
+        let url = reqwest::Url::parse_with_params(url_str, &params).unwrap();
+
+        let jar = self.web_cookie_jar(&url)?;
+
+        let ret: ResponseData = reqwest::Client::proxy_builder(proxy)
+            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36")
+            .cookie_provider(std::sync::Arc::new(jar))
+            .timeout(Duration::new(60, 0))
+            .build()?
+            .post(url)
+            .json(studio)
+            .send()
+            .await?
+            .json()
+            .await?;
+        info!("{:?}", ret);
+
+        if ret.code == 0 {
+            info!("Web 接口投稿成功");
+            Ok(ret)
+        } else {
+            Err(Kind::Custom(format!("{:?}", ret)))
+        }
+    }
+
     #[deprecated(note = "no longer working, fallback to `edit_by_app`")]
     pub async fn edit(&self, studio: &Studio, proxy: Option<&str>) -> Result<serde_json::Value> {
         warn!("客户端接口已失效, 将使用app接口");
@@ -358,6 +397,7 @@ impl BiliBili {
                 "https://member.bilibili.com/x/vu/web/edit?t={ts}&csrf={}",
                 self.get_csrf()?
             ))
+            .timeout(Duration::new(60, 0))
             .json(studio)
             .send()
             .await?
@@ -547,29 +587,32 @@ impl BiliBili {
         }
     }
 
+    /// Web 投稿与管理请求用的 cookie jar。`Jar::add_cookie_str` 按单条 `Set-Cookie` 解析，
+    /// 把 `a=1; b=2` 整串传进去只会存下第一个 cookie（其余被当成属性丢掉），
+    /// 所以逐个加入。
+    fn web_cookie_jar(&self, url: &reqwest::Url) -> Result<reqwest::cookie::Jar> {
+        let jar = reqwest::cookie::Jar::default();
+        let cookies = self
+            .login_info
+            .cookie_info
+            .get("cookies")
+            .and_then(|c: &Value| c.as_array())
+            .ok_or("get cookie error")?;
+        for cookie in cookies {
+            if let (Some(name), Some(value)) = (cookie["name"].as_str(), cookie["value"].as_str()) {
+                jar.add_cookie_str(&format!("{name}={value}"), url);
+            }
+        }
+        Ok(jar)
+    }
+
     /// 稿件管理
     async fn archives(&self, status: &str, page_num: u32) -> Result<Value> {
         let url_str = "https://member.bilibili.com/x/web/archives";
         let params = [("status", status), ("pn", &page_num.to_string())];
         let url = reqwest::Url::parse_with_params(url_str, &params).unwrap();
 
-        let cookie = self
-            .login_info
-            .cookie_info
-            .get("cookies")
-            .and_then(|c: &Value| c.as_array())
-            .ok_or("archives cookie error")?
-            .iter()
-            .filter_map(|c| match (c["name"].as_str(), c["value"].as_str()) {
-                (Some(name), Some(value)) => Some((name, value)),
-                _ => None,
-            })
-            .map(|c| format!("{}={}", c.0, c.1))
-            .collect::<Vec<_>>()
-            .join("; ");
-
-        let jar = reqwest::cookie::Jar::default();
-        jar.add_cookie_str(&cookie, &url);
+        let jar = self.web_cookie_jar(&url)?;
 
         let res: ResponseData = reqwest::Client::builder()
             .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/63.0.3239.108")
@@ -690,7 +733,10 @@ fn calc_recent_archives_to_page(
 
 #[cfg(test)]
 mod tests {
-    use super::calc_recent_archives_to_page;
+    use super::{BiliBili, calc_recent_archives_to_page};
+    use crate::uploader::credential::LoginInfo;
+    use reqwest::cookie::CookieStore;
+    use serde_json::json;
 
     #[test]
     fn test_recent_archives_pagination_guards() {
@@ -704,5 +750,37 @@ mod tests {
         assert_eq!(calc_recent_archives_to_page(50, 20, 1, None), 3);
         assert_eq!(calc_recent_archives_to_page(50, 20, 2, None), 3);
         assert_eq!(calc_recent_archives_to_page(50, 20, 3, Some(10)), 3);
+    }
+
+    #[test]
+    fn web_submit_cookie_jar_carries_every_login_cookie() {
+        let login_info: LoginInfo = serde_json::from_value(json!({
+            "cookie_info": {
+                "cookies": [
+                    {"name": "SESSDATA", "value": "sess_val"},
+                    {"name": "bili_jct", "value": "jct_val"},
+                    {"name": "DedeUserID", "value": "123456"}
+                ]
+            },
+            "sso": [],
+            "token_info": {
+                "access_token": "",
+                "expires_in": 0,
+                "mid": 123456,
+                "refresh_token": ""
+            }
+        }))
+        .unwrap();
+        let bili = BiliBili {
+            client: reqwest::Client::new(),
+            login_info,
+        };
+        let url = reqwest::Url::parse("https://member.bilibili.com/x/vu/web/add/v3?csrf=jct_val").unwrap();
+        let jar = bili.web_cookie_jar(&url).unwrap();
+        let header = jar.cookies(&url).expect("cookie header should be present");
+        let header_str = header.to_str().unwrap();
+        assert!(header_str.contains("SESSDATA=sess_val"), "{header_str}");
+        assert!(header_str.contains("bili_jct=jct_val"), "{header_str}");
+        assert!(header_str.contains("DedeUserID=123456"), "{header_str}");
     }
 }
