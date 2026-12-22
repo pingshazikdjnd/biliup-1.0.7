@@ -63,7 +63,7 @@ async fn main() -> Result<()> {
                 video_path,
                 line,
                 limit,
-                submit.unwrap_or(SubmitOption::App),
+                submit.unwrap_or(SubmitOption::Web),
                 cli.proxy.as_deref(),
             )
             .await?
@@ -96,7 +96,7 @@ async fn main() -> Result<()> {
                 video_path,
                 line,
                 limit,
-                submit.unwrap_or(SubmitOption::App),
+                submit.unwrap_or(SubmitOption::Web),
                 cli.proxy.as_deref(),
             )
             .await?

@@ -425,6 +425,102 @@ class TestPR2WebAuth(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(f.read(), new_payload)
         self.assertEqual([n for n in os.listdir('data') if n.endswith('.tmp')], [])
 
+    async def test_configuration_smtp_validation(self):
+        client = await self._make_client(password=None)
+
+        # 开启邮件告警但缺少 notify_smtp_host -> 400
+        resp_missing = await client.put('/v1/configuration', json={
+            'notify_email_enabled': True,
+            'notify_smtp_user': 'sender@qq.com',
+            'notify_smtp_pass': 'auth_code',
+            'notify_email_to': 'to@qq.com',
+        })
+        self.assertEqual(resp_missing.status, 400)
+        missing_text = await resp_missing.text()
+        self.assertIn('notify_smtp_host', missing_text)
+
+        # 非法端口 -> 400
+        resp_bad_port = await client.put('/v1/configuration', json={
+            'notify_email_enabled': False,
+            'notify_smtp_port': 70000,
+        })
+        self.assertEqual(resp_bad_port.status, 400)
+
+        # 关闭开关时允许只填部分字段
+        web_mod._validate_configuration_payload({
+            'notify_email_enabled': False,
+            'notify_smtp_user': 'sender@qq.com',
+        })
+
+        # 开启开关且字段完整、端口合法 -> 校验通过并标准化端口为 int
+        valid_payload = {
+            'notify_email_enabled': True,
+            'notify_smtp_host': 'smtp.qq.com',
+            'notify_smtp_port': '465',
+            'notify_smtp_user': 'sender@qq.com',
+            'notify_smtp_pass': 'auth_code',
+            'notify_email_to': 'to@qq.com',
+        }
+        web_mod._validate_configuration_payload(valid_payload)
+        self.assertEqual(valid_payload['notify_smtp_port'], 465)
+
+    async def test_notify_test_endpoint_auth_validation_and_send(self):
+        # 1. 开启密码保护时 /v1/notify/test 必须鉴权
+        auth_client = await self._make_client(password='secret123')
+        r_unauth = await auth_client.post('/v1/notify/test', json={})
+        self.assertEqual(r_unauth.status, 401)
+
+        headers = {'Authorization': _basic_auth('secret123')}
+
+        # 2. 缺少 notify_smtp_host -> 400
+        r_missing = await auth_client.post('/v1/notify/test', headers=headers, json={
+            'notify_smtp_user': 'sender@qq.com',
+            'notify_smtp_pass': 'auth_code',
+            'notify_email_to': 'to@qq.com',
+        })
+        self.assertEqual(r_missing.status, 400)
+        self.assertIn('notify_smtp_host', await r_missing.text())
+
+        # 3. 即使全局 notify_email_enabled=False，也能使用请求体中的表单配置发送测试邮件且不受冷却限制
+        config['notify_email_enabled'] = False
+        mock_ssl_inst = MagicMock()
+        mock_ssl_inst.sendmail.return_value = {}
+        payload = {
+            'notify_smtp_host': ' smtp.qq.com ',
+            'notify_smtp_port': 465,
+            'notify_smtp_user': ' sender@qq.com ',
+            'notify_smtp_pass': 'auth_code',
+            'notify_email_to': 'a@qq.com, b@qq.com',
+        }
+        with patch('smtplib.SMTP_SSL', return_value=mock_ssl_inst) as mock_ssl_cls:
+            r_ok1 = await auth_client.post('/v1/notify/test', headers=headers, json=payload)
+            self.assertEqual(r_ok1.status, 200)
+            body1 = await r_ok1.json()
+            self.assertTrue(body1['ok'])
+            self.assertEqual(body1['recipients'], ['a@qq.com', 'b@qq.com'])
+
+            # 连续再次发送不被冷却拦截
+            r_ok2 = await auth_client.post('/v1/notify/test', headers=headers, json=payload)
+            self.assertEqual(r_ok2.status, 200)
+            self.assertEqual(mock_ssl_cls.call_count, 2)
+
+            # 部分收件人被拒收（sendmail 返回 bytes 详情）也能正常 JSON 序列化
+            mock_ssl_inst.sendmail.return_value = {'b@qq.com': (450, b'Mailbox busy')}
+            r_partial = await auth_client.post('/v1/notify/test', headers=headers, json=payload)
+            self.assertEqual(r_partial.status, 200)
+            partial_body = await r_partial.json()
+            self.assertTrue(partial_body['ok'])
+            self.assertEqual(partial_body['refused'], {'b@qq.com': [450, 'Mailbox busy']})
+            self.assertIn('b@qq.com', partial_body['message'])
+
+        # 4. SMTP 异常 -> 502 并返回可读错误信息
+        with patch('smtplib.SMTP_SSL', side_effect=OSError('Connection refused')):
+            r_fail = await auth_client.post('/v1/notify/test', headers=headers, json=payload)
+            self.assertEqual(r_fail.status, 502)
+            fail_text = await r_fail.text()
+            self.assertIn('Connection refused', fail_text)
+            self.assertNotIn('auth_code', fail_text)
+
 
 if __name__ == '__main__':
     unittest.main()

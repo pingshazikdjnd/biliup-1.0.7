@@ -190,22 +190,23 @@ pub async fn upload(studio_pre: StudioPre, submit: Option<&str>, proxy: Option<&
         studio.cover = url;
     }
 
-    let submit = match submit {
+    let submit = match submit.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => match SubmitOption::from_str(raw) {
             Ok(opt) => opt,
             Err(_) => {
                 tracing::warn!(
-                    "stream-gears uploader does not support submit_api={raw:?}; falling back to app"
+                    "stream-gears uploader does not support submit_api={raw:?}; falling back to web"
                 );
-                SubmitOption::App
+                SubmitOption::Web
             }
         },
-        _ => SubmitOption::App,
+        None => SubmitOption::Web,
     };
 
     let submit_result = match submit {
+        SubmitOption::App => bilibili.submit_by_app(&studio, proxy).await?,
         SubmitOption::BCutAndroid => bilibili.submit_by_bcut_android(&studio, proxy).await?,
-        _ => bilibili.submit_by_app(&studio, proxy).await?,
+        SubmitOption::Web => bilibili.submit_by_web(&studio, proxy).await?,
     };
     Ok(submit_result)
 }

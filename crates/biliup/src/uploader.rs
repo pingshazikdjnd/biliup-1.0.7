@@ -53,7 +53,7 @@ fn default_limit() -> usize {
 }
 
 fn default_submit() -> SubmitOption {
-    SubmitOption::App
+    SubmitOption::Web
 }
 
 pub fn load_config(config: &Path) -> error::Result<Config> {

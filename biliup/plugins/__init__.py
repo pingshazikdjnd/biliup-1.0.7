@@ -64,6 +64,7 @@ def generate_fake_buvid3():
 
 class SubmitOption:
     App = "app"
+    Web = "web"
     BCutAndroid = "b-cut-android"
 
 class Wbi:

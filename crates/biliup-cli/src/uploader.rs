@@ -86,8 +86,9 @@ pub async fn upload_by_command(
     studio.videos = upload(&video_path, &bili, line, limit).await?;
 
     match submit {
+        SubmitOption::App => bili.submit_by_app(&studio, proxy).await?,
         SubmitOption::BCutAndroid => bili.submit_by_bcut_android(&studio, proxy).await?,
-        _ => bili.submit_by_app(&studio, proxy).await?,
+        SubmitOption::Web => bili.submit_by_web(&studio, proxy).await?,
     };
 
     Ok(())
@@ -126,8 +127,9 @@ pub async fn upload_by_config(
         // 命令行参数优先，如果没有提供则使用配置文件中的设置
         let submit_option = submit_override.clone().unwrap_or(config.submit.clone());
         match submit_option {
+            SubmitOption::App => bilibili.submit_by_app(&studio, proxy).await?,
             SubmitOption::BCutAndroid => bilibili.submit_by_bcut_android(&studio, proxy).await?,
-            _ => bilibili.submit_by_app(&studio, proxy).await?,
+            SubmitOption::Web => bilibili.submit_by_web(&studio, proxy).await?,
         };
     }
     Ok(())

@@ -1,12 +1,104 @@
 'use client'
-import React, { useEffect } from 'react'
+import React, { useState } from 'react'
 import styles from '../../styles/dashboard.module.scss'
-import { Form, Select, Space, useFormState } from '@douyinfe/semi-ui'
-import { IconUpload, IconDownload } from '@douyinfe/semi-icons'
+import {
+  Button,
+  Form,
+  Notification,
+  Select,
+  Space,
+  Toast,
+  Typography,
+  useFormApi,
+  useFormState,
+} from '@douyinfe/semi-ui'
+import { IconUpload, IconDownload, IconMail } from '@douyinfe/semi-icons'
+import { sendRequest } from '../../lib/api-streamer'
+
+const SMTP_REQUIRED_FIELDS = [
+  'notify_smtp_host',
+  'notify_smtp_user',
+  'notify_smtp_pass',
+  'notify_email_to',
+] as const
+
+const hasValidRecipients = (value: unknown): boolean => {
+  if (typeof value !== 'string') return false
+  return value
+    .split(/[,;]/)
+    .map(item => item.trim())
+    .some(Boolean)
+}
 
 const Global: React.FC = () => {
   const formState = useFormState()
+  const formApi = useFormApi()
+  const [testingEmail, setTestingEmail] = useState(false)
   const isSyncDownloader = formState.values?.downloader === 'sync-downloader'
+
+  const validateSmtpRequired = (label: string, isRecipientList = false) => (val: unknown) => {
+    if (!formApi.getValue('notify_email_enabled')) {
+      return ''
+    }
+    if (isRecipientList) {
+      return hasValidRecipients(val) ? '' : `开启邮件告警时必须填写${label}`
+    }
+    if (typeof val !== 'string' || !val.trim()) {
+      return `开启邮件告警时必须填写${label}`
+    }
+    return ''
+  }
+
+  const handleTestEmail = async () => {
+    const values = formApi.getValues() || {}
+    const payload = {
+      notify_smtp_host: values.notify_smtp_host,
+      notify_smtp_port: values.notify_smtp_port,
+      notify_smtp_user: values.notify_smtp_user,
+      notify_smtp_pass: values.notify_smtp_pass,
+      notify_email_to: values.notify_email_to,
+    }
+    SMTP_REQUIRED_FIELDS.forEach(field => formApi.setError(field, ''))
+    const missing: string[] = []
+    if (typeof payload.notify_smtp_host !== 'string' || !payload.notify_smtp_host.trim()) {
+      formApi.setError('notify_smtp_host', '请填写 SMTP 服务器地址（例如 smtp.qq.com）')
+      missing.push('SMTP 服务器地址')
+    }
+    if (typeof payload.notify_smtp_user !== 'string' || !payload.notify_smtp_user.trim()) {
+      formApi.setError('notify_smtp_user', '请填写 SMTP 用户名/发件人邮箱')
+      missing.push('发件人邮箱')
+    }
+    if (typeof payload.notify_smtp_pass !== 'string' || !payload.notify_smtp_pass.trim()) {
+      formApi.setError('notify_smtp_pass', '请填写 SMTP 密码/授权码')
+      missing.push('SMTP 授权码')
+    }
+    if (!hasValidRecipients(payload.notify_email_to)) {
+      formApi.setError('notify_email_to', '请填写收件人邮箱')
+      missing.push('收件人邮箱')
+    }
+    if (missing.length > 0) {
+      Toast.warning(`请先填写完整配置：${missing.join('、')}`)
+      return
+    }
+
+    setTestingEmail(true)
+    try {
+      const res = await sendRequest('/v1/notify/test', { arg: payload })
+      Toast.success(res?.message || '测试邮件发送成功，请检查收件箱')
+    } catch (e: any) {
+      Notification.error({
+        title: '测试邮件发送失败',
+        content: (
+          <Typography style={{ maxWidth: 450 }}>
+            {e?.message || String(e)}
+          </Typography>
+        ),
+        style: { width: 'min-content' },
+      })
+    } finally {
+      setTestingEmail(false)
+    }
+  }
 
   return (
     <>
@@ -389,7 +481,7 @@ const Global: React.FC = () => {
         <Form.Select
           field="submit_api"
           label="提交接口（submit_api）"
-          extraText="B站投稿提交接口，默认为自动选择。注意：biliup-rs 仅支持 app / b-cut-android；bili_web 仅支持 web；sync-downloader（边录边传）支持 web / client。"
+          extraText="B站投稿提交接口，默认走 web（网页端）。biliup-rs 支持 web（默认）/ app / b-cut-android；bili_web 仅支持 web；sync-downloader（边录边传）支持 web / client。"
           style={{ width: '100%' }}
           fieldStyle={{
             alignSelf: 'stretch',
@@ -397,9 +489,9 @@ const Global: React.FC = () => {
           }}
           showClear={true}
         >
+          <Form.Select.Option value="web">网页（web，推荐/默认）</Form.Select.Option>
           <Form.Select.Option value="app">安卓APP（app）</Form.Select.Option>
           <Form.Select.Option value="b-cut-android">BCut安卓APP（b-cut-android）</Form.Select.Option>
-          <Form.Select.Option value="web">网页（web，bili_web / 边录边传生效）</Form.Select.Option>
           {isSyncDownloader && (
             <Form.Select.Option value="client">客户端（client，仅边录边传）</Form.Select.Option>
           )}
@@ -482,10 +574,15 @@ const Global: React.FC = () => {
           field="notify_email_enabled"
           extraText={
             <div style={{ fontSize: '14px' }}>
-              在不可自愈上传失败、达到重试上限或触发磁盘硬水位时异步发送邮件告警。
+              在不可自愈上传失败、达到重试上限或触发磁盘硬水位时异步发送邮件告警。开启后需完整填写下方 SMTP 服务器、发件人、授权码与收件人（灰色占位符不是默认值）。
             </div>
           }
           label="启用邮件告警通知（notify_email_enabled）"
+          onChange={checked => {
+            if (!checked) {
+              SMTP_REQUIRED_FIELDS.forEach(field => formApi.setError(field, ''))
+            }
+          }}
           fieldStyle={{
             alignSelf: 'stretch',
             padding: 0,
@@ -494,7 +591,13 @@ const Global: React.FC = () => {
         <Form.Input
           field="notify_smtp_host"
           label="SMTP 服务器地址（notify_smtp_host）"
-          placeholder="smtp.qq.com"
+          placeholder="必填，例如：smtp.qq.com"
+          extraText={
+            <div style={{ fontSize: '14px' }}>
+              请手动输入（占位提示不会自动作为默认值）。例如 QQ 邮箱填 smtp.qq.com，163 邮箱填 smtp.163.com。
+            </div>
+          }
+          validate={validateSmtpRequired('SMTP 服务器地址（例如 smtp.qq.com）')}
           style={{ width: '100%' }}
           fieldStyle={{
             alignSelf: 'stretch',
@@ -505,12 +608,12 @@ const Global: React.FC = () => {
         <Form.InputNumber
           field="notify_smtp_port"
           label="SMTP 端口（notify_smtp_port）"
-          placeholder="465"
+          placeholder="留空默认 465"
           min={1}
           max={65535}
           extraText={
             <div style={{ fontSize: '14px' }}>
-              QQ 邮箱 SSL 请使用 465 端口；STARTTLS 请使用 587 端口。默认 465。
+              QQ 邮箱 SSL 请使用 465 端口；STARTTLS 请使用 587 端口。留空默认 465。
             </div>
           }
           style={{ width: '100%' }}
@@ -523,7 +626,8 @@ const Global: React.FC = () => {
         <Form.Input
           field="notify_smtp_user"
           label="SMTP 用户名/发件人邮箱（notify_smtp_user）"
-          placeholder="example@qq.com"
+          placeholder="必填，例如：example@qq.com"
+          validate={validateSmtpRequired('SMTP 用户名/发件人邮箱')}
           style={{ width: '100%' }}
           fieldStyle={{
             alignSelf: 'stretch',
@@ -535,7 +639,8 @@ const Global: React.FC = () => {
           field="notify_smtp_pass"
           mode="password"
           label="SMTP 密码/授权码（notify_smtp_pass）"
-          placeholder="请输入 SMTP 授权码"
+          placeholder="必填，请输入邮箱 SMTP 授权码（非登录密码）"
+          validate={validateSmtpRequired('SMTP 密码/授权码')}
           style={{ width: '100%' }}
           fieldStyle={{
             alignSelf: 'stretch',
@@ -546,7 +651,8 @@ const Global: React.FC = () => {
         <Form.Input
           field="notify_email_to"
           label="收件人邮箱（notify_email_to）"
-          placeholder="recipient@example.com"
+          placeholder="必填，多个收件人用逗号分隔，例如：a@qq.com, b@qq.com"
+          validate={validateSmtpRequired('收件人邮箱', true)}
           style={{ width: '100%' }}
           fieldStyle={{
             alignSelf: 'stretch',
@@ -554,6 +660,28 @@ const Global: React.FC = () => {
           }}
           showClear={true}
         />
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 12,
+            flexWrap: 'wrap',
+            alignSelf: 'stretch',
+            marginTop: 4,
+          }}
+        >
+          <Button
+            type="secondary"
+            icon={<IconMail />}
+            loading={testingEmail}
+            onClick={handleTestEmail}
+          >
+            发送测试邮件
+          </Button>
+          <Typography.Text type="tertiary" style={{ fontSize: 13 }}>
+            直接使用上方当前表单中的 SMTP 配置发信验证（无需先保存，不受冷却限制）。
+          </Typography.Text>
+        </div>
       </div>
     </>
   )

@@ -484,6 +484,53 @@ class TestPR6UploadContracts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen_uploads, [[file_ok]])
         self.assertEqual(app_mod.context['upload_filename'], ['race'])
 
+    def test_bili_web_add_to_season_polls_creator_archives_for_cid(self):
+        bili = webup_mod.BiliBili(webup_mod.Data(title='fallback_title'))
+        calls = []
+        responses = [
+            # 第 1 次：刚投稿，稿件尚未分配 cid
+            {
+                'code': 0,
+                'data': {
+                    'arc_audits': [
+                        {
+                            'Archive': {'aid': 117830481676975, 'title': '新投稿标题'},
+                            'cid_list': [],
+                            'Videos': [],
+                        }
+                    ]
+                },
+            },
+            # 第 2 次：创作中心已返回 cid_list
+            {
+                'code': 0,
+                'data': {
+                    'arc_audits': [
+                        {
+                            'Archive': {'aid': 117830481676975, 'title': '新投稿标题'},
+                            'cid_list': [987654321],
+                            'Videos': [],
+                        }
+                    ]
+                },
+            },
+        ]
+
+        def _fake_get(url, params=None, timeout=None):
+            calls.append((url, params))
+            payload = responses.pop(0)
+            return types.SimpleNamespace(json=lambda: payload)
+
+        with patch.object(bili._BiliBili__session, 'get', side_effect=_fake_get), \
+             patch.object(bili, 'get_video_info', side_effect=AssertionError('should not call public view api')), \
+             patch.object(webup_mod.time, 'sleep') as mock_sleep:
+            ep = bili.get_archive_episode_info(117830481676975, fallback_title='fallback_title', max_attempts=3, interval=1)
+
+        self.assertEqual(ep, {'aid': 117830481676975, 'cid': 987654321, 'title': '新投稿标题'})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], 'https://member.bilibili.com/x/web/archives')
+        mock_sleep.assert_called_once_with(1)
+
 
 if __name__ == '__main__':
     unittest.main()
