@@ -397,6 +397,7 @@ impl BiliBili {
                 "https://member.bilibili.com/x/vu/web/edit?t={ts}&csrf={}",
                 self.get_csrf()?
             ))
+            .timeout(Duration::new(60, 0))
             .json(studio)
             .send()
             .await?
