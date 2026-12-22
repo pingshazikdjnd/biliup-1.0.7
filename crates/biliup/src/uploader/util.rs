@@ -7,8 +7,11 @@ use serde::{Deserialize, Serialize};
 #[cfg_attr(feature = "cli", derive(ValueEnum))]
 pub enum SubmitOption {
     // Client,
+    #[serde(alias = "app")]
     App,
+    #[serde(alias = "web")]
     Web,
+    #[serde(alias = "b-cut-android", alias = "bcut_android", alias = "bcutandroid")]
     BCutAndroid,
 }
 
@@ -54,5 +57,25 @@ mod tests {
             SubmitOption::BCutAndroid
         ));
         assert!(SubmitOption::from_str("unknown").is_err());
+    }
+
+    #[test]
+    fn deserialize_submit_options_case_variants() {
+        assert!(matches!(
+            serde_yaml::from_str::<SubmitOption>("web").unwrap(),
+            SubmitOption::Web
+        ));
+        assert!(matches!(
+            serde_yaml::from_str::<SubmitOption>("Web").unwrap(),
+            SubmitOption::Web
+        ));
+        assert!(matches!(
+            serde_yaml::from_str::<SubmitOption>("app").unwrap(),
+            SubmitOption::App
+        ));
+        assert!(matches!(
+            serde_yaml::from_str::<SubmitOption>("b-cut-android").unwrap(),
+            SubmitOption::BCutAndroid
+        ));
     }
 }

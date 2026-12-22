@@ -113,17 +113,17 @@ pub struct Studio {
     #[cfg_attr(feature = "cli", clap(skip))]
     pub aid: Option<u64>,
 
-    /// 是否开启精选评论，仅提交接口为app时可用
+    /// 是否开启精选评论
     #[cfg_attr(feature = "cli", clap(long))]
     #[serde(default)]
     pub up_selection_reply: bool,
 
-    /// 是否关闭评论，仅提交接口为app时可用
+    /// 是否关闭评论
     #[cfg_attr(feature = "cli", clap(long))]
     #[serde(default)]
     pub up_close_reply: bool,
 
-    /// 是否关闭弹幕，仅提交接口为app时可用
+    /// 是否关闭弹幕
     #[cfg_attr(feature = "cli", clap(long))]
     #[serde(default)]
     pub up_close_danmu: bool,

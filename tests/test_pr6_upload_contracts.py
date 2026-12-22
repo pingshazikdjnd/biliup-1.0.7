@@ -485,8 +485,8 @@ class TestPR6UploadContracts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app_mod.context['upload_filename'], ['race'])
 
     def test_bili_web_add_to_season_polls_creator_archives_for_cid(self):
-        bili = webup_mod.BiliBili(webup_mod.Data(title='fallback_title'))
-        calls = []
+        get_calls = []
+        post_calls = []
         responses = [
             # 第 1 次：刚投稿，稿件尚未分配 cid
             {
@@ -517,19 +517,56 @@ class TestPR6UploadContracts(unittest.IsolatedAsyncioTestCase):
         ]
 
         def _fake_get(url, params=None, timeout=None):
-            calls.append((url, params))
+            get_calls.append((url, params))
             payload = responses.pop(0)
             return types.SimpleNamespace(json=lambda: payload)
 
-        with patch.object(bili._BiliBili__session, 'get', side_effect=_fake_get), \
-             patch.object(bili, 'get_video_info', side_effect=AssertionError('should not call public view api')), \
-             patch.object(webup_mod.time, 'sleep') as mock_sleep:
-            ep = bili.get_archive_episode_info(117830481676975, fallback_title='fallback_title', max_attempts=3, interval=1)
+        def _fake_post(url, json=None, headers=None, timeout=None):
+            post_calls.append((url, json, headers))
+            return types.SimpleNamespace(json=lambda: {'code': 0, 'message': 'OK'})
 
-        self.assertEqual(ep, {'aid': 117830481676975, 'cid': 987654321, 'title': '新投稿标题'})
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0][0], 'https://member.bilibili.com/x/web/archives')
-        mock_sleep.assert_called_once_with(1)
+        def _fake_login(self, persistence_path, user_cookie):
+            self._BiliBili__bili_jct = 'test_csrf_token'
+            self._BiliBili__session.get = _fake_get
+            self._BiliBili__session.post = _fake_post
+
+        up = webup_mod.BiliWeb(
+            'streamer_a',
+            self._base_data(),
+            section_id=9649940,
+            user_cookie='data/test.json',
+        )
+        file_item = UploadBase.FileInfo(video='demo.flv', danmaku=None)
+
+        with patch.object(webup_mod.BiliBili, 'login', _fake_login), \
+             patch.object(webup_mod.BiliBili, 'upload_file', return_value={'title': 'p1', 'filename': 'f1', 'desc': ''}), \
+             patch.object(webup_mod.BiliBili, 'submit', return_value={'code': 0, 'data': {'aid': 117830481676975}}), \
+             patch.object(webup_mod.BiliBili, 'get_video_info', side_effect=AssertionError('should not call public view api')), \
+             patch.object(webup_mod.time, 'sleep') as mock_sleep:
+            res = up.upload([file_item])
+
+        self.assertEqual(res, [file_item])
+        self.assertEqual(len(get_calls), 2)
+        self.assertEqual(get_calls[0][0], 'https://member.bilibili.com/x/web/archives')
+        mock_sleep.assert_called_once_with(5)
+        self.assertEqual(len(post_calls), 1)
+        post_url, post_json, post_headers = post_calls[0]
+        self.assertIn('/x2/creative/web/season/section/episodes/add?csrf=test_csrf_token', post_url)
+        self.assertEqual(post_json, {
+            'sectionId': 9649940,
+            'episodes': [{
+                'aid': 117830481676975,
+                'cid': 987654321,
+                'title': '新投稿标题',
+                'charging_pay': 0,
+            }],
+            'csrf': 'test_csrf_token',
+        })
+        self.assertEqual(post_headers.get('Origin'), 'https://member.bilibili.com')
+        self.assertEqual(
+            post_headers.get('Referer'),
+            'https://member.bilibili.com/platform/upload-manager/article',
+        )
 
 
 if __name__ == '__main__':
