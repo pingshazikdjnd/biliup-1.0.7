@@ -19,6 +19,12 @@ top = false
 - 🔧已修复的问题
 - ⚠️需要手动操作的更新信息
 
+## 1.4.0
+
+### Minor Changes
+
+- feat(upload,notify): port upstream web submit, fix bili_web season polling, and add SMTP test/validation (#56)
+
 ## 1.3.102
 
 ### Patch Changes
