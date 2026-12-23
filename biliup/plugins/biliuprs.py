@@ -1,7 +1,9 @@
+import json
 import multiprocessing as mp
 import threading
 import time
 
+import requests.utils
 import stream_gears
 
 from typing import List, Optional, Union
@@ -10,14 +12,36 @@ from ..engine import Plugin
 from ..engine.upload import UploadBase, logger
 
 
+_UPLOAD_LINE_ATTRS = {
+    'bda': 'Bda',
+    'bda2': 'Bda2',
+    'qn': 'Qn',
+    'tx': 'Tx',
+    'txa': 'Txa',
+    'bldsa': 'Bldsa',
+    'alia': 'Alia',
+    'cnbldsa': 'Cnbldsa',
+    'andsa': 'Andsa',
+    'atdsa': 'Atdsa',
+    'cnbd': 'Cnbd',
+    'anbd': 'Anbd',
+    'atbd': 'Atbd',
+    'cntx': 'Cntx',
+    'antx': 'Antx',
+    'attx': 'Attx',
+    'estx': 'Estx',
+    'akbd': 'Akbd',
+}
+
+
 @Plugin.upload(platform="biliup-rs")
 class BiliWeb(UploadBase):
     def __init__(
             self, principal, data, submit_api: Optional[Union[SubmitOption, str]] = None,
             copyright=2, postprocessor=None, dtime=None,
-            dynamic='', lines='AUTO', threads=3, tid=122, tags=None, cover_path=None, description='',
+            dynamic='', lines='AUTO', threads=3, tid=122, tid_v2=None, tags=None, cover_path=None, description='',
             dolby=0, hires=0, no_reprint=0, is_only_self=0, charging_pay=0, credits=None,
-            user_cookie='cookies.json', copyright_source=None, extra_fields = "", section_id=None,
+            user_cookie='cookies.json', copyright_source=None, extra_fields="", section_id=None,
             up_close_reply=0, up_selection_reply=0, up_close_danmu=0
     ):
         super().__init__(principal, data, persistence_path='bili.cookie', postprocessor=postprocessor)
@@ -31,6 +55,7 @@ class BiliWeb(UploadBase):
         self.submit_api = submit_api
         self.threads = threads
         self.tid = tid
+        self.tid_v2 = tid_v2
         self.tags = tags
         if cover_path:
             self.cover_path = cover_path
@@ -74,6 +99,7 @@ class BiliWeb(UploadBase):
         reader_thread = None
         pipe_err = None
         has_pipe_err = False
+        upload_result = None
         try:
             upload_args = {
                 "ex_conn": ex_child_conn,
@@ -101,6 +127,9 @@ class BiliWeb(UploadBase):
                 "extra_fields": self.extra_fields,
                 "dtime": int(time.time() + self.dtime) if self.dtime else None,
             }
+            if self.tid_v2 is not None:
+                upload_args["tid_v2"] = self.tid_v2
+
             upload_process = mp.get_context('spawn').Process(target=stream_gears_upload, daemon=True, kwargs=upload_args)
             upload_process.start()
             is_real_process = isinstance(upload_process, mp.process.BaseProcess)
@@ -113,7 +142,7 @@ class BiliWeb(UploadBase):
                     child_conn_closed = True
 
                 def _drain_pipe():
-                    nonlocal pipe_err, has_pipe_err
+                    nonlocal pipe_err, has_pipe_err, upload_result
                     while True:
                         try:
                             msg = ex_parent_conn.recv()
@@ -121,7 +150,9 @@ class BiliWeb(UploadBase):
                             break
                         except Exception:
                             break
-                        if not has_pipe_err:
+                        if isinstance(msg, dict) and msg.get("ok") is True:
+                            upload_result = msg.get("result")
+                        elif not has_pipe_err:
                             pipe_err = msg
                             has_pipe_err = True
 
@@ -132,22 +163,26 @@ class BiliWeb(UploadBase):
             if reader_thread is not None:
                 reader_thread.join(timeout=5)
 
+            if not is_real_process:
+                try:
+                    while ex_parent_conn.poll():
+                        msg = ex_parent_conn.recv()
+                        if isinstance(msg, dict) and msg.get("ok") is True:
+                            upload_result = msg.get("result")
+                        elif not has_pipe_err:
+                            pipe_err = msg
+                            has_pipe_err = True
+                except Exception:
+                    pass
+
             if upload_process.exitcode != 0:
                 err = pipe_err if has_pipe_err else None
-                if not is_real_process:
-                    try:
-                        if ex_parent_conn.poll():
-                            err = ex_parent_conn.recv()
-                    except Exception:
-                        pass
                 if err:
                     raise RuntimeError(f"上传子进程异常退出 (exitcode: {upload_process.exitcode}): {err}")
                 else:
                     raise RuntimeError(f"上传子进程异常退出 (exitcode: {upload_process.exitcode})")
             if has_pipe_err:
                 raise RuntimeError(pipe_err)
-            if not is_real_process and ex_parent_conn.poll():
-                raise RuntimeError(ex_parent_conn.recv())
         finally:
             try:
                 ex_parent_conn.close()
@@ -163,111 +198,31 @@ class BiliWeb(UploadBase):
 
         if self.section_id:
             try:
-                from .bili_webup import BiliBili, Data
-                video_data = Data()
-                with BiliBili(video_data) as bili:
-                    # 手动解析 biliup-rs 的 cookie 格式并注入 session
-                    import json
-                    with open(self.user_cookie, encoding='utf-8') as f:
-                        cookie_data = json.load(f)
-                        cookies_dict = {c["name"]: c["value"] for c in cookie_data.get("cookie_info", {}).get("cookies", [])}
-                        import requests
+                aid = upload_result.get("aid") if isinstance(upload_result, dict) else None
+                if not aid:
+                    logger.warning(f"提交成功但未获取到aid，无法添加到合集(section_id={self.section_id}): {upload_result}")
+                else:
+                    from .bili_webup import BiliBili, Data
+                    video_data = Data()
+                    target_title = self.data["format_title"][:80]
+                    with BiliBili(video_data) as bili:
+                        with open(self.user_cookie, encoding='utf-8') as f:
+                            cookie_data = json.load(f)
+                        cookies_dict = {
+                            c["name"]: c["value"]
+                            for c in cookie_data.get("cookie_info", {}).get("cookies", [])
+                        }
                         requests.utils.add_dict_to_cookiejar(bili._BiliBili__session.cookies, cookies_dict)
-                        # 手动给 __bili_jct 赋值，否则 add_to_season 时发送的 csrf 是 None
                         bili._BiliBili__bili_jct = cookies_dict.get("bili_jct")
 
-                    print(f"[Biliup合集插件] 准备将视频加入合集 ID: {self.section_id}")
-                    
-                    target_title = self.data["format_title"][:80]
-                    # 记录此时的时间戳。由于 biliup-rs 刚刚投稿完毕，B站生成的 ctime 绝不可能早于当前时间太久
-                    # 我们减去 120 秒容差以防止本地与服务器时间误差
-                    valid_ctime_threshold = int(time.time()) - 120
-                    
-                    aid = None
-                    cid = None
-                    title = None
-                    
-                    for i in range(12): # 最多等待 1 分钟 (12 * 5s)
-                        time.sleep(5)
-                        print(f"[Biliup合集插件] 第 {i+1} 次尝试获取最近投稿列表...")
-                        arc_list = bili._BiliBili__session.get(
-                            'https://member.bilibili.com/x/web/archives',
-                            params={'pn': 1, 'ps': 5, 'status': 'is_pubing,pubed,not_pubed'},
-                            timeout=10
-                        ).json()
-                        
-                        if arc_list.get('code') == 0:
-                            archives = arc_list.get('data', {}).get('arc_audits', [])
-                            if archives:
-                                matched_entry = None
-                                matched_cid = None
-                                for entry in archives:
-                                    archive_info = entry.get('Archive', {})
-                                    fetched_title = archive_info.get('title')
-                                    fetched_ctime = archive_info.get('ctime', 0)
-
-                                    # 校验名字和创建时间，防止拉取到以前的老视频（同名视频）
-                                    if fetched_title != target_title or fetched_ctime < valid_ctime_threshold:
-                                        continue
-
-                                    # B站新版接口中，刚上传的视频 Videos 可能为空，但 cid_list 会立刻返回
-                                    cid_list = entry.get('cid_list')
-                                    videos = entry.get('Videos')
-
-                                    candidate_cid = None
-                                    if cid_list and len(cid_list) > 0:
-                                        candidate_cid = cid_list[0]
-                                    elif videos and len(videos) > 0:
-                                        candidate_cid = videos[0].get('cid')
-
-                                    if not candidate_cid:
-                                        print("[Biliup合集插件] 目标视频已出现，但暂未拿到 cid 信息，继续等待...")
-                                        continue
-
-                                    matched_cid = candidate_cid
-                                    matched_entry = archive_info
-                                    break
-
-                                if matched_entry and matched_cid:
-                                    aid = matched_entry['aid']
-                                    title = matched_entry['title']
-                                    cid = matched_cid
-                                    print(f"[Biliup合集插件] 查到了目标投稿: {title} (aid: {aid}, cid: {cid})")
-                                    break
-                                else:
-                                    latest_info = archives[0].get('Archive', {})
-                                    print(
-                                        f"[Biliup合集插件] 前 {len(archives)} 条投稿暂未命中目标新稿件"
-                                        f"(最新一条: {latest_info.get('title')}, ctime:{latest_info.get('ctime', 0)}, "
-                                        f"目标: {target_title}, ctime应大于{valid_ctime_threshold})，继续等待..."
-                                    )
-                            else:
-                                print("[Biliup合集插件] 投稿列表为空，继续等待...")
-                        else:
-                            print(f"[Biliup合集插件] 查询投稿列表报错: {arc_list}")
-                            
-                    if aid and cid:
-                        try:
-                            # 加上伪装防拦截头，防止 B 站 WAF 报 csrf 失败
-                            bili._BiliBili__session.headers.update({
-                                'Origin': 'https://member.bilibili.com',
-                                'Referer': 'https://member.bilibili.com/platform/upload-manager/article'
-                            })
-                            print(f"[Biliup合集插件] 正在提交合集添加请求 (aid: {aid})...")
-                            res = bili.add_to_season(self.section_id, [{
-                                'aid': aid,
-                                'cid': cid,
-                                'title': title,
-                                'charging_pay': 0
-                            }])
-                            print(f"[Biliup合集插件] B站返回合集添加结果: {res}")
-                            logger.info(f"添加到合集成功: {res}")
-                        except Exception as e:
-                            print(f"[Biliup合集插件] 添加到合集异常: {e}")
-                            logger.warning(f"添加到合集失败: {e}")
-                    else:
-                        print("[Biliup合集插件] 未查到刚上传的视频，放弃添加合集")
-                        logger.warning("未找到最近的投稿，无法自动添加到合集")
+                        ep_info = bili.get_archive_episode_info(aid, fallback_title=target_title)
+                        res = bili.add_to_season(self.section_id, [{
+                            'aid': ep_info['aid'],
+                            'cid': ep_info['cid'],
+                            'title': ep_info['title'],
+                            'charging_pay': 0,
+                        }])
+                        logger.info(f"已添加到合集(section_id={self.section_id}, aid={ep_info['aid']}): {res}")
             except Exception as e:
                 logger.error(f"添加到合集失败(section_id={self.section_id}): {e}")
 
@@ -306,22 +261,16 @@ class BiliWeb(UploadBase):
 
 def stream_gears_upload(ex_conn, lines, *args, **kwargs):
     try:
-        if lines == 'bda':
-            kwargs['line'] = stream_gears.UploadLine.Bda
-        elif lines == 'bda2':
-            kwargs['line'] = stream_gears.UploadLine.Bda2
-        elif lines == 'qn':
-            kwargs['line'] = stream_gears.UploadLine.Qn
-        elif lines == 'tx':
-            kwargs['line'] = stream_gears.UploadLine.Tx
-        elif lines == 'txa':
-            kwargs['line'] = stream_gears.UploadLine.Txa
-        elif lines == 'bldsa':
-            kwargs['line'] = stream_gears.UploadLine.Bldsa
-        elif lines == 'alia':
-            kwargs['line'] = stream_gears.UploadLine.Alia
+        attr_name = _UPLOAD_LINE_ATTRS.get(lines)
+        if attr_name and hasattr(stream_gears.UploadLine, attr_name):
+            kwargs['line'] = getattr(stream_gears.UploadLine, attr_name)
 
-        stream_gears.upload(*args, **kwargs)
+        result = stream_gears.upload(*args, **kwargs)
+        if isinstance(result, dict):
+            try:
+                ex_conn.send({"ok": True, "result": result})
+            except Exception:
+                pass
     except Exception as e:
         try:
             err_msg = str(e) or type(e).__name__

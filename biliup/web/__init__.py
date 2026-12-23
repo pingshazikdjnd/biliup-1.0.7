@@ -401,6 +401,7 @@ _UPLOAD_ALLOWED_COVER_EXTENSIONS = frozenset({
 _INVALID_COOKIE_BILI_CODES = frozenset({-101, -111})
 _UPLOAD_STREAMER_INT_FIELDS = (
     'tid',
+    'tid_v2',
     'copyright',
     'dtime',
     'dolby',

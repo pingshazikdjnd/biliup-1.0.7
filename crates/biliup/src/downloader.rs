@@ -1,7 +1,7 @@
 use crate::downloader::httpflv::Connection;
 use flv_parser::header;
 use nom::Err;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use std::collections::HashMap;
 use tracing::{debug, error, info};
 
@@ -19,8 +19,41 @@ mod hls;
 pub mod httpflv;
 pub mod util;
 
-#[tokio::main]
-pub async fn download(
+fn is_hls_url(url: &str) -> bool {
+    if let Ok(parsed) = reqwest::Url::parse(url) {
+        return parsed.path().to_ascii_lowercase().ends_with(".m3u8");
+    }
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    without_query.to_ascii_lowercase().ends_with(".m3u8")
+}
+
+fn is_hls_content_type(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let essence = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        essence.as_str(),
+        "application/vnd.apple.mpegurl"
+            | "application/x-mpegurl"
+            | "audio/mpegurl"
+            | "audio/x-mpegurl"
+            | "vnd.apple.mpegurl"
+    ) || essence.ends_with("/mpegurl")
+        || essence.ends_with(".mpegurl")
+}
+
+fn looks_like_hls_playlist(bytes: &[u8]) -> bool {
+    let without_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    without_bom.trim_ascii_start().starts_with(b"#EXTM3U")
+}
+
+pub async fn download_stream(
     url: &str,
     headers: HeaderMap,
     file_name: &str,
@@ -29,16 +62,30 @@ pub async fn download(
     proxy: Option<&str>,
 ) -> anyhow::Result<()> {
     let client = StatelessClient::new(headers, proxy);
+    if is_hls_url(url) {
+        let file = LifecycleFile::new(file_name, "ts", file_name_hook);
+        hls::download(url, &client, file, segment).await?;
+        return Ok(());
+    }
+
     let response = client.retryable(url).await?;
+    if is_hls_content_type(response.headers()) {
+        drop(response);
+        let file = LifecycleFile::new(file_name, "ts", file_name_hook);
+        hls::download(url, &client, file, segment).await?;
+        return Ok(());
+    }
+
     let mut connection = Connection::new(response);
-    // let buf = &mut [0u8; 9];
     let bytes = connection.read_frame(9).await?;
-    // response.read_exact(buf)?;
-    // let out = File::create(format!("{}.flv", file_name)).expect("Unable to create file.");
-    // let mut writer = BufWriter::new(out);
-    // let mut buf = [0u8; 8 * 1024];
-    // response.copy_to(&mut writer)?;
-    // io::copy(&mut resp, &mut out).expect("Unable to copy the content.");
+    if looks_like_hls_playlist(&bytes) {
+        debug!("Detected #EXTM3U playlist prefix from {url}; switching to HLS downloader");
+        drop(connection);
+        let file = LifecycleFile::new(file_name, "ts", file_name_hook);
+        hls::download(url, &client, file, segment).await?;
+        return Ok(());
+    }
+
     match header(&bytes) {
         Ok((_i, header)) => {
             debug!("header: {header:#?}");
@@ -50,12 +97,25 @@ pub async fn download(
             error!("needed: {needed:?}")
         }
         Err(e) => {
-            error!("{e}");
+            debug!("non-FLV header from {url} ({e}); falling back to HLS downloader");
+            drop(connection);
             let file = LifecycleFile::new(file_name, "ts", file_name_hook);
             hls::download(url, &client, file, segment).await?;
         }
     }
     Ok(())
+}
+
+#[tokio::main]
+pub async fn download(
+    url: &str,
+    headers: HeaderMap,
+    file_name: &str,
+    segment: Segmentable,
+    file_name_hook: Option<CallbackFn>,
+    proxy: Option<&str>,
+) -> anyhow::Result<()> {
+    download_stream(url, headers, file_name, segment, file_name_hook, proxy).await
 }
 
 pub fn construct_headers(hash_map: HashMap<String, String>) -> HeaderMap {
@@ -76,31 +136,20 @@ pub fn construct_headers(hash_map: HashMap<String, String>) -> HeaderMap {
     headers
 }
 
-// fn retry<O, E: std::fmt::Display>(mut f: impl FnMut() -> Result<O, E>) -> Result<O, E> {
-//     let mut retries = 0;
-//     let mut wait = 1;
-//     loop {
-//         match f() {
-//             Err(e) if retries < 3 => {
-//                 retries += 1;
-//                 println!(
-//                     "Retry attempt #{}. Sleeping {wait}s before the next attempt. {e}",
-//                     retries,
-//                 );
-//                 sleep(Duration::from_secs(wait));
-//                 wait *= 2;
-//             }
-//             res => break res,
-//         }
-//     }
-// }
-
 #[cfg(test)]
 mod tests {
-    use crate::downloader::download;
+    use super::{
+        download, download_stream, is_hls_content_type, is_hls_url, looks_like_hls_playlist,
+    };
     use crate::downloader::util::Segmentable;
     use anyhow::Result;
-    use reqwest::header::{HeaderMap, HeaderValue, REFERER};
+    use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue, REFERER};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn test_construct_headers_skips_invalid_values_without_panic() {
@@ -118,6 +167,104 @@ mod tests {
     }
 
     #[test]
+    fn hls_url_content_type_and_prefix_detection_cover_all_variants() {
+        assert!(is_hls_url(
+            "https://cdn.example.com/live/index.m3u8?token=abc"
+        ));
+        assert!(is_hls_url("http://127.0.0.1:8080/STREAM.M3U8#live"));
+        assert!(!is_hls_url(
+            "https://cdn.example.com/live/stream.flv?ext=.m3u8"
+        ));
+
+        for ct in [
+            "application/vnd.apple.mpegurl",
+            "application/vnd.apple.mpegurl; charset=utf-8",
+            "application/x-mpegurl",
+            "audio/mpegurl",
+            "audio/x-mpegurl",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(ct));
+            assert!(is_hls_content_type(&headers), "{ct}");
+        }
+        let mut flv_headers = HeaderMap::new();
+        flv_headers.insert(CONTENT_TYPE, HeaderValue::from_static("video/x-flv"));
+        assert!(!is_hls_content_type(&flv_headers));
+
+        assert!(looks_like_hls_playlist(b"#EXTM3U\n#EXT-X-VERSION:3\n"));
+        assert!(looks_like_hls_playlist(b"\xEF\xBB\xBF  #EXTM3U\r\n"));
+        assert!(!looks_like_hls_playlist(b"FLV\x01\x05\x00\x00\x00\x09"));
+    }
+
+    #[tokio::test]
+    async fn m3u8_download_skips_flv_probe_and_requests_playlist_once() {
+        let playlist_hits = Arc::new(AtomicUsize::new(0));
+        let playlist_hits_srv = playlist_hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let hits = playlist_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /live/index.m3u8") {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:1.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if req.starts_with("GET /live/seg0.ts") {
+                        let body = [0x47u8; 188];
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(&body).await;
+                    }
+                });
+            }
+        });
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!(
+            "biliup_m3u8_once_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+        let out_prefix = temp.join("recorded");
+
+        let url = format!("http://127.0.0.1:{port}/live/index.m3u8?token=one-time");
+        download_stream(
+            &url,
+            HeaderMap::new(),
+            out_prefix.to_str().unwrap(),
+            Segmentable::default(),
+            None,
+            None,
+        )
+        .await
+        .expect("HLS .m3u8 download should succeed");
+
+        assert_eq!(
+            playlist_hits.load(Ordering::SeqCst),
+            1,
+            ".m3u8 playlist must be requested only once without a preliminary 9-byte FLV probe"
+        );
+        assert!(temp.join("recorded.ts").is_file());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
     #[ignore]
     fn it_works() -> Result<()> {
         tracing_subscriber::fmt::init();
@@ -131,7 +278,6 @@ mod tests {
             "",
             headers,
             "testdouyu%Y-%m-%dT%H_%M_%S",
-            // Segment::Size(20 * 1024 * 1024, 0),
             Segmentable::new(Some(std::time::Duration::from_secs(6000)), None),
             None,
             None,

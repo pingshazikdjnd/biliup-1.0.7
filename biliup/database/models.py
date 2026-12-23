@@ -165,6 +165,7 @@ class UploadStreamers(BaseModel):
     title: Mapped[str] = mapped_column(
         nullable=True)  # 自定义标题的时间格式, {title}代表当场直播间标题 {streamer}代表在本config里面设置的主播名称 {url}代表设置的该主播的第一条直播间链接
     tid: Mapped[int] = mapped_column(nullable=True)  # 投稿分区码,171为电子竞技分区
+    tid_v2: Mapped[int] = mapped_column(nullable=True)  # 新版投稿分区码（可选）
     copyright: Mapped[int] = mapped_column(nullable=True)  # 1为自制 2转载
     copyright_source: Mapped[str] = mapped_column(nullable=True)  # 转载来源
     cover_path: Mapped[str] = mapped_column(nullable=True)  # 封面路径

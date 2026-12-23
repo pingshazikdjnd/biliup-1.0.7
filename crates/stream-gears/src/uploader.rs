@@ -3,9 +3,9 @@ use biliup::client::StatelessClient;
 use biliup::error::Kind;
 use biliup::uploader::bilibili::{Credit, ResponseData, Studio};
 use biliup::uploader::credential::login_by_cookies;
-use biliup::uploader::line::Probe;
+use biliup::uploader::line::{self, Line, Probe};
 use biliup::uploader::util::SubmitOption;
-use biliup::uploader::{VideoFile, line};
+use biliup::uploader::VideoFile;
 use futures::StreamExt;
 use pyo3::prelude::*;
 use pyo3::pyclass;
@@ -24,10 +24,46 @@ pub enum UploadLine {
     Bda2,
     Qn,
     Bldsa,
+    Cnbldsa,
+    Andsa,
+    Atdsa,
+    Cnbd,
+    Anbd,
+    Atbd,
     Tx,
+    Cntx,
+    Antx,
+    Attx,
     Txa,
     Bda,
     Alia,
+    Estx,
+    Akbd,
+}
+
+impl UploadLine {
+    fn line(self) -> Line {
+        match self {
+            Self::Bda2 => line::bda2(),
+            Self::Qn => line::qn(),
+            Self::Bldsa => line::bldsa(),
+            Self::Cnbldsa => line::cnbldsa(),
+            Self::Andsa => line::andsa(),
+            Self::Atdsa => line::atdsa(),
+            Self::Cnbd => line::cnbd(),
+            Self::Anbd => line::anbd(),
+            Self::Atbd => line::atbd(),
+            Self::Tx => line::tx(),
+            Self::Cntx => line::cntx(),
+            Self::Antx => line::antx(),
+            Self::Attx => line::attx(),
+            Self::Txa => line::txa(),
+            Self::Bda => line::bda(),
+            Self::Alia => line::alia(),
+            Self::Estx => line::estx(),
+            Self::Akbd => line::akbd(),
+        }
+    }
 }
 
 #[derive(FromPyObject)]
@@ -48,6 +84,8 @@ pub struct StudioPre {
     limit: usize,
     title: String,
     tid: u16,
+    #[builder(default)]
+    tid_v2: Option<u32>,
     tag: String,
     copyright: u8,
     source: String,
@@ -70,11 +108,11 @@ pub struct StudioPre {
     extra_fields: Option<HashMap<String, serde_json::Value>>,
 }
 
-pub async fn upload(studio_pre: StudioPre, submit: Option<&str>, proxy: Option<&str>) -> Result<ResponseData> {
-    // let file = std::fs::File::options()
-    //     .read(true)
-    //     .write(true)
-    //     .open(&cookie_file);
+pub async fn upload(
+    studio_pre: StudioPre,
+    submit: Option<&str>,
+    proxy: Option<&str>,
+) -> Result<ResponseData> {
     let StudioPre {
         video_path,
         cookie_file,
@@ -82,6 +120,7 @@ pub async fn upload(studio_pre: StudioPre, submit: Option<&str>, proxy: Option<&
         limit,
         title,
         tid,
+        tid_v2,
         tag,
         copyright,
         source,
@@ -108,17 +147,14 @@ pub async fn upload(studio_pre: StudioPre, submit: Option<&str>, proxy: Option<&
         _ => bilibili?,
     };
 
-    let client = StatelessClient::default();
+    let client = StatelessClient::with_proxy(proxy);
     let mut videos = Vec::new();
     let line = match line {
-        Some(UploadLine::Bda2) => line::bda2(),
-        Some(UploadLine::Qn) => line::qn(),
-        Some(UploadLine::Bda) => line::bda(),
-        Some(UploadLine::Tx) => line::tx(),
-        Some(UploadLine::Txa) => line::txa(),
-        Some(UploadLine::Bldsa) => line::bldsa(),
-        Some(UploadLine::Alia) => line::alia(),
-        _ => Probe::probe(&client.client).await.unwrap_or_default(),
+        Some(line) => line.line(),
+        None => Probe::probe(&client.client).await.unwrap_or_else(|error| {
+            tracing::warn!("AUTO line probe failed: {error}; falling back to default");
+            Line::default()
+        }),
     };
     for video_path in video_path {
         println!("{:?}", video_path.canonicalize()?.to_str());
@@ -166,6 +202,7 @@ pub async fn upload(studio_pre: StudioPre, submit: Option<&str>, proxy: Option<&
         .source(source)
         .tag(tag)
         .tid(tid)
+        .tid_v2(tid_v2)
         .title(title)
         .videos(videos)
         .dolby(dolby)

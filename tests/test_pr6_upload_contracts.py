@@ -184,33 +184,23 @@ class TestPR6UploadContracts(unittest.IsolatedAsyncioTestCase):
         self.assertIs(captured_videos[0].up_selection_reply, False)
         self.assertIs(captured_videos[0].up_close_danmu, True)
 
-    def test_biliuprs_season_matches_non_first_archive_with_dtime(self):
+    def test_biliuprs_season_matches_exact_aid_from_stream_gears_result(self):
         cookie_path = os.path.join(self._tmpdir.name, 'cookie.json')
         with open(cookie_path, 'w', encoding='utf-8') as f:
             json.dump({'cookie_info': {'cookies': [{'name': 'bili_jct', 'value': 'csrf_1'}]}}, f)
 
-        now_ts = int(time.time())
+        # 同名稿件存在多个，但必须精确命中 stream_gears.upload 返回的 aid=1003
         archives_payload = {
             'code': 0,
             'data': {
                 'arc_audits': [
                     {
-                        'Archive': {'aid': 1001, 'title': 'Unrelated Stream', 'ctime': now_ts},
-                        'cid_list': [2001],
-                        'Videos': [],
-                    },
-                    {
-                        'Archive': {'aid': 1002, 'title': 'My Stream Title', 'ctime': now_ts - 600},
+                        'Archive': {'aid': 1002, 'title': 'My Stream Title'},
                         'cid_list': [2002],
                         'Videos': [],
                     },
                     {
-                        'Archive': {'aid': 1004, 'title': 'My Stream Title', 'ctime': now_ts - 8},
-                        'cid_list': [],
-                        'Videos': [{}],
-                    },
-                    {
-                        'Archive': {'aid': 1003, 'title': 'My Stream Title', 'ctime': now_ts - 5},
+                        'Archive': {'aid': 1003, 'title': 'My Stream Title'},
                         'cid_list': [2003],
                         'Videos': [],
                     },
@@ -219,34 +209,37 @@ class TestPR6UploadContracts(unittest.IsolatedAsyncioTestCase):
         }
 
         added_seasons = []
-        session_headers = {}
 
         class FakeSession:
             def __init__(self):
                 self.cookies = requests.cookies.RequestsCookieJar()
-                self.headers = session_headers
+                self.headers = {}
 
             def get(self, url, params=None, timeout=None):
                 return types.SimpleNamespace(json=lambda: archives_payload)
 
-        class FakeSeasonBili:
+            def close(self):
+                pass
+
+        class FakeSeasonBili(webup_mod.BiliBili):
             def __init__(self, video):
+                super().__init__(video)
                 self._BiliBili__session = FakeSession()
                 self._BiliBili__bili_jct = None
 
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                pass
-
             def add_to_season(self, section_id, episodes):
-                added_seasons.append((section_id, episodes, dict(session_headers)))
+                added_seasons.append((section_id, episodes, self._BiliBili__bili_jct))
                 return {'code': 0}
 
         class FakeConn:
+            def __init__(self, messages=None):
+                self._messages = list(messages or [])
+
             def poll(self):
-                return False
+                return len(self._messages) > 0
+
+            def recv(self):
+                return self._messages.pop(0)
 
             def close(self):
                 pass
@@ -261,6 +254,9 @@ class TestPR6UploadContracts(unittest.IsolatedAsyncioTestCase):
             def join(self):
                 pass
 
+        parent_conn = FakeConn([{'ok': True, 'result': {'aid': 1003, 'bvid': 'BV1test1003'}}])
+        child_conn = FakeConn()
+
         up = biliuprs_mod.BiliWeb(
             'streamer_a',
             self._base_data(),
@@ -269,22 +265,83 @@ class TestPR6UploadContracts(unittest.IsolatedAsyncioTestCase):
             section_id=5566,
         )
         file_item = UploadBase.FileInfo(video='demo.flv', danmaku=None)
-        with patch.object(biliuprs_mod.mp, 'Pipe', return_value=(FakeConn(), FakeConn())), \
+        with patch.object(biliuprs_mod.mp, 'Pipe', return_value=(parent_conn, child_conn)), \
              patch.object(biliuprs_mod.mp, 'get_context', return_value=types.SimpleNamespace(Process=FakeProcess)), \
-             patch.object(biliuprs_mod.time, 'sleep'), \
+             patch.object(webup_mod.time, 'sleep'), \
              patch.object(webup_mod, 'BiliBili', FakeSeasonBili):
             res = up.upload([file_item])
 
         self.assertEqual(res, [file_item])
         self.assertEqual(len(added_seasons), 1)
-        sec_id, episodes, hdrs = added_seasons[0]
+        sec_id, episodes, csrf = added_seasons[0]
         self.assertEqual(sec_id, 5566)
+        self.assertEqual(csrf, 'csrf_1')
         self.assertEqual(
             episodes,
             [{'aid': 1003, 'cid': 2003, 'title': 'My Stream Title', 'charging_pay': 0}],
         )
-        self.assertEqual(hdrs.get('Origin'), 'https://member.bilibili.com')
-        self.assertIn('member.bilibili.com', hdrs.get('Referer', ''))
+
+    def test_upload_lines_tid_v2_and_stream_gears_result_pipe(self):
+        # 1. stream_gears_upload 映射新线路并回传 aid/bvid
+        sent = []
+
+        class RecordingConn:
+            def send(self, msg):
+                sent.append(msg)
+
+            def close(self):
+                pass
+
+        fake_lines = types.SimpleNamespace(
+            Cnbldsa='LINE_CNBLDSA',
+            Estx='LINE_ESTX',
+            Akbd='LINE_AKBD',
+        )
+        captured_kw = {}
+
+        def fake_sg_upload(*a, **kw):
+            captured_kw.update(kw)
+            return {'aid': 998877, 'bvid': 'BV1new'}
+
+        with patch.object(biliuprs_mod.stream_gears, 'UploadLine', fake_lines), \
+             patch.object(biliuprs_mod.stream_gears, 'upload', side_effect=fake_sg_upload):
+            biliuprs_mod.stream_gears_upload(
+                RecordingConn(),
+                'cnbldsa',
+                video_path=['a.flv'],
+                tid_v2=2001,
+            )
+        self.assertEqual(captured_kw['line'], 'LINE_CNBLDSA')
+        self.assertEqual(captured_kw['tid_v2'], 2001)
+        self.assertEqual(sent, [{'ok': True, 'result': {'aid': 998877, 'bvid': 'BV1new'}}])
+
+        # 2. bili_webup._build_submit_payload 仅在设置 tid_v2 时提交该字段
+        data_without = webup_mod.Data(title='t1', tid=171)
+        bili_without = webup_mod.BiliBili(data_without)
+        self.assertNotIn('tid_v2', bili_without._build_submit_payload())
+        bili_without.close()
+
+        data_with = webup_mod.Data(title='t2', tid=171, tid_v2=2001)
+        bili_with = webup_mod.BiliBili(data_with)
+        self.assertEqual(bili_with._build_submit_payload()['tid_v2'], 2001)
+        bili_with.close()
+
+        # 3. bilibili 原画选流改写（cn-gotcha01 替换 + force_source 去二压后缀与 sk 截断）
+        import biliup.plugins.bilibili as bili_live_mod
+
+        replaced = bili_live_mod._replace_cn01_stream_url(
+            'https://d1--cn-gotcha01.bilivideo.com/live-bvc/1/live_1_2_bluray.m3u8?sk=0123456789abcdef0123456789abcdef9999&suffix=bluray',
+            'cn-jxnc-cm-01-16',
+        )
+        self.assertTrue(replaced.startswith('https://cn-jxnc-cm-01-16.bilivideo.com/live-bvc/1/'))
+        forced = bili_live_mod._rewrite_force_source_url(replaced)
+        self.assertIn('/live_1_2.m3u8?', forced)
+        self.assertIn('sk=0123456789abcdef0123456789abcdef&', forced)
+        self.assertIsNone(
+            bili_live_mod._rewrite_force_source_url(
+                'https://cn-jxnc-cm-01-16.bilivideo.com/live-bvc/1/live_1_2.m3u8?suffix=origin'
+            )
+        )
 
     async def test_bili_webup_probe_chunk_and_upos_raise_on_exhaustion(self):
         bili = webup_mod.BiliBili(webup_mod.Data())

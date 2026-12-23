@@ -154,10 +154,21 @@ pub enum UploadLine {
     Bda2,
     Qn,
     Bldsa,
+    Cnbldsa,
+    Andsa,
+    Atdsa,
+    Cnbd,
+    Anbd,
+    Atbd,
     Tx,
+    Cntx,
+    Antx,
+    Attx,
     Txa,
     Bda,
     Alia,
+    Estx,
+    Akbd,
 }
 
 fn human_size(s: &str) -> Result<u64, String> {

@@ -3,7 +3,7 @@ import json
 import re
 import asyncio
 import threading
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse, urlunparse
 
 import httpx
 
@@ -47,6 +47,8 @@ class Bililive(DownloadBase):
         self._custom_bili_api_list = None
         self.bili_anonymous_origin = config.get('bili_anonymous_origin', False)
         self.bili_cdn_fallback = config.get('bili_cdn_fallback', False)
+        self.bili_force_source = bool(config.get('bili_force_source', False))
+        self.bili_replace_cn01 = config.get('bili_replace_cn01') or []
         self.bili_wait_transcode = config.get('bili_wait_transcode', False)
         self.bili_transcode_fallback_ffmpeg = config.get('bili_transcode_fallback_ffmpeg', False)
         self._transcode_recheck_count = 0
@@ -375,17 +377,20 @@ class Bililive(DownloadBase):
             self._retryable_failure = True
             return False
 
-        # 回退
+        # 回退与原画选流改写（cn-gotcha01 替换 / 强制真原画）
         if self.bili_cdn_fallback:
             for idx, (cdn, stream_info) in enumerate(ordered_candidates):
                 stream_url = stream_info['url']
                 candidate_url = f"{stream_url['host']}{stream_url['base_url']}{stream_url['extra']}"
                 try:
-                    healthy_url = await self.acheck_url_healthy(candidate_url)
+                    rewritten_url, verified = await self._apply_origin_stream_rewrites(
+                        cdn, candidate_url, selected_qn
+                    )
+                    healthy_url = rewritten_url if verified else await self.acheck_url_healthy(rewritten_url)
                     if healthy_url is not None:
                         self.raw_stream_url = healthy_url
                         if idx > 0:
-                            logger.info(f"{self.plugin_msg}: cdn_fallback 回退到 {cdn} - {candidate_url}")
+                            logger.info(f"{self.plugin_msg}: cdn_fallback 回退到 {cdn} - {rewritten_url}")
                         else:
                             logger.debug(f"{self.plugin_msg}: 使用 {cdn} 流")
                         break
@@ -401,7 +406,10 @@ class Bililive(DownloadBase):
             current_cdn, stream_info = ordered_candidates[0]
             stream_url = stream_info['url']
             logger.debug(f"{self.plugin_msg}: 使用 {current_cdn} 流")
-            self.raw_stream_url = f"{stream_url['host']}{stream_url['base_url']}{stream_url['extra']}"
+            active_url = f"{stream_url['host']}{stream_url['base_url']}{stream_url['extra']}"
+            self.raw_stream_url, _ = await self._apply_origin_stream_rewrites(
+                current_cdn, active_url, selected_qn
+            )
 
         if (bool(self.bili_transcode_fallback_ffmpeg)
                 and self.downloader in ('mesio', 'stream-gears')
@@ -426,6 +434,32 @@ class Bililive(DownloadBase):
         # ====================================================================
 
         return True
+
+    async def _apply_origin_stream_rewrites(self, cdn: str, active_url: str, selected_qn: int):
+        """按上游 08222f3a 逻辑依次应用 cn-gotcha01 节点替换与强制真原画（去除 _bluray 等二压后缀并截断 sk）。"""
+        verified_healthy = None
+
+        if self.bili_replace_cn01 and ('cn-gotcha01' in (cdn or '') or 'cn-gotcha01' in active_url):
+            for sid in _expand_cn01_replacements(self.bili_replace_cn01):
+                replaced = _replace_cn01_stream_url(active_url, sid)
+                if not replaced:
+                    continue
+                healthy = await self.acheck_url_healthy(replaced)
+                if healthy is not None:
+                    active_url = replaced
+                    verified_healthy = healthy
+                    break
+
+        if self.bili_force_source and selected_qn >= 10000 and selected_qn != 20000:
+            forced = _rewrite_force_source_url(active_url)
+            if forced:
+                healthy = await self.acheck_url_healthy(forced)
+                if healthy is not None:
+                    return healthy, True
+
+        if verified_healthy is not None:
+            return verified_healthy, True
+        return active_url, False
 
     def danmaku_init(self):
         if self.bilibili_danmaku:
@@ -761,3 +795,119 @@ def check_areablock(data):
 
 def normalize_url(url: str) -> str:
     return url if url.startswith(('http://', 'https://')) else 'http://' + url
+
+
+def _expand_cn01_replacements(entries) -> list:
+    if isinstance(entries, str):
+        entries = [entries]
+    result = []
+    for entry in entries or []:
+        if not isinstance(entry, str):
+            continue
+        for item in entry.split(','):
+            cleaned = item.strip().rstrip('/')
+            if cleaned:
+                result.append(cleaned)
+    return result
+
+
+def _replace_cn01_stream_url(stream_url: str, replacement: str):
+    parsed = urlparse(stream_url)
+    if not parsed.scheme or not parsed.netloc:
+        return None
+    if replacement.startswith(('http://', 'https://')):
+        target = urlparse(replacement)
+    elif '.' in replacement or ':' in replacement:
+        target = urlparse(f"{parsed.scheme}://{replacement}")
+    else:
+        target = urlparse(f"https://{replacement}.bilivideo.com")
+    if not target.netloc:
+        return None
+    return urlunparse((
+        target.scheme or parsed.scheme,
+        target.netloc,
+        parsed.path,
+        parsed.params,
+        parsed.query,
+        parsed.fragment,
+    ))
+
+
+def _strip_stream_quality_suffix(base_url: str, explicit_suffix=None):
+    segments = base_url.split('/')
+    stream_idx = next((i for i, seg in enumerate(segments) if seg.startswith('live_')), None)
+    if stream_idx is None:
+        return None
+    seg = segments[stream_idx]
+    if '.' in seg:
+        stem, ext = seg.split('.', 1)
+    else:
+        stem, ext = seg, None
+
+    if explicit_suffix:
+        suffix_to_strip = explicit_suffix
+    else:
+        parts = stem.split('_')
+        if len(parts) < 4:
+            return None
+        tag = parts[-1]
+        if not tag or tag.isdigit() or tag.lower() in {'origin', 'uhd', 'maxhevc'}:
+            return None
+        suffix_to_strip = tag
+
+    needle = f"_{suffix_to_strip}"
+    if stem.endswith(needle):
+        stripped_stem = stem[:-len(needle)]
+    elif needle in stem:
+        stripped_stem = stem.replace(needle, '', 1)
+    else:
+        return None
+    if stripped_stem == stem:
+        return None
+
+    segments[stream_idx] = f"{stripped_stem}.{ext}" if ext is not None else stripped_stem
+    return '/'.join(segments)
+
+
+def _truncate_sk_query_param(query: str) -> str:
+    pairs = []
+    for pair in query.split('&'):
+        if '=' in pair:
+            k, v = pair.split('=', 1)
+            if k == 'sk' and len(v) > 32:
+                pairs.append(f"sk={v[:32]}")
+                continue
+        pairs.append(pair)
+    return '&'.join(pairs)
+
+
+def _rewrite_force_source_url(stream_url: str):
+    if '#' in stream_url:
+        before_fragment, fragment = stream_url.split('#', 1)
+    else:
+        before_fragment, fragment = stream_url, None
+    if '?' in before_fragment:
+        base_part, query_part = before_fragment.split('?', 1)
+    else:
+        base_part, query_part = before_fragment, None
+
+    query_suffix = None
+    if query_part:
+        for k, v in parse_qsl(query_part, keep_blank_values=True):
+            if k == 'suffix' and v.strip():
+                query_suffix = v.strip()
+                break
+    if query_suffix and query_suffix.lower() in {'origin', 'uhd', 'maxhevc'}:
+        return None
+
+    new_base = _strip_stream_quality_suffix(base_part, query_suffix)
+    if not new_base:
+        return None
+    new_query = _truncate_sk_query_param(query_part) if query_part is not None else None
+
+    out = new_base
+    if new_query is not None:
+        out += f"?{new_query}"
+    if fragment is not None:
+        out += f"#{fragment}"
+    return out

@@ -37,6 +37,10 @@ impl StatelessClient {
         }
     }
 
+    pub fn with_proxy(proxy: Option<&str>) -> Self {
+        Self::new(HeaderMap::new(), proxy)
+    }
+
     pub async fn retryable(&self, url: &str) -> reqwest::Result<Response> {
         let resp = retry(|| {
             self.client

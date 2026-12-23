@@ -1,10 +1,10 @@
 use crate::downloader::flv_parser::{
-    AACPacketType, AVCPacketType, CodecId, FrameType, SoundFormat, TagData, TagHeader,
+    AACPacketType, AVCPacketType, CodecId, FrameType, SoundFormat, TagData, TagHeader, TagType,
     aac_audio_packet_header, avc_video_packet_header, script_data, tag_data, tag_header,
 };
 use crate::downloader::flv_writer::{FlvFile, FlvTag, TagDataHeader};
 use crate::downloader::util::{LifecycleFile, Segmentable};
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use nom::{Err, IResult};
 use reqwest::Response;
 
@@ -28,18 +28,20 @@ fn flush_tags_cache(
     out: &mut FlvFile,
     flv_tags_cache: &mut Vec<(TagHeader, Bytes, Bytes)>,
     segment: &mut Segmentable,
-    prev_timestamp: &mut u32,
+    prev_timestamp: &mut Option<u32>,
 ) -> std::io::Result<()> {
     for (tag_header, flv_tag_data, previous_tag_size_bytes) in flv_tags_cache.drain(..) {
-        if tag_header.timestamp < *prev_timestamp {
+        if let Some(prev) = *prev_timestamp
+            && tag_header.timestamp < prev
+        {
             warn!(
                 "Non-monotonous DTS in output stream; previous: {}, current: {};",
-                *prev_timestamp, tag_header.timestamp
+                prev, tag_header.timestamp
             );
         }
         out.write_tag(&tag_header, &flv_tag_data, &previous_tag_size_bytes)?;
         segment.increase_size(11u64 + tag_header.data_size as u64 + 4u64);
-        *prev_timestamp = tag_header.timestamp;
+        *prev_timestamp = Some(prev_timestamp.map_or(tag_header.timestamp, |p| p.max(tag_header.timestamp)));
     }
     Ok(())
 }
@@ -50,17 +52,20 @@ pub(crate) async fn parse_flv(
     mut segment: Segmentable,
 ) -> crate::downloader::error::Result<()> {
     let mut flv_tags_cache: Vec<(TagHeader, Bytes, Bytes)> = Vec::new();
-    // println!("parse_flv Segment: {:?}", segment);
     let _previous_tag_size = connection.read_frame(4).await?;
 
     let mut out = FlvFile::new(file)?;
     segment.set_size_position(9 + 4);
-    // let mut downloaded_size = 9 + 4;
-    let mut on_meta_data = None;
-    let mut aac_sequence_header = None;
+    let mut on_meta_data: Option<(TagHeader, Bytes, Bytes)> = None;
+    let mut aac_sequence_header: Option<(TagHeader, Bytes, Bytes)> = None;
     let mut h264_sequence_header: Option<(TagHeader, Bytes, Bytes)> = None;
-    let mut prev_timestamp = 0;
+    let mut prev_timestamp: Option<u32> = None;
+    let mut has_written_nonzero_pts = false;
     let mut create_new = false;
+    // 当前分段是否已收到非序列头的实际音视频媒体帧（避免视频与音频序列头紧挨着变更时切出无媒体空段）
+    let mut segment_has_media = false;
+    // AAC 序列头变更等待下一个视频关键帧切段时暂不写进旧段尾部；若切段前先到了新采样率的原始音频帧则补写
+    let mut pending_new_aac_header = false;
 
     let loop_result: crate::downloader::error::Result<()> = async {
         loop {
@@ -85,6 +90,11 @@ pub(crate) async fn parse_flv(
                 tag_data(tag_header.tag_type, data_size)(&bytes),
                 "tag data",
             )?;
+            let mut is_aac_sequence_header = false;
+            let mut aac_sequence_changed = false;
+            let mut is_video_sequence_header = false;
+            let mut video_sequence_changed = false;
+
             let flv_tag = match flv_tag_data {
                 TagData::Audio(audio_data) => {
                     let packet_type = if audio_data.sound_format == SoundFormat::AAC {
@@ -93,11 +103,16 @@ pub(crate) async fn parse_flv(
                             "aac audio packet header",
                         )?;
                         if packet_header.packet_type == AACPacketType::SequenceHeader {
-                            if aac_sequence_header.is_some() {
+                            is_aac_sequence_header = true;
+                            if let Some((_, binary_data, _)) = &aac_sequence_header {
                                 warn!("Unexpected aac sequence header tag. {tag_header:?}");
+                                if bytes != binary_data {
+                                    aac_sequence_changed = true;
+                                    warn!("Different aac sequence header tag. {tag_header:?}");
+                                }
                             }
                             aac_sequence_header =
-                                Some((tag_header, bytes.clone(), previous_tag_size.clone()))
+                                Some((tag_header, bytes.clone(), previous_tag_size.clone()));
                         }
                         Some(packet_header.packet_type)
                     } else {
@@ -122,15 +137,16 @@ pub(crate) async fn parse_flv(
                             "avc video packet header",
                         )?;
                         if avc_video_header.packet_type == AVCPacketType::SequenceHeader {
+                            is_video_sequence_header = true;
                             if let Some((_, binary_data, _)) = &h264_sequence_header {
                                 warn!("Unexpected h264 sequence header tag. {tag_header:?}");
                                 if bytes != binary_data {
-                                    create_new = true;
+                                    video_sequence_changed = true;
                                     warn!("Different h264 sequence header tag. {tag_header:?}");
                                 }
                             }
                             h264_sequence_header =
-                                Some((tag_header, bytes.clone(), previous_tag_size.clone()))
+                                Some((tag_header, bytes.clone(), previous_tag_size.clone()));
                         }
                         (
                             Some(avc_video_header.packet_type),
@@ -155,7 +171,11 @@ pub(crate) async fn parse_flv(
                         Ok((_, td)) => td,
                         Err(e) => {
                             warn!("Skipping malformed script tag: {e}");
-                            flv_tags_cache.push((tag_header, bytes.clone(), previous_tag_size.clone()));
+                            flv_tags_cache.push((
+                                tag_header,
+                                bytes.clone(),
+                                previous_tag_size.clone(),
+                            ));
                             continue;
                         }
                     };
@@ -170,6 +190,73 @@ pub(crate) async fn parse_flv(
                     }
                 }
             };
+
+            if video_sequence_changed {
+                if segment_has_media {
+                    create_new = true;
+                } else {
+                    // 当前分段尚未写入媒体帧（如刚因 AAC 序列头切段）：原地替换缓存中的视频序列头，不重复切段
+                    if let Some(slot) = flv_tags_cache
+                        .iter_mut()
+                        .find(|(h, _, _)| h.tag_type == TagType::Video)
+                    {
+                        *slot = (tag_header, bytes.clone(), previous_tag_size.clone());
+                    } else {
+                        flv_tags_cache.push((tag_header, bytes.clone(), previous_tag_size.clone()));
+                    }
+                    continue;
+                }
+            }
+
+            if aac_sequence_changed {
+                if !segment_has_media {
+                    // 刚因视频序列头变化切出新分段且尚未收到媒体帧：直接替换新分段开头的 AAC 序列头
+                    if let Some(slot) = flv_tags_cache
+                        .iter_mut()
+                        .find(|(h, _, _)| h.tag_type == TagType::Audio)
+                    {
+                        *slot = (tag_header, bytes.clone(), previous_tag_size.clone());
+                    } else {
+                        flv_tags_cache.push((tag_header, bytes.clone(), previous_tag_size.clone()));
+                    }
+                    continue;
+                }
+                if h264_sequence_header.is_none() {
+                    // 纯音频 AAC 流没有视频关键帧，直接刷盘并切出新分段
+                    let timestamp = tag_header.timestamp as u64;
+                    if !has_written_nonzero_pts && timestamp != 0 {
+                        segment.set_start_time(Duration::from_millis(timestamp));
+                    }
+                    segment.set_time_position(Duration::from_millis(timestamp));
+                    flush_tags_cache(
+                        &mut out,
+                        &mut flv_tags_cache,
+                        &mut segment,
+                        &mut prev_timestamp,
+                    )?;
+                    segment.set_start_time(Duration::from_millis(timestamp));
+                    has_written_nonzero_pts = timestamp != 0;
+                    segment.set_size_position(9 + 4);
+                    prev_timestamp = None;
+                    if let Some(meta) = on_meta_data.as_ref() {
+                        flv_tags_cache.push(meta.clone());
+                    }
+                    if let Some(aac) = aac_sequence_header.as_ref() {
+                        flv_tags_cache.push(aac.clone());
+                    }
+                    info!("{} splitting.{segment:?}", out.file.file_name);
+                    out.create_new()?;
+                    create_new = false;
+                    pending_new_aac_header = false;
+                    segment_has_media = false;
+                    continue;
+                }
+                // 音视频流等待下一个视频关键帧对齐切段，避免新段以非关键帧起步
+                create_new = true;
+                pending_new_aac_header = true;
+                continue;
+            }
+
             match &flv_tag {
                 FlvTag {
                     data:
@@ -180,20 +267,31 @@ pub(crate) async fn parse_flv(
                     ..
                 } => {
                     let timestamp = flv_tag.header.timestamp as u64;
-                    if prev_timestamp == 0 && timestamp != 0 {
+                    if !has_written_nonzero_pts && timestamp != 0 {
                         segment.set_start_time(Duration::from_millis(timestamp));
                     }
                     segment.set_time_position(Duration::from_millis(timestamp));
-                    flush_tags_cache(&mut out, &mut flv_tags_cache, &mut segment, &mut prev_timestamp)?;
+                    flush_tags_cache(
+                        &mut out,
+                        &mut flv_tags_cache,
+                        &mut segment,
+                        &mut prev_timestamp,
+                    )?;
+                    if prev_timestamp.unwrap_or(0) != 0 {
+                        has_written_nonzero_pts = true;
+                    }
 
+                    let mut split_injected_video_header = false;
                     if segment.needed() || create_new {
                         segment.set_start_time(Duration::from_millis(timestamp));
+                        has_written_nonzero_pts = timestamp != 0;
                         segment.set_size_position(9 + 4);
+                        prev_timestamp = None;
+                        pending_new_aac_header = false;
 
                         if let Some((meta_header, meta_bytes, previous_meta_tag_size)) =
                             on_meta_data.as_ref()
                         {
-                            // onMetaData
                             flv_tags_cache.push((
                                 *meta_header,
                                 meta_bytes.clone(),
@@ -201,27 +299,42 @@ pub(crate) async fn parse_flv(
                             ));
                         }
                         if let Some(aac_header) = aac_sequence_header.as_ref() {
-                            // AACSequenceHeader
-                            flv_tags_cache.push((
-                                aac_header.0,
-                                aac_header.1.clone(),
-                                aac_header.2.clone(),
-                            ));
+                            flv_tags_cache.push(aac_header.clone());
                         }
-                        if !create_new
-                            && let Some(h264_header) = h264_sequence_header.as_ref()
-                        {
-                            // H264SequenceHeader
+                        if let Some(h264_header) = h264_sequence_header.as_ref() {
                             flv_tags_cache.push(h264_header.clone());
+                            split_injected_video_header = true;
                         }
                         info!("{} splitting.{segment:?}", out.file.file_name);
                         out.create_new()?;
                         create_new = false;
+                        segment_has_media = false;
                     }
-                    flv_tags_cache.push((tag_header, bytes.clone(), previous_tag_size.clone()));
+                    // 本帧本身是触发或赶上切段的视频序列头时，上面已向新分段注入过同一份序列头，跳过二次压入
+                    if !(is_video_sequence_header && split_injected_video_header) {
+                        flv_tags_cache.push((tag_header, bytes.clone(), previous_tag_size.clone()));
+                    }
+                    if !is_video_sequence_header {
+                        segment_has_media = true;
+                    }
                 }
                 _ => {
+                    if pending_new_aac_header
+                        && tag_header.tag_type == TagType::Audio
+                        && !is_aac_sequence_header
+                    {
+                        if let Some(aac_header) = aac_sequence_header.as_ref() {
+                            flv_tags_cache.push(aac_header.clone());
+                        }
+                        pending_new_aac_header = false;
+                    }
                     flv_tags_cache.push((tag_header, bytes.clone(), previous_tag_size.clone()));
+                    if matches!(tag_header.tag_type, TagType::Audio | TagType::Video)
+                        && !is_aac_sequence_header
+                        && !is_video_sequence_header
+                    {
+                        segment_has_media = true;
+                    }
                 }
             }
         }
@@ -230,9 +343,12 @@ pub(crate) async fn parse_flv(
     .await;
 
     // 无论正常 EOF 还是中途断流，都将最后一个 GOP 缓存刷入当前分段避免丢尾帧
-    if let Err(flush_err) =
-        flush_tags_cache(&mut out, &mut flv_tags_cache, &mut segment, &mut prev_timestamp)
-    {
+    if let Err(flush_err) = flush_tags_cache(
+        &mut out,
+        &mut flv_tags_cache,
+        &mut segment,
+        &mut prev_timestamp,
+    ) {
         if loop_result.is_ok() {
             return Err(flush_err.into());
         }
@@ -280,82 +396,61 @@ impl Connection {
         &mut self,
         chunk_size: usize,
     ) -> crate::downloader::error::Result<Bytes> {
-        // let mut buf = [0u8; 8 * 1024];
         loop {
             if chunk_size <= self.buffer.len() {
-                let bytes = Bytes::copy_from_slice(&self.buffer[..chunk_size]);
-                self.buffer.advance(chunk_size);
-                return Ok(bytes);
+                return Ok(self.buffer.split_to(chunk_size).freeze());
             }
-            // BytesMut::with_capacity(0).deref_mut()
-            // tokio::fs::File::open("").read()
-            // self.resp.chunk()
             match timeout(Duration::from_secs(30), self.resp.chunk()).await? {
                 Ok(Some(chunk)) => {
-                    // let n = chunk.len();
-                    // println!("Chunk: {:?}", chunk);
                     self.buffer.put(chunk);
-                    // self.buffer.put_slice(&buf[..n]);
                 }
                 _ => {
                     return Ok(self.buffer.split().freeze());
                 }
             }
-            // let n = match self.resp.read(&mut buf).await {
-            //     Ok(n) => n,
-            //     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            //     Err(e) => return Err(e),
-            // };
-
-            // if n == 0 {
-            //     return Ok(self.buffer.split().freeze());
-            // }
-            // self.buffer.put_slice(&buf[..n]);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{Connection, parse_flv};
+    use crate::downloader::util::{LifecycleFile, Segmentable};
     use anyhow::Result;
     use bytes::{Buf, BufMut, BytesMut};
+    use std::sync::{Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn push_tag(out: &mut Vec<u8>, tag_type: u8, ts_ms: u32, data: &[u8]) {
+        let size = data.len() as u32;
+        out.push(tag_type);
+        out.extend_from_slice(&size.to_be_bytes()[1..4]);
+        out.extend_from_slice(&ts_ms.to_be_bytes()[1..4]);
+        out.push((ts_ms >> 24) as u8);
+        out.extend_from_slice(&[0, 0, 0]);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&(11 + size).to_be_bytes());
+    }
 
     #[test]
     fn byte_it_works() -> Result<()> {
         let mut bb = bytes::BytesMut::with_capacity(10);
-        println!("chunk {:?}", bb.chunk());
-        println!("capacity {}", bb.capacity());
         bb.put(&b"hello"[..]);
-        println!("chunk {:?}", bb.chunk());
-        println!("remaining {}", bb.remaining());
         bb.advance(5);
-        println!("capacity {}", bb.capacity());
-        println!("chunk {:?}", bb.chunk());
-        println!("remaining {}", bb.remaining());
         bb.put(&b"hello"[..]);
         bb.put(&b"hello"[..]);
-        println!("chunk {:?}", bb.chunk());
-        println!("capacity {}", bb.capacity());
-        println!("remaining {}", bb.remaining());
 
         let mut buf = BytesMut::with_capacity(11);
         buf.put(&b"hello world"[..]);
 
         let other = buf.split();
-        // buf.advance_mut()
 
         assert!(buf.is_empty());
         assert_eq!(0, buf.capacity());
         assert_eq!(11, other.capacity());
         assert_eq!(other, b"hello world"[..]);
 
-        Ok(())
-    }
-
-    #[test]
-    fn it_works() -> Result<()> {
-        // download(
-        //     "test.flv")?;
         Ok(())
     }
 
@@ -367,5 +462,84 @@ mod tests {
         )));
         let res = super::map_parse_err(err, "tag header");
         assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn changed_video_and_aac_sequence_headers_split_without_duplicates_or_empty_segments() {
+        let aac_44k = [0xaf, 0x00, 0x12, 0x10];
+        let aac_48k = [0xaf, 0x00, 0x11, 0x90];
+        let avc_1 = [0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x64, 0x00, 0x1f];
+        let avc_2 = [0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x64, 0x00, 0x28];
+        let keyframe = [0x17, 0x01, 0, 0, 0, 0xaa];
+        let audio_raw = [0xaf, 0x01, 0x21];
+
+        let mut body = vec![0, 0, 0, 0]; // PreviousTagSize0
+        push_tag(&mut body, 8, 0, &aac_44k);
+        push_tag(&mut body, 9, 0, &avc_1);
+        push_tag(&mut body, 9, 1000, &keyframe);
+        push_tag(&mut body, 8, 1020, &audio_raw);
+
+        // 视频与 AAC 序列头连续变化，应只切出 1 个新分段且新分段中各序列头仅出现 1 次
+        push_tag(&mut body, 9, 2000, &avc_2);
+        push_tag(&mut body, 8, 2000, &aac_48k);
+        push_tag(&mut body, 9, 2040, &keyframe);
+        push_tag(&mut body, 8, 2060, &audio_raw);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_srv = body.clone();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = sock.read(&mut req).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_srv.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&body_srv).await;
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(format!("http://{addr}/stream.flv")).send().await.unwrap();
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!(
+            "biliup_flv_dedup_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+        let prefix = temp.join("seg");
+        let created_files: Arc<Mutex<Vec<String>>> = Arc::default();
+        let created_cb = created_files.clone();
+        let file = LifecycleFile::new(
+            prefix.to_str().unwrap(),
+            "flv",
+            Some(Box::new(move |name| {
+                created_cb.lock().unwrap().push(name.to_string());
+            })),
+        );
+
+        parse_flv(Connection::new(resp), file, Segmentable::default())
+            .await
+            .unwrap();
+
+        let files = created_files.lock().unwrap().clone();
+        assert_eq!(files.len(), 2, "expected 2 segments, got {files:?}");
+
+        let second = std::fs::read(&files[1]).unwrap();
+        let avc2_count = second.windows(avc_2.len()).filter(|w| *w == &avc_2[..]).count();
+        let aac48_count = second.windows(aac_48k.len()).filter(|w| *w == &aac_48k[..]).count();
+        let keyframe_count = second.windows(keyframe.len()).filter(|w| *w == &keyframe[..]).count();
+        assert_eq!(avc2_count, 1, "new segment must contain avc_2 exactly once");
+        assert_eq!(aac48_count, 1, "new segment must contain aac_48k exactly once");
+        assert_eq!(keyframe_count, 1, "new segment must contain keyframe media");
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }
