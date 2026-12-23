@@ -53,6 +53,8 @@ fn looks_like_hls_playlist(bytes: &[u8]) -> bool {
     without_bom.trim_ascii_start().starts_with(b"#EXTM3U")
 }
 
+const MAX_INITIAL_HLS_PLAYLIST_BYTES: usize = 16 * 1024 * 1024;
+
 pub async fn download_stream(
     url: &str,
     headers: HeaderMap,
@@ -69,27 +71,44 @@ pub async fn download_stream(
     }
 
     let response = client.retryable(url).await?;
+    let resolved_url = response.url().to_string();
     if is_hls_content_type(response.headers()) {
-        drop(response);
+        let initial_bytes = response.bytes().await?;
         let file = LifecycleFile::new(file_name, "ts", file_name_hook);
-        hls::download(url, &client, file, segment).await?;
+        hls::download_with_initial_playlist(
+            &resolved_url,
+            &client,
+            file,
+            segment,
+            Some(initial_bytes),
+        )
+        .await?;
         return Ok(());
     }
 
     let mut connection = Connection::new(response);
     let bytes = connection.read_frame(9).await?;
     if looks_like_hls_playlist(&bytes) {
-        debug!("Detected #EXTM3U playlist prefix from {url}; switching to HLS downloader");
-        drop(connection);
+        debug!("Detected #EXTM3U playlist prefix from {resolved_url}; switching to HLS downloader");
+        let initial_bytes = connection
+            .read_remaining_with_limit(&bytes, MAX_INITIAL_HLS_PLAYLIST_BYTES)
+            .await?;
         let file = LifecycleFile::new(file_name, "ts", file_name_hook);
-        hls::download(url, &client, file, segment).await?;
+        hls::download_with_initial_playlist(
+            &resolved_url,
+            &client,
+            file,
+            segment,
+            Some(initial_bytes),
+        )
+        .await?;
         return Ok(());
     }
 
     match header(&bytes) {
         Ok((_i, header)) => {
             debug!("header: {header:#?}");
-            info!("Downloading {}...", url);
+            info!("Downloading {}...", resolved_url);
             let file = LifecycleFile::new(file_name, "flv", file_name_hook);
             httpflv::download(connection, file, segment).await;
         }
@@ -97,10 +116,19 @@ pub async fn download_stream(
             error!("needed: {needed:?}")
         }
         Err(e) => {
-            debug!("non-FLV header from {url} ({e}); falling back to HLS downloader");
-            drop(connection);
+            debug!("non-FLV header from {resolved_url} ({e}); falling back to HLS downloader");
+            let initial_bytes = connection
+                .read_remaining_with_limit(&bytes, MAX_INITIAL_HLS_PLAYLIST_BYTES)
+                .await?;
             let file = LifecycleFile::new(file_name, "ts", file_name_hook);
-            hls::download(url, &client, file, segment).await?;
+            hls::download_with_initial_playlist(
+                &resolved_url,
+                &client,
+                file,
+                segment,
+                Some(initial_bytes),
+            )
+            .await?;
         }
     }
     Ok(())
@@ -259,6 +287,90 @@ mod tests {
             ".m3u8 playlist must be requested only once without a preliminary 9-byte FLV probe"
         );
         assert!(temp.join("recorded.ts").is_file());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[tokio::test]
+    async fn non_m3u8_hls_reuses_initial_response_without_refetch() {
+        let ct_hits = Arc::new(AtomicUsize::new(0));
+        let body_hits = Arc::new(AtomicUsize::new(0));
+        let ct_hits_srv = ct_hits.clone();
+        let body_hits_srv = body_hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let ct_hits = ct_hits_srv.clone();
+                let body_hits = body_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let playlist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:1.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+                    if req.starts_with("GET /live/playlist-ct") {
+                        ct_hits.fetch_add(1, Ordering::SeqCst);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{playlist}",
+                            playlist.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if req.starts_with("GET /live/playlist-body") {
+                        body_hits.fetch_add(1, Ordering::SeqCst);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{playlist}",
+                            playlist.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if req.starts_with("GET /live/seg0.ts") {
+                        let body = [0x47u8; 188];
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(header.as_bytes()).await;
+                        let _ = sock.write_all(&body).await;
+                    }
+                });
+            }
+        });
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!(
+            "biliup_hls_reuse_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+
+        download_stream(
+            &format!("http://127.0.0.1:{port}/live/playlist-ct?token=one-shot"),
+            HeaderMap::new(),
+            temp.join("ct").to_str().unwrap(),
+            Segmentable::default(),
+            None,
+            None,
+        )
+        .await
+        .expect("Content-Type HLS download should reuse initial response");
+        assert_eq!(ct_hits.load(Ordering::SeqCst), 1);
+        assert!(temp.join("ct.ts").is_file());
+
+        download_stream(
+            &format!("http://127.0.0.1:{port}/live/playlist-body?token=one-shot"),
+            HeaderMap::new(),
+            temp.join("body").to_str().unwrap(),
+            Segmentable::default(),
+            None,
+            None,
+        )
+        .await
+        .expect("#EXTM3U prefix HLS download should reuse initial response");
+        assert_eq!(body_hits.load(Ordering::SeqCst), 1);
+        assert!(temp.join("body.ts").is_file());
 
         server.abort();
         let _ = std::fs::remove_dir_all(&temp);

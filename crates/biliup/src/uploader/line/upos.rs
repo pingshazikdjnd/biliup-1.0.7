@@ -118,10 +118,22 @@ impl Upos {
         let upload_id = &*self.upload_id;
         let stream = stream
             .enumerate()
-            .scan((0u64, false), move |(next_offset, failed), (i, chunk)| {
+            .map(Some)
+            .chain(futures::stream::once(std::future::ready(None)))
+            .scan((0u64, false), move |(next_offset, failed), item| {
                 if *failed {
                     return std::future::ready(None);
                 }
+                let Some((i, chunk)) = item else {
+                    if *next_offset != total_size {
+                        *failed = true;
+                        return std::future::ready(Some(Err(Kind::Custom(format!(
+                            "UPOS stream ended before declared total_size (uploaded={} < total={})",
+                            *next_offset, total_size
+                        )))));
+                    }
+                    return std::future::ready(None);
+                };
                 let prepared = match chunk {
                     Ok((chunk, len)) => {
                         if len == 0 {
@@ -411,6 +423,40 @@ mod tests {
             .await
             .unwrap_err();
         assert!(overflow_err.to_string().contains("exceeds declared total_size"));
+
+        let undersize_err = upos
+            .upload_stream(
+                futures::stream::iter([Ok::<_, Kind>((Bytes::from_static(b"abcd"), 4))]),
+                6,
+                2,
+            )
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(
+            undersize_err
+                .to_string()
+                .contains("ended before declared total_size")
+        );
+
+        let empty_undersize_err = upos
+            .upload_stream(
+                futures::stream::iter(std::iter::empty::<Result<(Bytes, usize), Kind>>()),
+                6,
+                2,
+            )
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap_err();
+        assert!(
+            empty_undersize_err
+                .to_string()
+                .contains("ended before declared total_size")
+        );
         server.abort();
     }
 }

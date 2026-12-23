@@ -30,6 +30,7 @@ import xml.etree.ElementTree as ET
 from requests.adapters import HTTPAdapter, Retry
 
 from biliup.config import config
+from .bili_webup import _UPOS_PRESET_LINES
 from ..engine import Plugin
 from ..engine.upload import UploadBase, logger
 
@@ -436,14 +437,13 @@ class BiliBili:
         logger.info(f"{file_name} 开始上传")
         if self.save_dir:
             self.save_path = os.path.join(self.save_dir, file_name)
-        cs_upcdn = ['alia', 'bda', 'bda2', 'bldsa', 'qn', 'tx', 'txa']
         jd_upcdn = ['jd-alia', 'jd-bd', 'jd-bldsa', 'jd-tx', 'jd-txa']
         preferred_upos_cdn = None
         if not self._auto_os:
-            if lines in cs_upcdn:
-                self._auto_os = {"os": "upos", "query": f"upcdn={lines}&probe_version=20221109",
-                                 "probe_url": f"//upos-cs-upcdn{lines}.bilivideo.com/OK"}
-                preferred_upos_cdn = lines
+            preset = _UPOS_PRESET_LINES.get(lines)
+            if preset is not None:
+                query_str, probe_url_str, preferred_upos_cdn = preset
+                self._auto_os = {"os": "upos", "query": query_str, "probe_url": probe_url_str}
             elif lines in jd_upcdn:
                 lines = lines.split('-')[1]
                 self._auto_os = {"os": "upos", "query": f"upcdn={lines}&probe_version=20221109",
@@ -477,9 +477,9 @@ class BiliBili:
         logger.debug(f"preupload: {ret}")
         if preferred_upos_cdn:
             # 如果返回的endpoint不在probe_url中，则尝试在endpoints中校验probe_url是否可用
-            if ret['endpoint'] not in self._auto_os['probe_url']:
-                for endpoint in ret['endpoints']:
-                    if endpoint in self._auto_os['probe_url']:
+            if not ret['endpoint'] or ret['endpoint'] not in self._auto_os['probe_url']:
+                for endpoint in (ret.get('endpoints') or []):
+                    if endpoint and endpoint in self._auto_os['probe_url']:
                         ret['endpoint'] = endpoint
                         logger.info(f"修改endpoint: {ret['endpoint']}")
                         break

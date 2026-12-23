@@ -49,6 +49,7 @@ impl Parcel {
                 let chunk_size = bucket.chunk_size;
                 let upos = Upos::from(client, bucket).await?;
                 let mut parts = Vec::new();
+                let mut uploaded_bytes: u64 = 0;
                 let stream = upos
                     .upload_stream(
                         progress(self.video_file.get_stream(chunk_size)?),
@@ -57,8 +58,15 @@ impl Parcel {
                     )
                     .await?;
                 tokio::pin!(stream);
-                while let Some((part, _size)) = stream.try_next().await? {
+                while let Some((part, size)) = stream.try_next().await? {
                     parts.push(part);
+                    uploaded_bytes = uploaded_bytes.saturating_add(size as u64);
+                }
+                if uploaded_bytes != self.video_file.total_size {
+                    return Err(Custom(format!(
+                        "UPOS uploaded bytes mismatch before complete (uploaded={} != total={})",
+                        uploaded_bytes, self.video_file.total_size
+                    )));
                 }
                 upos.get_ret_video_info(&parts, &self.video_file.filepath)
                     .await?

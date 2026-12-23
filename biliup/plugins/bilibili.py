@@ -331,6 +331,7 @@ class Bililive(DownloadBase):
                     )
             break
         # --- 等待转码流逻辑结束 ---
+        effective_protocol = self.bili_protocol
         if not stream_urls:
             if self.bili_protocol == 'hls_fmp4':
                 try:
@@ -343,6 +344,7 @@ class Bililive(DownloadBase):
                     return False
                 else:
                     # 回退首个可用格式
+                    effective_protocol = 'stream'
                     stream_urls = await self.aget_stream(self.bili_qn, 'stream', special_type)
                     if not stream_urls:
                         logger.error(f"{self.plugin_msg}: hls_fmp4 回退获取 stream 流失败")
@@ -384,7 +386,7 @@ class Bililive(DownloadBase):
                 candidate_url = f"{stream_url['host']}{stream_url['base_url']}{stream_url['extra']}"
                 try:
                     rewritten_url, verified = await self._apply_origin_stream_rewrites(
-                        cdn, candidate_url, selected_qn
+                        cdn, candidate_url, selected_qn, effective_protocol=effective_protocol
                     )
                     healthy_url = rewritten_url if verified else await self.acheck_url_healthy(rewritten_url)
                     if healthy_url is not None:
@@ -408,7 +410,7 @@ class Bililive(DownloadBase):
             logger.debug(f"{self.plugin_msg}: 使用 {current_cdn} 流")
             active_url = f"{stream_url['host']}{stream_url['base_url']}{stream_url['extra']}"
             self.raw_stream_url, _ = await self._apply_origin_stream_rewrites(
-                current_cdn, active_url, selected_qn
+                current_cdn, active_url, selected_qn, effective_protocol=effective_protocol
             )
 
         if (bool(self.bili_transcode_fallback_ffmpeg)
@@ -435,11 +437,14 @@ class Bililive(DownloadBase):
 
         return True
 
-    async def _apply_origin_stream_rewrites(self, cdn: str, active_url: str, selected_qn: int):
-        """按上游 08222f3a 逻辑依次应用 cn-gotcha01 节点替换与强制真原画（去除 _bluray 等二压后缀并截断 sk）。"""
+    async def _apply_origin_stream_rewrites(self, cdn: str, active_url: str, selected_qn: int, effective_protocol=None):
+        """按配置契约依次应用 cn-gotcha01 节点替换与强制真原画（仅限 TS/FMP4 的 cn-gotcha01，且 qn >= 10000）。"""
         verified_healthy = None
+        original_url = active_url
+        protocol = effective_protocol if effective_protocol is not None else self.bili_protocol
+        is_cn01 = 'cn-gotcha01' in (cdn or '') or 'cn-gotcha01' in original_url
 
-        if self.bili_replace_cn01 and ('cn-gotcha01' in (cdn or '') or 'cn-gotcha01' in active_url):
+        if self.bili_replace_cn01 and is_cn01:
             for sid in _expand_cn01_replacements(self.bili_replace_cn01):
                 replaced = _replace_cn01_stream_url(active_url, sid)
                 if not replaced:
@@ -450,7 +455,13 @@ class Bililive(DownloadBase):
                     verified_healthy = healthy
                     break
 
-        if self.bili_force_source and selected_qn >= 10000 and selected_qn != 20000:
+        if (
+            self.bili_force_source
+            and protocol in ('hls_ts', 'hls_fmp4')
+            and is_cn01
+            and selected_qn >= 10000
+            and selected_qn != 20000
+        ):
             forced = _rewrite_force_source_url(active_url)
             if forced:
                 healthy = await self.acheck_url_healthy(forced)

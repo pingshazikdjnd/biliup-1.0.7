@@ -41,7 +41,7 @@ fn flush_tags_cache(
         }
         out.write_tag(&tag_header, &flv_tag_data, &previous_tag_size_bytes)?;
         segment.increase_size(11u64 + tag_header.data_size as u64 + 4u64);
-        *prev_timestamp = Some(prev_timestamp.map_or(tag_header.timestamp, |p| p.max(tag_header.timestamp)));
+        *prev_timestamp = Some(tag_header.timestamp);
     }
     Ok(())
 }
@@ -410,6 +410,30 @@ impl Connection {
             }
         }
     }
+
+    pub async fn read_remaining_with_limit(
+        mut self,
+        prefix: &[u8],
+        max_bytes: usize,
+    ) -> crate::downloader::error::Result<Bytes> {
+        let mut out = BytesMut::with_capacity(prefix.len() + self.buffer.len());
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(&self.buffer);
+        if out.len() > max_bytes {
+            return Err(crate::downloader::error::Error::Custom(format!(
+                "Initial response body exceeds {max_bytes} bytes limit"
+            )));
+        }
+        while let Some(chunk) = timeout(Duration::from_secs(30), self.resp.chunk()).await?? {
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(crate::downloader::error::Error::Custom(format!(
+                    "Initial response body exceeds {max_bytes} bytes limit"
+                )));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out.freeze())
+    }
 }
 
 #[cfg(test)]
@@ -540,6 +564,64 @@ mod tests {
         assert_eq!(keyframe_count, 1, "new segment must contain keyframe media");
 
         server.abort();
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn flush_tags_cache_records_last_written_timestamp_after_rollback() {
+        use super::{FlvFile, TagHeader, TagType, flush_tags_cache};
+        use bytes::Bytes;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!(
+            "biliup_flv_ts_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+        let prefix = temp.join("ts");
+        let file = LifecycleFile::new(prefix.to_str().unwrap(), "flv", None);
+        let mut out = FlvFile::new(file).unwrap();
+        let mut segment = Segmentable::default();
+        let mut prev_timestamp = None;
+        let mut cache = vec![
+            (
+                TagHeader {
+                    tag_type: TagType::Audio,
+                    data_size: 2,
+                    timestamp: 1000,
+                    stream_id: 0,
+                },
+                Bytes::from_static(&[0xaf, 0x01]),
+                Bytes::from_static(&13u32.to_be_bytes()),
+            ),
+            (
+                TagHeader {
+                    tag_type: TagType::Audio,
+                    data_size: 2,
+                    timestamp: 200,
+                    stream_id: 0,
+                },
+                Bytes::from_static(&[0xaf, 0x01]),
+                Bytes::from_static(&13u32.to_be_bytes()),
+            ),
+            (
+                TagHeader {
+                    tag_type: TagType::Audio,
+                    data_size: 2,
+                    timestamp: 240,
+                    stream_id: 0,
+                },
+                Bytes::from_static(&[0xaf, 0x01]),
+                Bytes::from_static(&13u32.to_be_bytes()),
+            ),
+        ];
+
+        flush_tags_cache(&mut out, &mut cache, &mut segment, &mut prev_timestamp).unwrap();
+        assert_eq!(prev_timestamp, Some(240));
+        drop(out);
         let _ = std::fs::remove_dir_all(&temp);
     }
 }

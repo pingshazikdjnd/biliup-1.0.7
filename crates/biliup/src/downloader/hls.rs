@@ -1,5 +1,6 @@
 use crate::downloader::error::Result;
 use crate::downloader::util::{LifecycleFile, Segmentable};
+use bytes::Bytes;
 use m3u8_rs::Playlist;
 
 use std::fs::File;
@@ -14,13 +15,27 @@ pub async fn download(
     url: &str,
     client: &StatelessClient,
     file: LifecycleFile,
+    splitting: Segmentable,
+) -> Result<()> {
+    download_with_initial_playlist(url, client, file, splitting, None).await
+}
+
+pub async fn download_with_initial_playlist(
+    url: &str,
+    client: &StatelessClient,
+    file: LifecycleFile,
     mut splitting: Segmentable,
+    initial_playlist: Option<Bytes>,
 ) -> Result<()> {
     info!("Downloading {}...", url);
-    let resp = client.retryable(url).await?;
-    info!("{}", resp.status());
-    // let mut resp = resp.bytes_stream();
-    let bytes = resp.bytes().await?;
+    let bytes = match initial_playlist {
+        Some(bytes) => bytes,
+        None => {
+            let resp = client.retryable(url).await?;
+            info!("{}", resp.status());
+            resp.bytes().await?
+        }
+    };
     let mut ts_file = TsFile::new(file)?;
 
     let mut media_url = Url::parse(url)?;
