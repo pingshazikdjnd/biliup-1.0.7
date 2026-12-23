@@ -595,7 +595,7 @@ mod tests {
                     stream_id: 0,
                 },
                 Bytes::from_static(&[0xaf, 0x01]),
-                Bytes::from_static(&13u32.to_be_bytes()),
+                Bytes::from_static(&[0, 0, 0, 13]),
             ),
             (
                 TagHeader {
@@ -605,7 +605,7 @@ mod tests {
                     stream_id: 0,
                 },
                 Bytes::from_static(&[0xaf, 0x01]),
-                Bytes::from_static(&13u32.to_be_bytes()),
+                Bytes::from_static(&[0, 0, 0, 13]),
             ),
             (
                 TagHeader {
@@ -615,7 +615,7 @@ mod tests {
                     stream_id: 0,
                 },
                 Bytes::from_static(&[0xaf, 0x01]),
-                Bytes::from_static(&13u32.to_be_bytes()),
+                Bytes::from_static(&[0, 0, 0, 13]),
             ),
         ];
 
