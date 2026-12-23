@@ -122,7 +122,7 @@ pnpm run build
 ### Python 后端（改动 `biliup/`, `tests/`, `pyproject.toml`）
 本地运行单测（纯 Python 不产生 `target/` 缓存），或推送后由云端 `check.yml`（`scope=python`）结合最新 `stream_gears` 全量验证：
 ```bash
-pytest
+pytest tests
 # 或针对改动模块运行对应测试集，例如：
 pytest tests/test_p0_p1_fullstack_fixes.py tests/test_pr2_web_auth.py
 ```
