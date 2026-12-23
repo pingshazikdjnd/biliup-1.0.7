@@ -85,15 +85,30 @@
   - 根目录 `package.json`（`name: "biliup"`）是唯一 SemVer 版本源；`pnpm run version-packages` 会通过 `.github/scripts/sync-version.mjs` 自动同步 `crates/stream-gears/Cargo.toml`、`tauri-app/*`、`Cargo.lock`、`CHANGELOG.md`、`docs/content/docs/guide/CHANGELOG.md` 和 `app/changelog.generated.json`。
   - **禁止**在普通功能/修复 PR 中手改版本号或 `app/changelog.generated.json`；只需遵循 Conventional Commits（`feat:` / `fix:` / `chore:` 等）。
   - `crates/biliup` 与 `crates/biliup-cli` 保持独立版本号，不受根同步脚本管控。
-- **CI 触发注意点**：`.github/workflows/ci.yml` 默认**不会**在普通 PR 或分支 push 时自动执行，仅在推送匹配 `v*` 的 tag 时由 `build-release.yml` 调用（同时会触发桌面端打包与 GitHub Release 发布），或通过 `workflow_dispatch` 手动触发。因此**合并 PR 前必须在本地跑完对应校验**，不能指望 PR CI 兜底。
+- **CI 分层触发机制**：
+  - **轻量校验 CI（`.github/workflows/check.yml`）**：在面向 `dev-1.0.7` / `master` 的普通 PR（自动跳过 `changeset-release/*`）按改动路径自动运行，也支持在任意分支通过 `workflow_dispatch` 手动触发（`gh workflow run check.yml --ref <branch> -f scope=<all|rust|python|frontend|scripts>`），负责 Rust 编译测试（`cargo check/test --workspace --exclude tauri-app`）、Python `pytest`（含 `maturin develop` 编译 `stream_gears`）、前端 `tsc/lint/build` 以及 `.github/scripts/` 单测。
+  - **全平台构建与发版 CI（`.github/workflows/ci.yml` / `.github/workflows/build-release.yml`）**：默认**不会**在普通 PR 或分支 push 时执行，仅在推送 `v*` tag（或手动 `workflow_dispatch`）时触发全平台 wheel 与 Windows 桌面端安装包构建发布。
 
 ---
 
-## 6. 变更前后的本地验证清单
+## 6. 变更前后的云端与本地验证清单
 
-按本次改动涉及的模块运行对应命令：
+> **缓存控制原则**：为了避免本地反复生成数 GB 的 Rust `target/` 编译缓存，**改动 Rust 代码后默认不要在本地执行 `cargo` / `maturin` 编译**，优先推送分支交给云端 `.github/workflows/check.yml` 完成编译与单测，并通过 `gh run watch` / `gh pr checks` 查看结果与错误日志。仅在用户明确要求本地编译排查时才在本地执行，且验证完毕后必须运行 `pnpm run clean:heavy` 清理 `target/`。
+
+按本次改动涉及的模块选择对应验证方式：
+
+### Rust / PyO3（改动 `crates/`, `Cargo.toml`, `Cargo.lock`）— 默认走云端校验
+推送当前分支后触发云端轻量校验（或打开 PR 自动触发）：
+```bash
+git push -u origin <branch>
+gh workflow run check.yml --ref <branch> -f scope=rust
+# 若同时改了 PyO3 导出或 Python 调用方，使用 -f scope=all（或同时跑 python）
+gh run watch
+```
+> 仅在用户明确要求本地编译时执行 `cargo check --workspace` / `cargo test --workspace`，验证结束后立即执行 `pnpm run clean:heavy` 清理 `target/`。
 
 ### 前端（改动 `app/`, `package.json`, `next.config.js`, `tsconfig.json`）
+本地（`pnpm run build` 完成后会自动清理 `.next` 与 `out`，不留存量缓存）或云端 `check.yml`（`scope=frontend`）：
 ```bash
 pnpm exec tsc --noEmit
 pnpm run lint
@@ -104,22 +119,18 @@ pnpm run build
 2. 打开 `OverrideModal` / `TemplateModal` 内的 `Form.Select` 及 `Popconfirm`（如 `AvatarCard` 删除确认）、`/job` 的 `AutoComplete` → 点击外部均正常收起。
 3. 触发一次 `Toast.success` / `Toast.error`（如保存配置、登录校验）和 `Notification.error` → 弹窗正常显示且不阻断后续逻辑（特别是 `/login` 登录成功后的 `router.push('/')`）。
 
-### Python 后端（改动 `biliup/`, `pyproject.toml`）
+### Python 后端（改动 `biliup/`, `tests/`, `pyproject.toml`）
+本地运行单测（纯 Python 不产生 `target/` 缓存），或推送后由云端 `check.yml`（`scope=python`）结合最新 `stream_gears` 全量验证：
 ```bash
-pytest
+pytest tests
 # 或针对改动模块运行对应测试集，例如：
 pytest tests/test_p0_p1_fullstack_fixes.py tests/test_pr2_web_auth.py
 ```
 
-### Rust / PyO3（改动 `crates/`, `Cargo.toml`）
-```bash
-cargo check --workspace
-cargo test --workspace
-```
-
 ### 发布脚本（改动 `.github/scripts/`）
+本地或云端 `check.yml`（`scope=scripts`）：
 ```bash
-node --test .github/scripts/override-release-version.test.mjs
+node --test .github/scripts/*.test.mjs
 ```
 
 ---
