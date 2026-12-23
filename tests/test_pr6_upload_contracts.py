@@ -441,6 +441,25 @@ class TestPR6UploadContracts(unittest.IsolatedAsyncioTestCase):
         finally:
             sync_bili._BiliBili__session.close()
 
+        # 3b. bili_webup_sync accepts tid_v2 (for download.py signature filtering) and only submits when set
+        sync_up = sync_mod.BiliWebAsync('p', base_data, tid=171, tid_v2=2001)
+        self.assertEqual(sync_up.tid_v2, 2001)
+        submitted_payloads = []
+        sync_submit_bili = sync_mod.BiliBili(sync_mod.Data())
+        try:
+            with patch.object(sync_submit_bili._BiliBili__session, 'get', return_value=types.SimpleNamespace(json=lambda: {})), \
+                 patch.object(
+                     sync_submit_bili,
+                     'submit_web',
+                     side_effect=lambda payload, edit=False: (submitted_payloads.append(dict(payload)), {'code': 0})[1],
+                 ):
+                sync_submit_bili.submit(submit_api='web', videos=sync_mod.Data(title='no-v2', tid=171))
+                sync_submit_bili.submit(submit_api='web', videos=sync_mod.Data(title='with-v2', tid=171, tid_v2=2001))
+            self.assertNotIn('tid_v2', submitted_payloads[0])
+            self.assertEqual(submitted_payloads[1]['tid_v2'], 2001)
+        finally:
+            sync_submit_bili._BiliBili__session.close()
+
         # 4. bilibili bili_force_source restricted to TS/FMP4 cn-gotcha01 streams
         plugin = object.__new__(bili_live_mod.Bililive)
         plugin.bili_replace_cn01 = ['cn-jxnc-cm-01-16']
