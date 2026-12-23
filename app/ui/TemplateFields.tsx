@@ -100,6 +100,21 @@ const TemplateFields: React.FC<FormFCChild<StudioEntity & { isDtime: boolean }>>
         label="互动设置"
       />
       <Input field="dynamic" label="粉丝动态" style={{ width: 464 }} />
+      <Form.InputNumber
+        field="tid_v2"
+        label="新版分区 ID（tid_v2）"
+        placeholder="留空不提交（可选）"
+        min={0}
+        max={4294967295}
+        precision={0}
+        style={{ width: 250 }}
+        showClear
+        extraText={
+          <div style={{ fontSize: 14 }}>
+            可选，用于兼容 B 站新版分区体系；留空时仅提交上方传统分区（tid）。
+          </div>
+        }
+      />
       <Form.Select
         field="uploader"
         label="上传插件"

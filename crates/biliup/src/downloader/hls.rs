@@ -1,5 +1,6 @@
 use crate::downloader::error::Result;
 use crate::downloader::util::{LifecycleFile, Segmentable};
+use bytes::Bytes;
 use m3u8_rs::Playlist;
 
 use std::fs::File;
@@ -14,13 +15,27 @@ pub async fn download(
     url: &str,
     client: &StatelessClient,
     file: LifecycleFile,
+    splitting: Segmentable,
+) -> Result<()> {
+    download_with_initial_playlist(url, client, file, splitting, None).await
+}
+
+pub async fn download_with_initial_playlist(
+    url: &str,
+    client: &StatelessClient,
+    file: LifecycleFile,
     mut splitting: Segmentable,
+    initial_playlist: Option<Bytes>,
 ) -> Result<()> {
     info!("Downloading {}...", url);
-    let resp = client.retryable(url).await?;
-    info!("{}", resp.status());
-    // let mut resp = resp.bytes_stream();
-    let bytes = resp.bytes().await?;
+    let bytes = match initial_playlist {
+        Some(bytes) => bytes,
+        None => {
+            let resp = client.retryable(url).await?;
+            info!("{}", resp.status());
+            resp.bytes().await?
+        }
+    };
     let mut ts_file = TsFile::new(file)?;
 
     let mut media_url = Url::parse(url)?;
@@ -54,7 +69,7 @@ pub async fn download(
             )));
         }
     };
-    let mut previous_last_segment = 0;
+    let mut previous_last_segment: Option<u64> = None;
     let mut last_progress = Instant::now();
     let mut parse_errors: u32 = 0;
     loop {
@@ -66,8 +81,10 @@ pub async fn download(
         let mut downloaded_any = false;
         let total_segments = pl.segments.len();
         for (idx, segment) in pl.segments.iter().enumerate() {
-            if seq > previous_last_segment {
-                if (previous_last_segment > 0) && (seq > (previous_last_segment + 1)) {
+            if previous_last_segment.is_none_or(|prev| seq > prev) {
+                if let Some(prev) = previous_last_segment
+                    && seq > prev.saturating_add(1)
+                {
                     warn!("SEGMENT INFO SKIPPED");
                 }
                 debug!("Yield segment");
@@ -89,7 +106,7 @@ pub async fn download(
                     ts_file.create_new()?;
                     splitting.reset();
                 }
-                previous_last_segment = seq;
+                previous_last_segment = Some(seq);
                 downloaded_any = true;
             }
             seq += 1;

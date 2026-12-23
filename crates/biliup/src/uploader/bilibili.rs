@@ -31,6 +31,11 @@ pub struct Studio {
     #[builder(default = 171)]
     pub tid: u16,
 
+    /// 新版投稿分区 tid_v2（可选；不设置时不提交该字段）
+    #[cfg_attr(feature = "cli", clap(long))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tid_v2: Option<u32>,
+
     /// 视频封面
     #[cfg_attr(feature = "cli", clap(long, default_value_t))]
     pub cover: String,
@@ -782,5 +787,25 @@ mod tests {
         assert!(header_str.contains("SESSDATA=sess_val"), "{header_str}");
         assert!(header_str.contains("bili_jct=jct_val"), "{header_str}");
         assert!(header_str.contains("DedeUserID=123456"), "{header_str}");
+    }
+
+    #[test]
+    fn studio_tid_v2_serialization_is_optional() {
+        let without_v2 = super::Studio::builder()
+            .title("demo")
+            .desc_v2(None)
+            .videos(vec![])
+            .build();
+        let val_without = serde_json::to_value(&without_v2).unwrap();
+        assert!(val_without.get("tid_v2").is_none());
+
+        let with_v2 = super::Studio::builder()
+            .title("demo")
+            .tid_v2(Some(2001))
+            .desc_v2(None)
+            .videos(vec![])
+            .build();
+        let val_with = serde_json::to_value(&with_v2).unwrap();
+        assert_eq!(val_with.get("tid_v2"), Some(&json!(2001)));
     }
 }

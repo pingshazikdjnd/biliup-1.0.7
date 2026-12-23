@@ -27,6 +27,31 @@ from ..engine import Plugin
 from ..engine.upload import UploadBase, logger
 
 
+_UPOS_PRESET_LINES = {
+    'bda': ("upcdn=bda&probe_version=20221109", "//upos-cs-upcdnbda.bilivideo.com/OK", 'bda'),
+    'bda2': ("upcdn=bda2&probe_version=20221109", "//upos-cs-upcdnbda2.bilivideo.com/OK", 'bda2'),
+    'cs-bda2': ("upcdn=bda2&probe_version=20221109", "//upos-cs-upcdnbda2.bilivideo.com/OK", 'bda2'),
+    'ws': ("upcdn=ws&probe_version=20221109", "//upos-cs-upcdnws.bilivideo.com/OK", 'ws'),
+    'qn': ("upcdn=qn&probe_version=20221109", "//upos-cs-upcdnqn.bilivideo.com/OK", 'qn'),
+    'cs-qn': ("upcdn=qn&probe_version=20221109", "//upos-cs-upcdnqn.bilivideo.com/OK", 'qn'),
+    'bldsa': ("upcdn=bldsa&probe_version=20221109", "//upos-cs-upcdnbldsa.bilivideo.com/OK", 'bldsa'),
+    'cnbldsa': ("zone=cs&upcdn=cnbldsa&probe_version=20221109", "//upos-cs-upcdnbldsa.bilivideo.cn/OK", 'cnbldsa'),
+    'andsa': ("zone=cs&upcdn=andsa&probe_version=20221109", "//c3350892csdsa.anitama.cn/OK", 'andsa'),
+    'atdsa': ("zone=cs&upcdn=atdsa&probe_version=20221109", "//c3350892csdsa.anitama.net/OK", 'atdsa'),
+    'cnbd': ("probe_version=20221109&upcdn=cnbd&zone=cs", "//upos-cs-upcdnbd.bilivideo.cn/OK", 'cnbd'),
+    'anbd': ("probe_version=20221109&upcdn=anbd&zone=cs", "//c3350892csbd.anitama.cn/OK", 'anbd'),
+    'atbd': ("probe_version=20221109&upcdn=atbd&zone=cs", "//c3350892csbd.anitama.net/OK", 'atbd'),
+    'tx': ("upcdn=tx&probe_version=20221109", "//upos-cs-upcdntx.bilivideo.com/OK", 'tx'),
+    'cntx': ("zone=cs&upcdn=cntx&probe_version=20221109", "//upos-cs-upcdntx.bilivideo.cn/OK", 'cntx'),
+    'antx': ("zone=cs&upcdn=antx&probe_version=20221109", "//c3350892cstx.anitama.cn/OK", 'antx'),
+    'attx': ("zone=cs&upcdn=attx&probe_version=20221109", "//c3350892cstx.anitama.net/OK", 'attx'),
+    'txa': ("upcdn=txa&probe_version=20221109", "//upos-cs-upcdntxa.bilivideo.com/OK", 'txa'),
+    'alia': ("zone=cs&upcdn=alia&probe_version=20221109", "//upos-cs-upcdnalia.bilivideo.com/OK", 'alia'),
+    'estx': ("probe_version=20250923&upcdn=estx&zone=cs", "//e17962d5cstx.esheep.com/OK", 'estx'),
+    'akbd': ("probe_version=20250923&upcdn=akbd&zone=cs", "//bb27c891csbd.aikobo.cn/OK", 'akbd'),
+}
+
+
 @Plugin.upload(platform="bili_web")
 class BiliWeb(UploadBase):
     def __init__(
@@ -58,6 +83,7 @@ class BiliWeb(UploadBase):
         up_close_reply=0,
         up_selection_reply=0,
         up_close_danmu=0,
+        tid_v2: Optional[int] = None,
     ):
         """
         :param principal:
@@ -88,6 +114,7 @@ class BiliWeb(UploadBase):
         self.submit_api = submit_api or 'web'
         self.threads = threads
         self.tid = tid
+        self.tid_v2 = tid_v2
         self.tags = tags
         if cover_path:
             self.cover_path = cover_path
@@ -161,6 +188,7 @@ class BiliWeb(UploadBase):
                 video.source = self.copyright_source if self.copyright_source else (self.data.get("url") or "")  # 添加转载地址说明
             # 设置视频分区,默认为174 生活，其他分区
             video.tid = self.tid
+            video.tid_v2 = self.tid_v2
             video.set_tag(self.tags)
             if self.dtime:
                 video.delay_time(int(time.time()) + self.dtime)
@@ -505,39 +533,20 @@ class BiliBili:
         bos: {"os":"bos","query":"bucket=bvcupcdnboshb&probe_version=20221109",
         "probe_url":"??"}
         """
-        preferred_upos_cdn = None
         if not self._auto_os:
-            if lines == 'bda':
-                self._auto_os = {"os": "upos", "query": "upcdn=bda&probe_version=20221109",
-                                 "probe_url": "//upos-cs-upcdnbda.bilivideo.com/OK"}
-                preferred_upos_cdn = 'bda'
-            elif lines in {'bda2', 'cs-bda2'}:
-                self._auto_os = {"os": "upos", "query": "upcdn=bda2&probe_version=20221109",
-                                 "probe_url": "//upos-cs-upcdnbda2.bilivideo.com/OK"}
-                preferred_upos_cdn = 'bda2'
-            elif lines == 'ws':
-                self._auto_os = {"os": "upos", "query": "upcdn=ws&probe_version=20221109",
-                                 "probe_url": "//upos-cs-upcdnws.bilivideo.com/OK"}
-                preferred_upos_cdn = 'ws'
-            elif lines in {'qn', 'cs-qn'}:
-                self._auto_os = {"os": "upos", "query": "upcdn=qn&probe_version=20221109",
-                                 "probe_url": "//upos-cs-upcdnqn.bilivideo.com/OK"}
-                preferred_upos_cdn = 'qn'
-            elif lines == 'bldsa':
-                self._auto_os = {"os": "upos", "query": "upcdn=bldsa&probe_version=20221109",
-                                 "probe_url": "//upos-cs-upcdnbldsa.bilivideo.com/OK"}
-                preferred_upos_cdn = 'bldsa'
-            elif lines == 'tx':
-                self._auto_os = {"os": "upos", "query": "upcdn=tx&probe_version=20221109",
-                                 "probe_url": "//upos-cs-upcdntx.bilivideo.com/OK"}
-                preferred_upos_cdn = 'tx'
-            elif lines == 'txa':
-                self._auto_os = {"os": "upos", "query": "upcdn=txa&probe_version=20221109",
-                                 "probe_url": "//upos-cs-upcdntxa.bilivideo.com/OK"}
-                preferred_upos_cdn = 'txa'
+            preset = _UPOS_PRESET_LINES.get(lines)
+            if preset is not None:
+                query_str, probe_url_str, preferred_upos_cdn = preset
+                self._auto_os = {
+                    "os": "upos",
+                    "query": query_str,
+                    "probe_url": probe_url_str,
+                    "preferred_upos_cdn": preferred_upos_cdn,
+                }
             else:
                 self._auto_os = self.probe()
             logger.info(f"线路选择 => {self._auto_os['os']}: {self._auto_os['query']}. time: {self._auto_os.get('cost')}")
+        preferred_upos_cdn = self._auto_os.get("preferred_upos_cdn")
         if self._auto_os['os'] == 'upos':
             upload = self.upos
         # elif self._auto_os['os'] == 'cos':
@@ -568,16 +577,30 @@ class BiliBili:
             logger.debug(f"preupload: {ret}")
             if preferred_upos_cdn:
                 original_endpoint: str = ret['endpoint']
-                if re.match(r'//upos-(sz|cs)-upcdn(bda2|ws|qn)\.bilivideo\.com', original_endpoint):
-                    if re.match(r'bda2|qn|ws', preferred_upos_cdn):
+                probe_url: str = self._auto_os.get('probe_url') or ''
+                if probe_url and (not original_endpoint or original_endpoint not in probe_url):
+                    matched_endpoint = next(
+                        (ep for ep in (ret.get('endpoints') or []) if ep and ep in probe_url),
+                        None,
+                    )
+                    if matched_endpoint:
+                        logger.debug(
+                            f"Preferred UpOS CDN {preferred_upos_cdn}: {original_endpoint} => {matched_endpoint}"
+                        )
+                        ret['endpoint'] = matched_endpoint
+                    elif (
+                        re.match(r'//upos-(sz|cs)-upcdn(bda2|ws|qn)\.bilivideo\.com', original_endpoint)
+                        and re.fullmatch(r'bda2|qn|ws', preferred_upos_cdn)
+                    ):
                         logger.debug(f"Preferred UpOS CDN: {preferred_upos_cdn}")
                         new_endpoint = re.sub(r'upcdn(bda2|qn|ws)', f'upcdn{preferred_upos_cdn}', original_endpoint)
                         logger.debug(f"{original_endpoint} => {new_endpoint}")
                         ret['endpoint'] = new_endpoint
                     else:
-                        logger.error(f"Unrecognized preferred_upos_cdn: {preferred_upos_cdn}")
-                else:
-                    logger.warning(f"Assigned UpOS endpoint {original_endpoint} was never seen before, something else might have changed, so will not modify it")
+                        logger.warning(
+                            f"Preferred UpOS CDN {preferred_upos_cdn} endpoint not found in preupload endpoints "
+                            f"(assigned={original_endpoint}), keeping assigned endpoint"
+                        )
             return asyncio.run(upload(f, total_size, ret, tasks=tasks))
 
     async def cos(self, file, total_size, ret, chunk_size=10485760, tasks=3, internal=False):
@@ -810,6 +833,8 @@ class BiliBili:
 
     def _build_submit_payload(self):
         payload = asdict(self.video)
+        if payload.get('tid_v2') is None:
+            payload.pop('tid_v2', None)
         raw_extra = payload.pop('extra_fields', '')
         parsed_extra = None
         if isinstance(raw_extra, str) and raw_extra.strip():
@@ -1092,6 +1117,7 @@ class Data:
     up_selection_reply: bool = False
     up_close_danmu: bool = False
     open_subtitle: InitVar[bool] = False
+    tid_v2: Optional[int] = None
 
     # interactive: int = 0
 

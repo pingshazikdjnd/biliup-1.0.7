@@ -184,33 +184,23 @@ class TestPR6UploadContracts(unittest.IsolatedAsyncioTestCase):
         self.assertIs(captured_videos[0].up_selection_reply, False)
         self.assertIs(captured_videos[0].up_close_danmu, True)
 
-    def test_biliuprs_season_matches_non_first_archive_with_dtime(self):
+    def test_biliuprs_season_matches_exact_aid_from_stream_gears_result(self):
         cookie_path = os.path.join(self._tmpdir.name, 'cookie.json')
         with open(cookie_path, 'w', encoding='utf-8') as f:
             json.dump({'cookie_info': {'cookies': [{'name': 'bili_jct', 'value': 'csrf_1'}]}}, f)
 
-        now_ts = int(time.time())
+        # 同名稿件存在多个，但必须精确命中 stream_gears.upload 返回的 aid=1003
         archives_payload = {
             'code': 0,
             'data': {
                 'arc_audits': [
                     {
-                        'Archive': {'aid': 1001, 'title': 'Unrelated Stream', 'ctime': now_ts},
-                        'cid_list': [2001],
-                        'Videos': [],
-                    },
-                    {
-                        'Archive': {'aid': 1002, 'title': 'My Stream Title', 'ctime': now_ts - 600},
+                        'Archive': {'aid': 1002, 'title': 'My Stream Title'},
                         'cid_list': [2002],
                         'Videos': [],
                     },
                     {
-                        'Archive': {'aid': 1004, 'title': 'My Stream Title', 'ctime': now_ts - 8},
-                        'cid_list': [],
-                        'Videos': [{}],
-                    },
-                    {
-                        'Archive': {'aid': 1003, 'title': 'My Stream Title', 'ctime': now_ts - 5},
+                        'Archive': {'aid': 1003, 'title': 'My Stream Title'},
                         'cid_list': [2003],
                         'Videos': [],
                     },
@@ -219,47 +209,60 @@ class TestPR6UploadContracts(unittest.IsolatedAsyncioTestCase):
         }
 
         added_seasons = []
-        session_headers = {}
 
         class FakeSession:
             def __init__(self):
                 self.cookies = requests.cookies.RequestsCookieJar()
-                self.headers = session_headers
+                self.headers = {}
 
             def get(self, url, params=None, timeout=None):
                 return types.SimpleNamespace(json=lambda: archives_payload)
 
-        class FakeSeasonBili:
+            def close(self):
+                pass
+
+        class FakeSeasonBili(webup_mod.BiliBili):
             def __init__(self, video):
+                super().__init__(video)
                 self._BiliBili__session = FakeSession()
                 self._BiliBili__bili_jct = None
 
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                pass
-
             def add_to_season(self, section_id, episodes):
-                added_seasons.append((section_id, episodes, dict(session_headers)))
+                added_seasons.append((section_id, episodes, self._BiliBili__bili_jct))
                 return {'code': 0}
 
         class FakeConn:
+            def __init__(self, shared_messages):
+                self._messages = shared_messages
+
+            def send(self, msg):
+                self._messages.append(msg)
+
             def poll(self):
-                return False
+                return len(self._messages) > 0
+
+            def recv(self):
+                return self._messages.pop(0)
 
             def close(self):
                 pass
 
         class FakeProcess:
-            def __init__(self, **kwargs):
+            def __init__(self, target=None, args=(), kwargs=None, **extra):
+                self._target = target
+                self._args = args
+                self._kwargs = kwargs or {}
                 self.exitcode = 0
 
             def start(self):
-                pass
+                self._target(*self._args, **self._kwargs)
 
             def join(self):
                 pass
+
+        pipe_buffer = []
+        parent_conn = FakeConn(pipe_buffer)
+        child_conn = FakeConn(pipe_buffer)
 
         up = biliuprs_mod.BiliWeb(
             'streamer_a',
@@ -269,22 +272,301 @@ class TestPR6UploadContracts(unittest.IsolatedAsyncioTestCase):
             section_id=5566,
         )
         file_item = UploadBase.FileInfo(video='demo.flv', danmaku=None)
-        with patch.object(biliuprs_mod.mp, 'Pipe', return_value=(FakeConn(), FakeConn())), \
+        with patch.object(biliuprs_mod.mp, 'Pipe', return_value=(parent_conn, child_conn)), \
              patch.object(biliuprs_mod.mp, 'get_context', return_value=types.SimpleNamespace(Process=FakeProcess)), \
-             patch.object(biliuprs_mod.time, 'sleep'), \
+             patch.object(biliuprs_mod.stream_gears, 'upload', return_value={'aid': 1003, 'bvid': 'BV1test1003'}), \
+             patch.object(webup_mod.time, 'sleep'), \
              patch.object(webup_mod, 'BiliBili', FakeSeasonBili):
             res = up.upload([file_item])
 
         self.assertEqual(res, [file_item])
         self.assertEqual(len(added_seasons), 1)
-        sec_id, episodes, hdrs = added_seasons[0]
+        sec_id, episodes, csrf = added_seasons[0]
         self.assertEqual(sec_id, 5566)
+        self.assertEqual(csrf, 'csrf_1')
         self.assertEqual(
             episodes,
             [{'aid': 1003, 'cid': 2003, 'title': 'My Stream Title', 'charging_pay': 0}],
         )
-        self.assertEqual(hdrs.get('Origin'), 'https://member.bilibili.com')
-        self.assertIn('member.bilibili.com', hdrs.get('Referer', ''))
+
+    def test_upload_lines_tid_v2_and_stream_gears_result_pipe(self):
+        # 1. stream_gears_upload 映射新线路并回传 aid/bvid
+        sent = []
+
+        class RecordingConn:
+            def send(self, msg):
+                sent.append(msg)
+
+            def close(self):
+                pass
+
+        fake_lines = types.SimpleNamespace(
+            Cnbldsa='LINE_CNBLDSA',
+            Estx='LINE_ESTX',
+            Akbd='LINE_AKBD',
+        )
+        captured_kw = {}
+
+        def fake_sg_upload(*a, **kw):
+            captured_kw.update(kw)
+            return {'aid': 998877, 'bvid': 'BV1new'}
+
+        with patch.object(biliuprs_mod.stream_gears, 'UploadLine', fake_lines), \
+             patch.object(biliuprs_mod.stream_gears, 'upload', side_effect=fake_sg_upload):
+            biliuprs_mod.stream_gears_upload(
+                RecordingConn(),
+                'cnbldsa',
+                video_path=['a.flv'],
+                tid_v2=2001,
+            )
+        self.assertEqual(captured_kw['line'], 'LINE_CNBLDSA')
+        self.assertEqual(captured_kw['tid_v2'], 2001)
+        self.assertEqual(sent, [{'ok': True, 'result': {'aid': 998877, 'bvid': 'BV1new'}}])
+
+        # 2. bili_webup._build_submit_payload 仅在设置 tid_v2 时提交该字段
+        data_without = webup_mod.Data(title='t1', tid=171)
+        bili_without = webup_mod.BiliBili(data_without)
+        self.assertNotIn('tid_v2', bili_without._build_submit_payload())
+        bili_without.close()
+
+        data_with = webup_mod.Data(title='t2', tid=171, tid_v2=2001)
+        bili_with = webup_mod.BiliBili(data_with)
+        self.assertEqual(bili_with._build_submit_payload()['tid_v2'], 2001)
+        bili_with.close()
+
+        # 3. bilibili 原画选流改写（cn-gotcha01 替换 + force_source 去二压后缀与 sk 截断）
+        import biliup.plugins.bilibili as bili_live_mod
+
+        replaced = bili_live_mod._replace_cn01_stream_url(
+            'https://d1--cn-gotcha01.bilivideo.com/live-bvc/1/live_1_2_bluray.m3u8?sk=0123456789abcdef0123456789abcdef9999&suffix=bluray',
+            'cn-jxnc-cm-01-16',
+        )
+        self.assertTrue(replaced.startswith('https://cn-jxnc-cm-01-16.bilivideo.com/live-bvc/1/'))
+        forced = bili_live_mod._rewrite_force_source_url(replaced)
+        self.assertIn('/live_1_2.m3u8?', forced)
+        self.assertIn('sk=0123456789abcdef0123456789abcdef&', forced)
+        self.assertIsNone(
+            bili_live_mod._rewrite_force_source_url(
+                'https://cn-jxnc-cm-01-16.bilivideo.com/live-bvc/1/live_1_2.m3u8?suffix=origin'
+            )
+        )
+
+    def test_review_fixes_positional_api_endpoint_fallback_sync_lines_and_force_source_scope(self):
+        import biliup.plugins.stream_gears as sg_mod
+        import biliup.plugins.bili_webup_sync as sync_mod
+        import biliup.plugins.bilibili as bili_live_mod
+
+        # 1. Positional constructor compatibility after appending tid_v2 at the end
+        base_data = self._base_data()
+        u_rs = biliuprs_mod.BiliWeb(
+            'p', base_data, None, 2, None, None, '', 'AUTO', 3, 171, ['tagA'], 'cover.jpg', 'desc'
+        )
+        self.assertEqual(u_rs.tid, 171)
+        self.assertEqual(u_rs.tags, ['tagA'])
+        self.assertIsNone(u_rs.tid_v2)
+
+        u_sg = sg_mod.BiliWeb(
+            'p', base_data, None, 2, None, None, '', 'AUTO', 3, 171, ['tagB'], 'cover.jpg', 'desc'
+        )
+        self.assertEqual(u_sg.tid, 171)
+        self.assertEqual(u_sg.tags, ['tagB'])
+        self.assertIsNone(u_sg.tid_v2)
+
+        u_web = webup_mod.BiliWeb(
+            'p', base_data, None, 'cookies.json', 'web', 2, None, None, '', 'AUTO', 3, 171, ['tagC']
+        )
+        self.assertEqual(u_web.tid, 171)
+        self.assertEqual(u_web.tags, ['tagC'])
+        self.assertIsNone(u_web.tid_v2)
+
+        # 2. bili_webup endpoint correction honors new presets via probe_url + endpoints
+        with tempfile.TemporaryDirectory() as tmpdir:
+            video_path = os.path.join(tmpdir, 'sample.mp4')
+            with open(video_path, 'wb') as f:
+                f.write(b'1234')
+            bili = webup_mod.BiliBili(webup_mod.Data(title='ep-test', tid=171))
+            captured_ret = {}
+
+            async def fake_upos(file_obj, total_size, ret, tasks=3):
+                captured_ret.update(ret)
+                return {'filename': 'ok', 'title': 'sample', 'desc': ''}
+
+            preupload_resp = types.SimpleNamespace(
+                json=lambda: {
+                    'endpoint': '//upos-cs-upcdnbda2.bilivideo.com',
+                    'endpoints': [
+                        '//upos-cs-upcdnbda2.bilivideo.com',
+                        '//upos-cs-upcdnbldsa.bilivideo.cn',
+                    ],
+                    'auth': 'a',
+                    'biz_id': 1,
+                    'chunk_size': 4,
+                    'upos_uri': 'upos://bucket/sample.mp4',
+                }
+            )
+            try:
+                with patch.object(bili._BiliBili__session, 'get', return_value=preupload_resp), \
+                     patch.object(bili, 'upos', side_effect=fake_upos):
+                    bili.upload_file(video_path, lines='cnbldsa', tasks=1)
+                    self.assertEqual(captured_ret['endpoint'], '//upos-cs-upcdnbldsa.bilivideo.cn')
+                    # Second upload on the same client must still preserve preferred_upos_cdn
+                    captured_ret.clear()
+                    bili.upload_file(video_path, lines='cnbldsa', tasks=1)
+                    self.assertEqual(captured_ret['endpoint'], '//upos-cs-upcdnbldsa.bilivideo.cn')
+            finally:
+                bili.close()
+
+        # 3. bili_webup_sync recognizes newly added presets without falling back to probe()
+        self.assertIn('cnbldsa', sync_mod._UPOS_PRESET_LINES)
+        self.assertIn('estx', sync_mod._UPOS_PRESET_LINES)
+        self.assertIn('akbd', sync_mod._UPOS_PRESET_LINES)
+        sync_bili = sync_mod.BiliBili(sync_mod.Data())
+        stop_ev = sync_mod.threading.Event()
+        try:
+            with patch.object(sync_bili, 'probe', side_effect=AssertionError('should not probe preset line')), \
+                 patch.object(
+                     sync_bili._BiliBili__session,
+                     'get',
+                     return_value=types.SimpleNamespace(json=lambda: {}),
+                 ):
+                sync_bili.upload_stream(
+                    sync_mod.queue.SimpleQueue(),
+                    'seg.flv',
+                    4,
+                    lines='cnbldsa',
+                    stop_event=stop_ev,
+                )
+            self.assertTrue(stop_ev.is_set())
+            self.assertEqual(sync_bili._auto_os['probe_url'], '//upos-cs-upcdnbldsa.bilivideo.cn/OK')
+        finally:
+            sync_bili._BiliBili__session.close()
+
+        # 3b. bili_webup_sync propagates tid_v2 through BiliWebAsync.upload() into submitted payload
+        submitted_payloads = []
+        captured_videos = []
+
+        class FakeSyncBili(sync_mod.BiliBili):
+            def login(self, persistence_path, user_cookie):
+                pass
+
+            def upload_stream(
+                self,
+                stream_queue,
+                file_name,
+                total_size,
+                lines='AUTO',
+                videos=None,
+                stop_event=None,
+                file_name_callback=None,
+                submit_api=None,
+                cancel_event=None,
+            ):
+                captured_videos.append(videos)
+                with patch.object(
+                    self._BiliBili__session,
+                    'get',
+                    return_value=types.SimpleNamespace(json=lambda: {}),
+                ), patch.object(
+                    self,
+                    'submit_web',
+                    side_effect=lambda payload, edit=False: (
+                        submitted_payloads.append(dict(payload)),
+                        {'code': 0},
+                    )[1],
+                ):
+                    self.submit(submit_api='web', videos=videos)
+                self._BiliBili__session.close()
+
+        with patch.object(sync_mod, 'BiliBili', FakeSyncBili):
+            for tid_v2_val in (None, 2001):
+                vq = sync_mod.queue.SimpleQueue()
+                vq.put(b'x' * 16)
+                vq.put(None)
+                sync_up = sync_mod.BiliWebAsync(
+                    'p',
+                    base_data,
+                    tid=171,
+                    video_queue=vq,
+                    tid_v2=tid_v2_val,
+                )
+                sync_up.upload(
+                    total_size=16,
+                    stop_event=sync_mod.threading.Event(),
+                    output_prefix='seg',
+                )
+
+        self.assertIsNone(captured_videos[0].tid_v2)
+        self.assertNotIn('tid_v2', submitted_payloads[0])
+        self.assertEqual(captured_videos[1].tid_v2, 2001)
+        self.assertEqual(submitted_payloads[1]['tid_v2'], 2001)
+
+        # 4. bilibili bili_force_source restricted to TS/FMP4 cn-gotcha01 streams
+        plugin = object.__new__(bili_live_mod.Bililive)
+        plugin.bili_replace_cn01 = ['cn-jxnc-cm-01-16']
+        plugin.bili_force_source = True
+        plugin.bili_protocol = 'hls_fmp4'
+
+        async def fake_healthy(url):
+            return url
+
+        plugin.acheck_url_healthy = fake_healthy
+        bluray_cn01 = 'https://d1--cn-gotcha01.bilivideo.com/live-bvc/1/live_1_2_bluray.m3u8?sk=0123456789abcdef0123456789abcdef9999&suffix=bluray'
+        bluray_cn204 = 'https://d1--cn-gotcha204.bilivideo.com/live-bvc/1/live_1_2_bluray.m3u8?sk=0123456789abcdef0123456789abcdef9999&suffix=bluray'
+        bluray_flv = 'https://d1--cn-gotcha01.bilivideo.com/live-bvc/1/live_1_2_bluray.flv?sk=0123456789abcdef0123456789abcdef9999&suffix=bluray'
+
+        async def _verify_rewrites():
+            # Allowed: hls_fmp4 + cn-gotcha01 (even after cn01 host replacement)
+            res_ok, verified_ok = await plugin._apply_origin_stream_rewrites(
+                'cn-gotcha01', bluray_cn01, 10000, effective_protocol='hls_fmp4'
+            )
+            self.assertTrue(verified_ok)
+            self.assertIn('/live_1_2.m3u8?', res_ok)
+            self.assertTrue(res_ok.startswith('https://cn-jxnc-cm-01-16.bilivideo.com/'))
+
+            # Disallowed: FLV protocol (e.g. stream or fallback from hls_fmp4)
+            plugin.bili_replace_cn01 = None
+            res_flv, verified_flv = await plugin._apply_origin_stream_rewrites(
+                'cn-gotcha01', bluray_flv, 10000, effective_protocol='stream'
+            )
+            self.assertFalse(verified_flv)
+            self.assertEqual(res_flv, bluray_flv)
+
+            # Disallowed: non-cn-gotcha01 CDN
+            res_cdn, verified_cdn = await plugin._apply_origin_stream_rewrites(
+                'cn-gotcha204', bluray_cn204, 10000, effective_protocol='hls_fmp4'
+            )
+            self.assertFalse(verified_cdn)
+            self.assertEqual(res_cdn, bluray_cn204)
+
+            # Malformed replacement entry must be skipped without aborting selection
+            plugin.bili_replace_cn01 = ['https://[invalid', '[invalid:host', 'cn-jxnc-cm-01-16']
+            plugin.bili_force_source = False
+            res_skip, verified_skip = await plugin._apply_origin_stream_rewrites(
+                'cn-gotcha01', bluray_cn01, 10000, effective_protocol='hls_fmp4'
+            )
+            self.assertTrue(verified_skip)
+            self.assertTrue(res_skip.startswith('https://cn-jxnc-cm-01-16.bilivideo.com/'))
+
+        asyncio.run(_verify_rewrites())
+
+        # 5. _validate_upload_streamer_payload enforces u16/u32 bounds on tid and tid_v2
+        from aiohttp import web as aiohttp_web
+        from biliup.web import _validate_upload_streamer_payload
+
+        _validate_upload_streamer_payload(
+            {'template_name': 'ok', 'tags': ['a'], 'tid': 65535, 'tid_v2': 4294967295}
+        )
+        _validate_upload_streamer_payload(
+            {'template_name': 'ok0', 'tags': ['a'], 'tid': 0, 'tid_v2': 0}
+        )
+        for bad in (
+            {'template_name': 'bad1', 'tags': ['a'], 'tid_v2': -1},
+            {'template_name': 'bad2', 'tags': ['a'], 'tid_v2': 4294967296},
+            {'template_name': 'bad3', 'tags': ['a'], 'tid': -1},
+            {'template_name': 'bad4', 'tags': ['a'], 'tid': 65536},
+        ):
+            with self.assertRaises(aiohttp_web.HTTPBadRequest):
+                _validate_upload_streamer_payload(bad)
 
     async def test_bili_webup_probe_chunk_and_upos_raise_on_exhaustion(self):
         bili = webup_mod.BiliBili(webup_mod.Data())

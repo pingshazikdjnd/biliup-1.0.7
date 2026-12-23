@@ -79,6 +79,7 @@ impl StudioEntity {
             up_selection_reply: self.up_selection_reply,
             up_close_reply: self.up_close_reply,
             up_close_danmu: self.up_close_danmu,
+            tid_v2: None,
             extra_fields: None,
         }
     }

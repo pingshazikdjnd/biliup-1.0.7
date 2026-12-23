@@ -8,6 +8,9 @@ from ..engine import Plugin
 from ..engine.upload import UploadBase, logger
 
 
+from .biliuprs import _UPLOAD_LINE_ATTRS
+
+
 @Plugin.upload(platform="stream_gears")
 class BiliWeb(UploadBase):
     def __init__(
@@ -16,7 +19,7 @@ class BiliWeb(UploadBase):
             dynamic='', lines='AUTO', threads=3, tid=122, tags=None, cover_path=None, description='',
             dolby=0, hires=0, no_reprint=0, charging_pay=0, credits=None,
             user_cookie='cookies.json', copyright_source=None, extra_fields = "",
-            up_close_reply=0, up_selection_reply=0, up_close_danmu=0
+            up_close_reply=0, up_selection_reply=0, up_close_danmu=0, tid_v2=None
     ):
         super().__init__(principal, data, persistence_path='bili.cookie', postprocessor=postprocessor)
         if credits is None:
@@ -27,6 +30,7 @@ class BiliWeb(UploadBase):
         self.submit_api = submit_api
         self.threads = threads
         self.tid = tid
+        self.tid_v2 = tid_v2
         self.tags = tags
         if cover_path:
             self.cover_path = cover_path
@@ -57,18 +61,9 @@ class BiliWeb(UploadBase):
 
     def upload(self, file_list) -> List[UploadBase.FileInfo]:
         line = None
-        if self.lines == 'bda':
-            line = stream_gears.UploadLine.Bda
-        elif self.lines == 'bda2':
-            line = stream_gears.UploadLine.Bda2
-        elif self.lines == 'qn':
-            line = stream_gears.UploadLine.Qn
-        elif self.lines == 'tx':
-            line = stream_gears.UploadLine.Tx
-        elif self.lines == 'txa':
-            line = stream_gears.UploadLine.Txa
-        elif self.lines == 'bldsa':
-            line = stream_gears.UploadLine.Bldsa
+        attr_name = _UPLOAD_LINE_ATTRS.get(self.lines)
+        if attr_name and hasattr(stream_gears.UploadLine, attr_name):
+            line = getattr(stream_gears.UploadLine, attr_name)
         tag = ','.join(self.tags)
         if self.credits:
             desc_v2 = self.creditsToDesc_v2()
@@ -85,7 +80,7 @@ class BiliWeb(UploadBase):
         if self.dtime:
             dtime = int(time.time() + self.dtime)
         video_path = [f.video if hasattr(f, 'video') else f for f in file_list]
-        stream_gears.upload(
+        upload_kwargs = dict(
             video_path=video_path,
             cookie_file=self.user_cookie,
             title=self.data["format_title"][:80],
@@ -110,6 +105,9 @@ class BiliWeb(UploadBase):
             extra_fields=self.extra_fields,
             submit=self.submit_api,
         )
+        if self.tid_v2 is not None:
+            upload_kwargs["tid_v2"] = self.tid_v2
+        stream_gears.upload(**upload_kwargs)
         logger.info(f"上传成功: {self.principal}")
         return file_list
 

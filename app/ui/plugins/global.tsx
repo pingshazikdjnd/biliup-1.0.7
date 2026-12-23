@@ -499,7 +499,7 @@ const Global: React.FC = () => {
         <Form.Select
           field="lines"
           label="上传线路（lines）"
-          extraText="b站上传线路选择，默认为自动模式，可手动切换为bda, bda2, ws, qn, bldsa, tx, txa"
+          extraText="b站上传线路选择，默认为自动模式，可手动切换为 bldsa/cnbldsa/andsa/atdsa、bda2/cnbd/anbd/atbd、tx/cntx/antx/attx、txa、alia、estx、akbd、qn 等线路"
           placeholder="AUTO（自动，默认）"
           style={{ width: '100%' }}
           fieldStyle={{
@@ -509,13 +509,23 @@ const Global: React.FC = () => {
           showClear={true}
         >
           <Form.Select.Option value="AUTO">AUTO（自动，默认）</Form.Select.Option>
-          <Form.Select.Option value="alia">alia（海外-阿里云）</Form.Select.Option>
-          {/* <Form.Select.Option value="bda">bda</Form.Select.Option> */}
+          <Form.Select.Option value="bldsa">bldsa（大陆-B站自建DSA）</Form.Select.Option>
+          <Form.Select.Option value="cnbldsa">cnbldsa（大陆-B站自建DSA .cn）</Form.Select.Option>
+          <Form.Select.Option value="andsa">andsa（大陆-B站自建DSA anitama.cn）</Form.Select.Option>
+          <Form.Select.Option value="atdsa">atdsa（大陆-B站自建DSA anitama.net）</Form.Select.Option>
           <Form.Select.Option value="bda2">bda2（大陆-百度云）</Form.Select.Option>
-          <Form.Select.Option value="bldsa">bldsa（大陆-B站自建）</Form.Select.Option>
+          <Form.Select.Option value="cnbd">cnbd（大陆-百度云 .cn）</Form.Select.Option>
+          <Form.Select.Option value="anbd">anbd（大陆-百度云 anitama.cn）</Form.Select.Option>
+          <Form.Select.Option value="atbd">atbd（大陆-百度云 anitama.net）</Form.Select.Option>
+          <Form.Select.Option value="tx">tx（大陆-腾讯云EO）</Form.Select.Option>
+          <Form.Select.Option value="cntx">cntx（大陆-腾讯云EO .cn）</Form.Select.Option>
+          <Form.Select.Option value="antx">antx（大陆-腾讯云EO anitama.cn）</Form.Select.Option>
+          <Form.Select.Option value="attx">attx（大陆-腾讯云EO anitama.net）</Form.Select.Option>
+          <Form.Select.Option value="txa">txa（海外-腾讯云EO）</Form.Select.Option>
+          <Form.Select.Option value="alia">alia（海外-阿里云）</Form.Select.Option>
+          <Form.Select.Option value="estx">estx（B站自建 esheep）</Form.Select.Option>
+          <Form.Select.Option value="akbd">akbd（B站自建 aikobo）</Form.Select.Option>
           <Form.Select.Option value="qn">qn（全球-七牛）</Form.Select.Option>
-          <Form.Select.Option value="tx">tx（大陆-腾讯云）</Form.Select.Option>
-          <Form.Select.Option value="txa">txa（海外-腾讯云）</Form.Select.Option>
         </Form.Select>
         <Form.InputNumber
           field="threads"

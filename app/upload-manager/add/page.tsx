@@ -65,6 +65,7 @@ export default function Add() {
                 tid: Array.isArray(values?.tid)
                   ? (values.tid[1] ?? values.tid[0])
                   : values?.tid,
+                tid_v2: values?.tid_v2 ?? null,
                 cover_path: values.cover_path ?? '',
                 title: values.title ?? '',
                 description: values.description ?? '',

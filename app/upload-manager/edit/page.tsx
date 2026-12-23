@@ -90,6 +90,7 @@ const Edit = () => {
                 tid: Array.isArray(values?.tid)
                   ? (values.tid[1] ?? values.tid[0] ?? data.tid)
                   : (values?.tid ?? data.tid),
+                tid_v2: values?.tid_v2 ?? null,
                 cover_path: values?.cover_path ?? '',
                 title: values?.title ?? '',
                 description: values?.description ?? '',

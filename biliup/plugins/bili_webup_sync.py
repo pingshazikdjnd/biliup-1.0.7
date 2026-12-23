@@ -30,6 +30,7 @@ import xml.etree.ElementTree as ET
 from requests.adapters import HTTPAdapter, Retry
 
 from biliup.config import config
+from .bili_webup import _UPOS_PRESET_LINES
 from ..engine import Plugin
 from ..engine.upload import UploadBase, logger
 
@@ -43,7 +44,8 @@ class BiliWebAsync(UploadBase):
             self, principal, data, submit_api=None, copyright=2, postprocessor=None, dtime=None,
             dynamic='', lines='AUTO', threads=3, tid=122, tags=None, cover_path=None, description='',
             dolby=0, hires=0, no_reprint=0, is_only_self=0, charging_pay=0, credits=None,
-            user_cookie='cookies.json', copyright_source=None, extra_fields="", video_queue=None
+            user_cookie='cookies.json', copyright_source=None, extra_fields="", video_queue=None,
+            tid_v2=None
     ):
         super().__init__(principal, data, persistence_path='bili.cookie', postprocessor=postprocessor)
         if credits is None:
@@ -54,6 +56,7 @@ class BiliWebAsync(UploadBase):
         self.submit_api = submit_api
         self.threads = threads
         self.tid = tid
+        self.tid_v2 = tid_v2
         self.tags = tags
         self.dtime = dtime
         if cover_path:
@@ -109,6 +112,7 @@ class BiliWebAsync(UploadBase):
             videos.source = self.data["url"]  # 添加转载地址说明
         # 设置视频分区,默认为174 生活，其他分区
         videos.tid = self.tid
+        videos.tid_v2 = self.tid_v2
         videos.set_tag(self.tags)
         if self.dtime:
             videos.delay_time(int(time.time()) + self.dtime)
@@ -436,22 +440,29 @@ class BiliBili:
         logger.info(f"{file_name} 开始上传")
         if self.save_dir:
             self.save_path = os.path.join(self.save_dir, file_name)
-        cs_upcdn = ['alia', 'bda', 'bda2', 'bldsa', 'qn', 'tx', 'txa']
         jd_upcdn = ['jd-alia', 'jd-bd', 'jd-bldsa', 'jd-tx', 'jd-txa']
-        preferred_upos_cdn = None
         if not self._auto_os:
-            if lines in cs_upcdn:
-                self._auto_os = {"os": "upos", "query": f"upcdn={lines}&probe_version=20221109",
-                                 "probe_url": f"//upos-cs-upcdn{lines}.bilivideo.com/OK"}
-                preferred_upos_cdn = lines
+            preset = _UPOS_PRESET_LINES.get(lines)
+            if preset is not None:
+                query_str, probe_url_str, preferred_upos_cdn = preset
+                self._auto_os = {
+                    "os": "upos",
+                    "query": query_str,
+                    "probe_url": probe_url_str,
+                    "preferred_upos_cdn": preferred_upos_cdn,
+                }
             elif lines in jd_upcdn:
                 lines = lines.split('-')[1]
-                self._auto_os = {"os": "upos", "query": f"upcdn={lines}&probe_version=20221109",
-                                 "probe_url": f"//upos-jd-upcdn{lines}.bilivideo.com/OK"}
-                preferred_upos_cdn = lines
+                self._auto_os = {
+                    "os": "upos",
+                    "query": f"upcdn={lines}&probe_version=20221109",
+                    "probe_url": f"//upos-jd-upcdn{lines}.bilivideo.com/OK",
+                    "preferred_upos_cdn": lines,
+                }
             else:
                 self._auto_os = self.probe()
             logger.info(f"线路选择 => {self._auto_os['os']}: {self._auto_os['query']}. time: {self._auto_os.get('cost')}")
+        preferred_upos_cdn = self._auto_os.get("preferred_upos_cdn")
         if self._auto_os['os'] == 'upos':
             upload = self.upos_stream
         else:
@@ -477,9 +488,9 @@ class BiliBili:
         logger.debug(f"preupload: {ret}")
         if preferred_upos_cdn:
             # 如果返回的endpoint不在probe_url中，则尝试在endpoints中校验probe_url是否可用
-            if ret['endpoint'] not in self._auto_os['probe_url']:
-                for endpoint in ret['endpoints']:
-                    if endpoint in self._auto_os['probe_url']:
+            if not ret['endpoint'] or ret['endpoint'] not in self._auto_os['probe_url']:
+                for endpoint in (ret.get('endpoints') or []):
+                    if endpoint and endpoint in self._auto_os['probe_url']:
                         ret['endpoint'] = endpoint
                         logger.info(f"修改endpoint: {ret['endpoint']}")
                         break
@@ -774,6 +785,8 @@ class BiliBili:
 
         # 不能提交 extra_fields 字段，提前处理
         post_data = asdict(videos)
+        if post_data.get('tid_v2') is None:
+            post_data.pop('tid_v2', None)
         if post_data.get('extra_fields'):
             for key, value in json.loads(post_data.pop('extra_fields')).items():
                 post_data.setdefault(key, value)
@@ -928,6 +941,7 @@ class Data:
     extra_fields: str = ""
 
     aid: int = None
+    tid_v2: Optional[int] = None
     # interactive: int = 0
     # no_reprint: int 1
     # charging_pay: int 1

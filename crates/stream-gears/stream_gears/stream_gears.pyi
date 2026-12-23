@@ -1,4 +1,4 @@
-from typing import Dict, List, Optional, Callable
+from typing import Any, Callable, Dict, List, Optional
 from enum import Enum
 
 from .pyobject import Segment, Credit
@@ -119,43 +119,80 @@ class UploadLine(Enum):
     Qn = 2
     """七牛"""
 
-    Bda = 3
-    """百度云海外"""
-
-    Tx = 4
-    """腾讯云EO"""
-
-    Txa = 5
-    """腾讯云EO海外"""
-
-    Bldsa = 6
+    Bldsa = 3
     """Bilibili大陆动态加速"""
 
-    Alia = 7
+    Cnbldsa = 4
+    """Bilibili大陆动态加速 (.cn)"""
+
+    Andsa = 5
+    """Bilibili大陆动态加速 (anitama.cn)"""
+
+    Atdsa = 6
+    """Bilibili大陆动态加速 (anitama.net)"""
+
+    Cnbd = 7
+    """百度云 (.cn)"""
+
+    Anbd = 8
+    """百度云 (anitama.cn)"""
+
+    Atbd = 9
+    """百度云 (anitama.net)"""
+
+    Tx = 10
+    """腾讯云EO"""
+
+    Cntx = 11
+    """腾讯云EO (.cn)"""
+
+    Antx = 12
+    """腾讯云EO (anitama.cn)"""
+
+    Attx = 13
+    """腾讯云EO (anitama.net)"""
+
+    Txa = 14
+    """腾讯云EO海外"""
+
+    Bda = 15
+    """百度云海外"""
+
+    Alia = 16
     """阿里云海外"""
+
+    Estx = 17
+    """B站自建 (esheep)"""
+
+    Akbd = 18
+    """B站自建 (aikobo)"""
 
 
 def upload(video_path: List[str],
            cookie_file: str,
            title: str,
-           tid: int,
-           tag: str,
-           copyright: int,
-           source: str,
-           desc: str,
-           dynamic: str,
-           cover: str,
-           dolby: int,
-           lossless_music: int,
-           no_reprint: int,
-           charging_pay: int,
-           limit: int,
-           desc_v2: List[Credit],
-           dtime: Optional[int],
-           line: Optional[UploadLine],
-           extra_fields: Optional[str],
-           submit: Optional[str],
-           proxy: Optional[str]) -> None:
+           tid: int = 171,
+           tag: str = "",
+           copyright: int = 2,
+           source: str = "",
+           desc: str = "",
+           dynamic: str = "",
+           cover: str = "",
+           dolby: int = 0,
+           lossless_music: int = 0,
+           no_reprint: int = 0,
+           charging_pay: int = 0,
+           up_close_reply: bool = False,
+           up_selection_reply: bool = False,
+           up_close_danmu: bool = False,
+           limit: int = 3,
+           desc_v2: List[Credit] = ...,
+           dtime: Optional[int] = None,
+           line: Optional[UploadLine] = None,
+           extra_fields: Optional[str] = "",
+           submit: Optional[str] = None,
+           proxy: Optional[str] = None,
+           tid_v2: Optional[int] = None) -> Dict[str, Any]:
 
     """
     上传视频稿件
@@ -174,11 +211,16 @@ def upload(video_path: List[str],
     :param int lossless_music: 是否开启Hi-Res, 0-关闭 1-开启
     :param int no_reprint: 是否禁止转载, 0-允许 1-禁止
     :param int charging_pay: 是否开启充电, 0-关闭 1-开启
+    :param bool up_close_reply: 是否关闭评论
+    :param bool up_selection_reply: 是否开启精选评论
+    :param bool up_close_danmu: 是否关闭弹幕
     :param int limit: 单视频文件最大并发数
     :param List[Credit] desc_v2: 视频简介v2
-    :param Optional[dtime] int dtime: 定时发布时间, 距离提交大于2小时小于15天, 格式为10位时间戳
+    :param Optional[int] dtime: 定时发布时间, 距离提交大于2小时小于15天, 格式为10位时间戳
     :param Optional[UploadLine] line: 上传线路
-    :param Optional[ExtraFields] line: 上传额外参数
-    :param Optional[str] submit: 提交接口, 可选值: BCutAndroid, App（默认）
+    :param Optional[str] extra_fields: 上传额外参数（JSON 对象字符串）
+    :param Optional[str] submit: 提交接口, 可选值: Web（默认）, App, BCutAndroid
     :param Optional[str] proxy: 代理
+    :param Optional[int] tid_v2: 新版二级分区 ID
+    :return: 包含已提交稿件信息的字典（如 {"aid": int, "bvid": str}）
     """
