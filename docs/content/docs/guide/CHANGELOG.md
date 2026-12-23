@@ -19,6 +19,12 @@ top = false
 - 🔧已修复的问题
 - ⚠️需要手动操作的更新信息
 
+## 1.5.0
+
+### Minor Changes
+
+- feat(uploader,downloader): sync upstream Rust UPOS stability, zero-copy stream, aid return, tid_v2 & downloader fixes (#60)
+
 ## 1.4.0
 
 ### Minor Changes

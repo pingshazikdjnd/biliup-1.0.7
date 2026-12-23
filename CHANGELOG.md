@@ -8,6 +8,12 @@
 
 # 更新日志
 
+## 1.5.0
+
+### Minor Changes
+
+- feat(uploader,downloader): sync upstream Rust UPOS stability, zero-copy stream, aid return, tid_v2 & downloader fixes (#60)
+
 ## 1.4.0
 
 ### Minor Changes
