@@ -441,24 +441,64 @@ class TestPR6UploadContracts(unittest.IsolatedAsyncioTestCase):
         finally:
             sync_bili._BiliBili__session.close()
 
-        # 3b. bili_webup_sync accepts tid_v2 (for download.py signature filtering) and only submits when set
-        sync_up = sync_mod.BiliWebAsync('p', base_data, tid=171, tid_v2=2001)
-        self.assertEqual(sync_up.tid_v2, 2001)
+        # 3b. bili_webup_sync propagates tid_v2 through BiliWebAsync.upload() into submitted payload
         submitted_payloads = []
-        sync_submit_bili = sync_mod.BiliBili(sync_mod.Data())
-        try:
-            with patch.object(sync_submit_bili._BiliBili__session, 'get', return_value=types.SimpleNamespace(json=lambda: {})), \
-                 patch.object(
-                     sync_submit_bili,
-                     'submit_web',
-                     side_effect=lambda payload, edit=False: (submitted_payloads.append(dict(payload)), {'code': 0})[1],
-                 ):
-                sync_submit_bili.submit(submit_api='web', videos=sync_mod.Data(title='no-v2', tid=171))
-                sync_submit_bili.submit(submit_api='web', videos=sync_mod.Data(title='with-v2', tid=171, tid_v2=2001))
-            self.assertNotIn('tid_v2', submitted_payloads[0])
-            self.assertEqual(submitted_payloads[1]['tid_v2'], 2001)
-        finally:
-            sync_submit_bili._BiliBili__session.close()
+        captured_videos = []
+
+        class FakeSyncBili(sync_mod.BiliBili):
+            def login(self, persistence_path, user_cookie):
+                pass
+
+            def upload_stream(
+                self,
+                stream_queue,
+                file_name,
+                total_size,
+                lines='AUTO',
+                videos=None,
+                stop_event=None,
+                file_name_callback=None,
+                submit_api=None,
+                cancel_event=None,
+            ):
+                captured_videos.append(videos)
+                with patch.object(
+                    self._BiliBili__session,
+                    'get',
+                    return_value=types.SimpleNamespace(json=lambda: {}),
+                ), patch.object(
+                    self,
+                    'submit_web',
+                    side_effect=lambda payload, edit=False: (
+                        submitted_payloads.append(dict(payload)),
+                        {'code': 0},
+                    )[1],
+                ):
+                    self.submit(submit_api='web', videos=videos)
+                self._BiliBili__session.close()
+
+        with patch.object(sync_mod, 'BiliBili', FakeSyncBili):
+            for tid_v2_val in (None, 2001):
+                vq = sync_mod.queue.SimpleQueue()
+                vq.put(b'x' * 16)
+                vq.put(None)
+                sync_up = sync_mod.BiliWebAsync(
+                    'p',
+                    base_data,
+                    tid=171,
+                    video_queue=vq,
+                    tid_v2=tid_v2_val,
+                )
+                sync_up.upload(
+                    total_size=16,
+                    stop_event=sync_mod.threading.Event(),
+                    output_prefix='seg',
+                )
+
+        self.assertIsNone(captured_videos[0].tid_v2)
+        self.assertNotIn('tid_v2', submitted_payloads[0])
+        self.assertEqual(captured_videos[1].tid_v2, 2001)
+        self.assertEqual(submitted_payloads[1]['tid_v2'], 2001)
 
         # 4. bilibili bili_force_source restricted to TS/FMP4 cn-gotcha01 streams
         plugin = object.__new__(bili_live_mod.Bililive)
