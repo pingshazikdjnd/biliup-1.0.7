@@ -438,20 +438,28 @@ class BiliBili:
         if self.save_dir:
             self.save_path = os.path.join(self.save_dir, file_name)
         jd_upcdn = ['jd-alia', 'jd-bd', 'jd-bldsa', 'jd-tx', 'jd-txa']
-        preferred_upos_cdn = None
         if not self._auto_os:
             preset = _UPOS_PRESET_LINES.get(lines)
             if preset is not None:
                 query_str, probe_url_str, preferred_upos_cdn = preset
-                self._auto_os = {"os": "upos", "query": query_str, "probe_url": probe_url_str}
+                self._auto_os = {
+                    "os": "upos",
+                    "query": query_str,
+                    "probe_url": probe_url_str,
+                    "preferred_upos_cdn": preferred_upos_cdn,
+                }
             elif lines in jd_upcdn:
                 lines = lines.split('-')[1]
-                self._auto_os = {"os": "upos", "query": f"upcdn={lines}&probe_version=20221109",
-                                 "probe_url": f"//upos-jd-upcdn{lines}.bilivideo.com/OK"}
-                preferred_upos_cdn = lines
+                self._auto_os = {
+                    "os": "upos",
+                    "query": f"upcdn={lines}&probe_version=20221109",
+                    "probe_url": f"//upos-jd-upcdn{lines}.bilivideo.com/OK",
+                    "preferred_upos_cdn": lines,
+                }
             else:
                 self._auto_os = self.probe()
             logger.info(f"线路选择 => {self._auto_os['os']}: {self._auto_os['query']}. time: {self._auto_os.get('cost')}")
+        preferred_upos_cdn = self._auto_os.get("preferred_upos_cdn")
         if self._auto_os['os'] == 'upos':
             upload = self.upos_stream
         else:

@@ -60,7 +60,9 @@ pub(crate) async fn parse_flv(
     let mut aac_sequence_header: Option<(TagHeader, Bytes, Bytes)> = None;
     let mut h264_sequence_header: Option<(TagHeader, Bytes, Bytes)> = None;
     let mut prev_timestamp: Option<u32> = None;
+    let mut prev_keyframe_timestamp: Option<u64> = None;
     let mut has_written_nonzero_pts = false;
+    let mut has_video_stream = false;
     let mut create_new = false;
     // 当前分段是否已收到非序列头的实际音视频媒体帧（避免视频与音频序列头紧挨着变更时切出无媒体空段）
     let mut segment_has_media = false;
@@ -131,6 +133,7 @@ pub(crate) async fn parse_flv(
                     }
                 }
                 TagData::Video(video_data) => {
+                    has_video_stream = true;
                     let (packet_type, composition_time) = if CodecId::H264 == video_data.codec_id {
                         let (_, avc_video_header) = map_parse_err(
                             avc_video_packet_header(video_data.video_data),
@@ -221,7 +224,7 @@ pub(crate) async fn parse_flv(
                     }
                     continue;
                 }
-                if h264_sequence_header.is_none() {
+                if !has_video_stream {
                     // 纯音频 AAC 流没有视频关键帧，直接刷盘并切出新分段
                     let timestamp = tag_header.timestamp as u64;
                     if !has_written_nonzero_pts && timestamp != 0 {
@@ -238,6 +241,7 @@ pub(crate) async fn parse_flv(
                     has_written_nonzero_pts = timestamp != 0;
                     segment.set_size_position(9 + 4);
                     prev_timestamp = None;
+                    prev_keyframe_timestamp = None;
                     if let Some(meta) = on_meta_data.as_ref() {
                         flv_tags_cache.push(meta.clone());
                     }
@@ -267,9 +271,12 @@ pub(crate) async fn parse_flv(
                     ..
                 } => {
                     let timestamp = flv_tag.header.timestamp as u64;
-                    if !has_written_nonzero_pts && timestamp != 0 {
+                    if (!has_written_nonzero_pts && timestamp != 0)
+                        || prev_keyframe_timestamp.is_some_and(|prev_kf| timestamp < prev_kf)
+                    {
                         segment.set_start_time(Duration::from_millis(timestamp));
                     }
+                    prev_keyframe_timestamp = Some(timestamp);
                     segment.set_time_position(Duration::from_millis(timestamp));
                     flush_tags_cache(
                         &mut out,

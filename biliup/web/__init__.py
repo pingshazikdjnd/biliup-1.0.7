@@ -568,6 +568,10 @@ def _validate_upload_streamer_payload(data: dict, *, is_update: bool = False) ->
             val = data[field]
             if isinstance(val, bool) or not isinstance(val, int):
                 raise web.HTTPBadRequest(text=f"{field} 必须为整数")
+            if field == 'tid' and not (0 <= val <= 65535):
+                raise web.HTTPBadRequest(text="tid 必须在 0 到 65535 之间")
+            if field == 'tid_v2' and not (0 <= val <= 4294967295):
+                raise web.HTTPBadRequest(text="tid_v2 必须在 0 到 4294967295 之间")
     for field in _UPLOAD_STREAMER_STR_FIELDS:
         if field in data and data[field] is not None:
             if not isinstance(data[field], str):

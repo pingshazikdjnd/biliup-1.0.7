@@ -823,15 +823,21 @@ def _expand_cn01_replacements(entries) -> list:
 
 
 def _replace_cn01_stream_url(stream_url: str, replacement: str):
-    parsed = urlparse(stream_url)
+    try:
+        parsed = urlparse(stream_url)
+    except ValueError:
+        return None
     if not parsed.scheme or not parsed.netloc:
         return None
-    if replacement.startswith(('http://', 'https://')):
-        target = urlparse(replacement)
-    elif '.' in replacement or ':' in replacement:
-        target = urlparse(f"{parsed.scheme}://{replacement}")
-    else:
-        target = urlparse(f"https://{replacement}.bilivideo.com")
+    try:
+        if replacement.startswith(('http://', 'https://')):
+            target = urlparse(replacement)
+        elif '.' in replacement or ':' in replacement:
+            target = urlparse(f"{parsed.scheme}://{replacement}")
+        else:
+            target = urlparse(f"https://{replacement}.bilivideo.com")
+    except ValueError:
+        return None
     if not target.netloc:
         return None
     return urlunparse((

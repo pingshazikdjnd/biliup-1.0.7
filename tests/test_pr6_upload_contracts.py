@@ -408,7 +408,11 @@ class TestPR6UploadContracts(unittest.IsolatedAsyncioTestCase):
                 with patch.object(bili._BiliBili__session, 'get', return_value=preupload_resp), \
                      patch.object(bili, 'upos', side_effect=fake_upos):
                     bili.upload_file(video_path, lines='cnbldsa', tasks=1)
-                self.assertEqual(captured_ret['endpoint'], '//upos-cs-upcdnbldsa.bilivideo.cn')
+                    self.assertEqual(captured_ret['endpoint'], '//upos-cs-upcdnbldsa.bilivideo.cn')
+                    # Second upload on the same client must still preserve preferred_upos_cdn
+                    captured_ret.clear()
+                    bili.upload_file(video_path, lines='cnbldsa', tasks=1)
+                    self.assertEqual(captured_ret['endpoint'], '//upos-cs-upcdnbldsa.bilivideo.cn')
             finally:
                 bili.close()
 
@@ -475,7 +479,35 @@ class TestPR6UploadContracts(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(verified_cdn)
             self.assertEqual(res_cdn, bluray_cn204)
 
+            # Malformed replacement entry must be skipped without aborting selection
+            plugin.bili_replace_cn01 = ['https://[invalid', '[invalid:host', 'cn-jxnc-cm-01-16']
+            plugin.bili_force_source = False
+            res_skip, verified_skip = await plugin._apply_origin_stream_rewrites(
+                'cn-gotcha01', bluray_cn01, 10000, effective_protocol='hls_fmp4'
+            )
+            self.assertTrue(verified_skip)
+            self.assertTrue(res_skip.startswith('https://cn-jxnc-cm-01-16.bilivideo.com/'))
+
         asyncio.run(_verify_rewrites())
+
+        # 5. _validate_upload_streamer_payload enforces u16/u32 bounds on tid and tid_v2
+        from aiohttp import web as aiohttp_web
+        from biliup.web import _validate_upload_streamer_payload
+
+        _validate_upload_streamer_payload(
+            {'template_name': 'ok', 'tags': ['a'], 'tid': 65535, 'tid_v2': 4294967295}
+        )
+        _validate_upload_streamer_payload(
+            {'template_name': 'ok0', 'tags': ['a'], 'tid': 0, 'tid_v2': 0}
+        )
+        for bad in (
+            {'template_name': 'bad1', 'tags': ['a'], 'tid_v2': -1},
+            {'template_name': 'bad2', 'tags': ['a'], 'tid_v2': 4294967296},
+            {'template_name': 'bad3', 'tags': ['a'], 'tid': -1},
+            {'template_name': 'bad4', 'tags': ['a'], 'tid': 65536},
+        ):
+            with self.assertRaises(aiohttp_web.HTTPBadRequest):
+                _validate_upload_streamer_payload(bad)
 
     async def test_bili_webup_probe_chunk_and_upos_raise_on_exhaustion(self):
         bili = webup_mod.BiliBili(webup_mod.Data())

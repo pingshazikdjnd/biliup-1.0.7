@@ -256,10 +256,11 @@ mod video_stream_tests {
             let mut stream = VideoStream::with_capacity(std::fs::File::open(&path).unwrap(), 16384);
             let mut cx = Context::from_waker(Waker::noop());
             let first_poll = futures::Stream::poll_next(Pin::new(&mut stream), &mut cx);
-            assert!(
-                matches!(first_poll, Poll::Pending | Poll::Ready(Some(Ok(_)))),
-                "unexpected poll state: {first_poll:?}"
-            );
+            let first_chunk_len = match first_poll {
+                Poll::Pending => 0,
+                Poll::Ready(Some(Ok(chunk))) => chunk.len(),
+                other => panic!("unexpected poll state: {other:?}"),
+            };
 
             let (chunks, companion_ticks) = tokio::join!(
                 async move { stream.try_collect::<Vec<_>>().await.unwrap() },
@@ -273,7 +274,7 @@ mod video_stream_tests {
                 }
             );
             assert_eq!(companion_ticks, 4);
-            let total: usize = chunks.iter().map(bytes::Bytes::len).sum();
+            let total: usize = first_chunk_len + chunks.iter().map(bytes::Bytes::len).sum::<usize>();
             assert_eq!(total, payload.len());
         });
         let _ = std::fs::remove_dir_all(&dir);

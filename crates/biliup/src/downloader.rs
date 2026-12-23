@@ -64,15 +64,9 @@ pub async fn download_stream(
     proxy: Option<&str>,
 ) -> anyhow::Result<()> {
     let client = StatelessClient::new(headers, proxy);
-    if is_hls_url(url) {
-        let file = LifecycleFile::new(file_name, "ts", file_name_hook);
-        hls::download(url, &client, file, segment).await?;
-        return Ok(());
-    }
-
     let response = client.retryable(url).await?;
     let resolved_url = response.url().to_string();
-    if is_hls_content_type(response.headers()) {
+    if is_hls_url(url) || is_hls_url(&resolved_url) || is_hls_content_type(response.headers()) {
         let initial_bytes = Connection::new(response)
             .read_remaining_with_limit(&[], MAX_INITIAL_HLS_PLAYLIST_BYTES)
             .await?;
@@ -241,7 +235,7 @@ mod tests {
                     let req = String::from_utf8_lossy(&buf[..n]);
                     if req.starts_with("GET /live/index.m3u8") {
                         hits.fetch_add(1, Ordering::SeqCst);
-                        let body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:1.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+                        let body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:1.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
@@ -288,7 +282,7 @@ mod tests {
             1,
             ".m3u8 playlist must be requested only once without a preliminary 9-byte FLV probe"
         );
-        assert!(temp.join("recorded.ts").is_file());
+        assert_eq!(std::fs::read(temp.join("recorded.ts")).unwrap(), vec![0x47u8; 188]);
 
         server.abort();
         let _ = std::fs::remove_dir_all(&temp);
@@ -310,7 +304,7 @@ mod tests {
                     let mut buf = [0u8; 2048];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
                     let req = String::from_utf8_lossy(&buf[..n]);
-                    let playlist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:1.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+                    let playlist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:1.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
                     if req.starts_with("GET /live/playlist-ct") {
                         ct_hits.fetch_add(1, Ordering::SeqCst);
                         let resp = format!(
@@ -359,7 +353,7 @@ mod tests {
         .await
         .expect("Content-Type HLS download should reuse initial response");
         assert_eq!(ct_hits.load(Ordering::SeqCst), 1);
-        assert!(temp.join("ct.ts").is_file());
+        assert_eq!(std::fs::read(temp.join("ct.ts")).unwrap(), vec![0x47u8; 188]);
 
         download_stream(
             &format!("http://127.0.0.1:{port}/live/playlist-body?token=one-shot"),
@@ -372,7 +366,7 @@ mod tests {
         .await
         .expect("#EXTM3U prefix HLS download should reuse initial response");
         assert_eq!(body_hits.load(Ordering::SeqCst), 1);
-        assert!(temp.join("body.ts").is_file());
+        assert_eq!(std::fs::read(temp.join("body.ts")).unwrap(), vec![0x47u8; 188]);
 
         server.abort();
         let _ = std::fs::remove_dir_all(&temp);

@@ -533,15 +533,20 @@ class BiliBili:
         bos: {"os":"bos","query":"bucket=bvcupcdnboshb&probe_version=20221109",
         "probe_url":"??"}
         """
-        preferred_upos_cdn = None
         if not self._auto_os:
             preset = _UPOS_PRESET_LINES.get(lines)
             if preset is not None:
                 query_str, probe_url_str, preferred_upos_cdn = preset
-                self._auto_os = {"os": "upos", "query": query_str, "probe_url": probe_url_str}
+                self._auto_os = {
+                    "os": "upos",
+                    "query": query_str,
+                    "probe_url": probe_url_str,
+                    "preferred_upos_cdn": preferred_upos_cdn,
+                }
             else:
                 self._auto_os = self.probe()
             logger.info(f"线路选择 => {self._auto_os['os']}: {self._auto_os['query']}. time: {self._auto_os.get('cost')}")
+        preferred_upos_cdn = self._auto_os.get("preferred_upos_cdn")
         if self._auto_os['os'] == 'upos':
             upload = self.upos
         # elif self._auto_os['os'] == 'cos':

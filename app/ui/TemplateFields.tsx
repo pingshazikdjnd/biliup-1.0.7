@@ -104,7 +104,8 @@ const TemplateFields: React.FC<FormFCChild<StudioEntity & { isDtime: boolean }>>
         field="tid_v2"
         label="新版分区 ID（tid_v2）"
         placeholder="留空不提交（可选）"
-        min={1}
+        min={0}
+        max={4294967295}
         precision={0}
         style={{ width: 250 }}
         showClear
