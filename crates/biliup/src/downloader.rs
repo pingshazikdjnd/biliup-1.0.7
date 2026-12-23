@@ -235,7 +235,7 @@ mod tests {
                     let req = String::from_utf8_lossy(&buf[..n]);
                     if req.starts_with("GET /live/index.m3u8") {
                         hits.fetch_add(1, Ordering::SeqCst);
-                        let body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:1.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
+                        let body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:1.0,\nseg0.ts\n#EXT-X-ENDLIST\n";
                         let resp = format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()

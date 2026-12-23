@@ -69,7 +69,7 @@ pub async fn download_with_initial_playlist(
             )));
         }
     };
-    let mut previous_last_segment = 0;
+    let mut previous_last_segment: Option<u64> = None;
     let mut last_progress = Instant::now();
     let mut parse_errors: u32 = 0;
     loop {
@@ -81,8 +81,10 @@ pub async fn download_with_initial_playlist(
         let mut downloaded_any = false;
         let total_segments = pl.segments.len();
         for (idx, segment) in pl.segments.iter().enumerate() {
-            if seq > previous_last_segment {
-                if (previous_last_segment > 0) && (seq > (previous_last_segment + 1)) {
+            if previous_last_segment.is_none_or(|prev| seq > prev) {
+                if let Some(prev) = previous_last_segment
+                    && seq > prev.saturating_add(1)
+                {
                     warn!("SEGMENT INFO SKIPPED");
                 }
                 debug!("Yield segment");
@@ -104,7 +106,7 @@ pub async fn download_with_initial_playlist(
                     ts_file.create_new()?;
                     splitting.reset();
                 }
-                previous_last_segment = seq;
+                previous_last_segment = Some(seq);
                 downloaded_any = true;
             }
             seq += 1;
