@@ -73,7 +73,9 @@ pub async fn download_stream(
     let response = client.retryable(url).await?;
     let resolved_url = response.url().to_string();
     if is_hls_content_type(response.headers()) {
-        let initial_bytes = response.bytes().await?;
+        let initial_bytes = Connection::new(response)
+            .read_remaining_with_limit(&[], MAX_INITIAL_HLS_PLAYLIST_BYTES)
+            .await?;
         let file = LifecycleFile::new(file_name, "ts", file_name_hook);
         hls::download_with_initial_playlist(
             &resolved_url,

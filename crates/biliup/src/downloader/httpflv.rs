@@ -416,14 +416,14 @@ impl Connection {
         prefix: &[u8],
         max_bytes: usize,
     ) -> crate::downloader::error::Result<Bytes> {
-        let mut out = BytesMut::with_capacity(prefix.len() + self.buffer.len());
-        out.extend_from_slice(prefix);
-        out.extend_from_slice(&self.buffer);
-        if out.len() > max_bytes {
+        if prefix.len() > max_bytes || self.buffer.len() > max_bytes - prefix.len() {
             return Err(crate::downloader::error::Error::Custom(format!(
                 "Initial response body exceeds {max_bytes} bytes limit"
             )));
         }
+        let mut out = BytesMut::with_capacity(prefix.len() + self.buffer.len());
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(&self.buffer);
         while let Some(chunk) = timeout(Duration::from_secs(30), self.resp.chunk()).await?? {
             if out.len().saturating_add(chunk.len()) > max_bytes {
                 return Err(crate::downloader::error::Error::Custom(format!(

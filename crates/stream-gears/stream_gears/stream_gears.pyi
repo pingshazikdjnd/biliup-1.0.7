@@ -219,7 +219,7 @@ def upload(video_path: List[str],
     :param Optional[int] dtime: 定时发布时间, 距离提交大于2小时小于15天, 格式为10位时间戳
     :param Optional[UploadLine] line: 上传线路
     :param Optional[str] extra_fields: 上传额外参数（JSON 对象字符串）
-    :param Optional[str] submit: 提交接口, 可选值: BCutAndroid, App（默认）
+    :param Optional[str] submit: 提交接口, 可选值: Web（默认）, App, BCutAndroid
     :param Optional[str] proxy: 代理
     :param Optional[int] tid_v2: 新版二级分区 ID
     :return: 包含已提交稿件信息的字典（如 {"aid": int, "bvid": str}）
