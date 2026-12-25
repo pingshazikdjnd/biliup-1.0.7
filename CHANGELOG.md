@@ -8,6 +8,12 @@
 
 # 更新日志
 
+## 1.6.0
+
+### Minor Changes
+
+- feat(youtube): 支持接入 OpenAI 兼容 API 在上传前自动翻译/精简超长标题 (#47) (#65)
+
 ## 1.5.1
 
 ### Patch Changes
