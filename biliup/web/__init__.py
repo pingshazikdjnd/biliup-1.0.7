@@ -42,6 +42,20 @@ from biliup.common.notify import (
     parse_smtp_config,
     send_test_email,
 )
+from biliup.common.title_translate import (
+    MAX_TIMEOUT as _TITLE_TRANSLATE_MAX_TIMEOUT,
+    MIN_TIMEOUT as _TITLE_TRANSLATE_MIN_TIMEOUT,
+    TITLE_TRANSLATE_CONFIG_KEYS as _TITLE_TRANSLATE_CONFIG_KEYS,
+    VALID_MODES as _TITLE_TRANSLATE_VALID_MODES,
+    fetch_upstream_models,
+    is_masked_api_key,
+    normalize_api_base,
+    parse_bool_flag,
+    redact_title_translate_api_key,
+    restore_masked_api_key,
+    same_api_origin,
+    test_title_translate,
+)
 from biliup.config import (
     config,
     DumpPathError,
@@ -387,6 +401,108 @@ def _validate_override_fields(override) -> None:
         _validate_safe_filename_component(
             override['filename_prefix'], 'override.filename_prefix', allow_empty=True
         )
+    _validate_title_translate_fields(override, prefix='override.', require_when_enabled=False)
+
+
+def _validate_title_translate_fields(
+    data: dict,
+    *,
+    prefix: str = '',
+    require_when_enabled: bool = True,
+) -> None:
+    if 'title_translate_enabled' in data and data['title_translate_enabled'] not in (None, ''):
+        raw_enabled = data['title_translate_enabled']
+        if isinstance(raw_enabled, bool):
+            pass
+        elif isinstance(raw_enabled, str) and raw_enabled.strip().lower() in (
+            'true', 'false', '1', '0', 'yes', 'no', 'on', 'off'
+        ):
+            data['title_translate_enabled'] = raw_enabled.strip().lower() in ('true', '1', 'yes', 'on')
+        elif isinstance(raw_enabled, int) and raw_enabled in (0, 1):
+            data['title_translate_enabled'] = bool(raw_enabled)
+        else:
+            raise web.HTTPBadRequest(text=f"{prefix}title_translate_enabled 必须为布尔值")
+
+    if 'title_translate_api_base' in data and data['title_translate_api_base'] is not None:
+        raw_base = data['title_translate_api_base']
+        if not isinstance(raw_base, str):
+            raise web.HTTPBadRequest(text=f"{prefix}title_translate_api_base 必须为字符串")
+        if raw_base.strip():
+            try:
+                data['title_translate_api_base'] = normalize_api_base(raw_base, strict=True)
+            except ValueError as exc:
+                raise web.HTTPBadRequest(text=str(exc))
+        else:
+            data['title_translate_api_base'] = ''
+
+    if 'title_translate_api_key' in data and data['title_translate_api_key'] is not None:
+        raw_key = data['title_translate_api_key']
+        if not isinstance(raw_key, str):
+            raise web.HTTPBadRequest(text=f"{prefix}title_translate_api_key 必须为字符串")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_key):
+            raise web.HTTPBadRequest(text=f"{prefix}title_translate_api_key 包含非法控制字符")
+        data['title_translate_api_key'] = raw_key.strip()
+
+    if 'title_translate_model' in data and data['title_translate_model'] is not None:
+        raw_model = data['title_translate_model']
+        if not isinstance(raw_model, str):
+            raise web.HTTPBadRequest(text=f"{prefix}title_translate_model 必须为字符串")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_model):
+            raise web.HTTPBadRequest(text=f"{prefix}title_translate_model 包含非法控制字符")
+        data['title_translate_model'] = raw_model.strip()
+
+    if 'title_translate_mode' in data and data['title_translate_mode'] not in (None, ''):
+        raw_mode = data['title_translate_mode']
+        if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in _TITLE_TRANSLATE_VALID_MODES:
+            raise web.HTTPBadRequest(
+                text=f"{prefix}title_translate_mode 仅支持 on_overflow 或 always"
+            )
+        data['title_translate_mode'] = raw_mode.strip().lower()
+
+    if 'title_translate_prompt' in data and data['title_translate_prompt'] is not None:
+        if not isinstance(data['title_translate_prompt'], str):
+            raise web.HTTPBadRequest(text=f"{prefix}title_translate_prompt 必须为字符串")
+
+    if 'title_translate_timeout' in data and data['title_translate_timeout'] not in (None, ''):
+        raw_timeout = data['title_translate_timeout']
+        if isinstance(raw_timeout, bool):
+            raise web.HTTPBadRequest(text=f"{prefix}title_translate_timeout 必须为数字")
+        try:
+            parsed_timeout = float(raw_timeout)
+        except (TypeError, ValueError):
+            raise web.HTTPBadRequest(text=f"{prefix}title_translate_timeout 必须为数字")
+        if not math.isfinite(parsed_timeout) or not (
+            _TITLE_TRANSLATE_MIN_TIMEOUT <= parsed_timeout <= _TITLE_TRANSLATE_MAX_TIMEOUT
+        ):
+            raise web.HTTPBadRequest(
+                text=(
+                    f"{prefix}title_translate_timeout 必须在 "
+                    f"{int(_TITLE_TRANSLATE_MIN_TIMEOUT)}~{int(_TITLE_TRANSLATE_MAX_TIMEOUT)} 秒之间"
+                )
+            )
+        data['title_translate_timeout'] = (
+            int(parsed_timeout) if parsed_timeout.is_integer() else parsed_timeout
+        )
+
+    if require_when_enabled and parse_bool_flag(data.get('title_translate_enabled'), default=False):
+        missing = []
+        if not (isinstance(data.get('title_translate_api_base'), str) and data['title_translate_api_base'].strip()):
+            missing.append('API Base URL（title_translate_api_base）')
+        if not (isinstance(data.get('title_translate_model'), str) and data['title_translate_model'].strip()):
+            missing.append('模型名称（title_translate_model）')
+        if missing:
+            raise web.HTTPBadRequest(
+                text=f"开启 YouTube 标题翻译时，以下配置不能为空：{'、'.join(missing)}"
+            )
+
+
+def _redact_streamer_dict(streamer_dict: dict) -> dict:
+    if not isinstance(streamer_dict, dict):
+        return streamer_dict
+    copied = dict(streamer_dict)
+    if isinstance(copied.get('override'), dict):
+        copied['override'] = redact_title_translate_api_key(copied['override'])
+    return copied
 
 
 _MAX_UPLOAD_PATH_LENGTH = 512
@@ -645,6 +761,7 @@ def _validate_configuration_payload(data: dict) -> None:
             raise web.HTTPBadRequest(
                 text=f"开启邮件告警时，以下 SMTP 配置不能为空：{'、'.join(missing)}"
             )
+    _validate_title_translate_fields(data, require_when_enabled=True)
 
 
 def _validate_streamer_payload(data: dict, *, legacy_remark: Optional[str] = None) -> None:
@@ -1103,7 +1220,7 @@ async def streamers(request):
             if temp.get("upload_streamers_id"):  # 返回 upload_id 而不是 upload_streamers
                 temp["upload_id"] = temp["upload_streamers_id"]
             temp.pop("upload_streamers_id")
-            res.append(temp)
+            res.append(_redact_streamer_dict(temp))
     return web.json_response(res)
 
 
@@ -1138,7 +1255,7 @@ async def add_lives(request):
             raise web.HTTPBadRequest(text=str(e))
         config.load_from_db(db)
         context['PluginInfo'].add(json_data['remark'], json_data['url'])
-        return web.json_response(to_save.as_dict())
+        return web.json_response(_redact_streamer_dict(to_save.as_dict()))
 
 
 _STREAM_AFFECTING_OVERRIDE_KEYS = frozenset({
@@ -1260,6 +1377,8 @@ async def lives(request):
         old = db.get(LiveStreamers, streamer_id)
         if old is None:
             raise web.HTTPNotFound(text="Streamer not found")
+        if isinstance(json_data.get('override'), dict) and isinstance(old.override, dict):
+            restore_masked_api_key(json_data['override'], old.override)
         _validate_streamer_payload(json_data, legacy_remark=old.remark)
         old_url = old.url
         old_snapshot = {
@@ -1311,7 +1430,7 @@ async def lives(request):
                     plugin_info.add(current.remark, current.url)
         else:
             plugin_info.add(expected_remark, expected_url)
-    return web.json_response(result_dict)
+    return web.json_response(_redact_streamer_dict(result_dict))
 
 
 @routes.delete('/v1/streamers/{id}')
@@ -1491,7 +1610,7 @@ async def users(request):
             record = db.execute(
                 select(Configuration).where(Configuration.key == 'config')
             ).scalar_one()
-            return web.json_response(json.loads(record.value))
+            return web.json_response(redact_title_translate_api_key(json.loads(record.value)))
     except NoResultFound:
         return web.json_response({})
     except MultipleResultsFound as e:
@@ -1510,25 +1629,27 @@ async def users(request):
     _validate_configuration_payload(json_data)
     with SessionLocal() as db:
         try:
-            # record = Configuration.get(Configuration.key == 'config')
             record = db.execute(
                 select(Configuration).where(Configuration.key == 'config')
             ).scalar_one()  # 判断是否只有一行空间配置
+            try:
+                existing_cfg = json.loads(record.value)
+            except Exception:
+                existing_cfg = None
+            restore_masked_api_key(json_data, existing_cfg)
             record.value = json.dumps(json_data)
-            # db.flush(record)
             resp = record.as_dict()
-            # to_save = Configuration(key='config', value=json.dumps(json_data), id=record.id)
         except NoResultFound:  # 如果数据库中没有空间配置行，新建
             to_save = Configuration(key='config', value=json.dumps(json_data))
-            # to_save.save()
             db.add(to_save)
             db.commit()
-            # db.flush(to_save)
             resp = to_save.as_dict()
         except MultipleResultsFound as e:  # 如果有多行，报错
             return web.json_response({"status": 500, 'error': f"有多个空间配置同时存在: {e}"}, status=500)
         db.commit()
         config.load_from_db(db)
+    resp = dict(resp)
+    resp['value'] = json.dumps(redact_title_translate_api_key(json_data))
     yt_tools = sys.modules.get('biliup.common.youtube_tools')
     if yt_tools is not None and hasattr(yt_tools, 'reconcile_pot_provider_on_config_change'):
         _pot_reconcile_rev += 1
@@ -1584,6 +1705,159 @@ async def notify_test(request):
         "recipients": recipients,
         "refused": refused,
     })
+
+
+def _resolve_title_translate_request_cfg(payload: dict) -> dict:
+    """结合数据库已存配置解析标题翻译测试/模型拉取请求，自动还原脱敏掩码 Key。"""
+    stored_global: dict = {}
+    stored_override: Optional[dict] = None
+    streamer_id = payload.get('streamer_id')
+    with SessionLocal() as db:
+        try:
+            record = db.execute(
+                select(Configuration).where(Configuration.key == 'config')
+            ).scalar_one_or_none()
+            if record is not None:
+                loaded = json.loads(record.value)
+                if isinstance(loaded, dict):
+                    stored_global = loaded
+        except Exception:
+            stored_global = {}
+        if not stored_global and isinstance(config.data, dict):
+            stored_global = {
+                k: config.data[k]
+                for k in _TITLE_TRANSLATE_CONFIG_KEYS
+                if k in config.data
+            }
+        if streamer_id is not None and not isinstance(streamer_id, bool):
+            try:
+                ls = db.get(LiveStreamers, int(streamer_id))
+                if ls is not None and isinstance(ls.override, dict):
+                    stored_override = dict(ls.override)
+            except (TypeError, ValueError):
+                stored_override = None
+
+    has_translate_payload = any(
+        k in payload for k in _TITLE_TRANSLATE_CONFIG_KEYS
+    )
+    global_base = normalize_api_base(stored_global.get('title_translate_api_base') or '', strict=False)
+    override_base = normalize_api_base(
+        (stored_override or {}).get('title_translate_api_base') or '', strict=False
+    )
+
+    if streamer_id is not None:
+        req_cfg = {
+            k: stored_global[k]
+            for k in _TITLE_TRANSLATE_CONFIG_KEYS
+            if k in stored_global and stored_global[k] not in (None, '')
+        }
+        # 区分「未传字段」（保留已保存 override）与「显式清空字段」（回退全局配置，与保存行为一致）
+        if isinstance(stored_override, dict):
+            for k in _TITLE_TRANSLATE_CONFIG_KEYS:
+                if k in payload and payload[k] in (None, ''):
+                    continue
+                if k in stored_override and stored_override[k] not in (None, ''):
+                    req_cfg[k] = stored_override[k]
+        for k in _TITLE_TRANSLATE_CONFIG_KEYS:
+            if k in payload and payload[k] not in (None, ''):
+                req_cfg[k] = payload[k]
+
+        effective_base = normalize_api_base(req_cfg.get('title_translate_api_base') or '', strict=False)
+        # 严格按 origin 绑定密钥，防止把旧/全局密钥转发到新切换的主机
+        if 'title_translate_api_key' in payload and payload['title_translate_api_key'] not in (None, ''):
+            submitted_key = payload['title_translate_api_key']
+            stored_ov_key = (stored_override or {}).get('title_translate_api_key')
+            stored_gl_key = stored_global.get('title_translate_api_key')
+            if is_masked_api_key(submitted_key, stored_ov_key):
+                ov_key_base = override_base or global_base
+                req_cfg['title_translate_api_key'] = (
+                    stored_ov_key if same_api_origin(effective_base, ov_key_base) else ''
+                )
+            elif is_masked_api_key(submitted_key, stored_gl_key):
+                req_cfg['title_translate_api_key'] = (
+                    stored_gl_key if same_api_origin(effective_base, global_base) else ''
+                )
+        else:
+            # 未显式输入新密钥（省略或清空）：仅在与密钥来源同一 origin 时才允许继承已存密钥
+            key_from_override = (
+                'title_translate_api_key' not in payload
+                and isinstance(stored_override, dict)
+                and bool(str(stored_override.get('title_translate_api_key') or '').strip())
+            )
+            key_source_base = (override_base or global_base) if key_from_override else global_base
+            if effective_base and not same_api_origin(effective_base, key_source_base):
+                req_cfg['title_translate_api_key'] = ''
+        return req_cfg
+
+    if not has_translate_payload:
+        return dict(stored_global)
+
+    req_cfg = {
+        k: payload[k]
+        for k in _TITLE_TRANSLATE_CONFIG_KEYS
+        if k in payload
+    }
+    effective_base = normalize_api_base(req_cfg.get('title_translate_api_base') or '', strict=False)
+    submitted_key = req_cfg.get('title_translate_api_key')
+    stored_gl_key = stored_global.get('title_translate_api_key')
+    if is_masked_api_key(submitted_key, stored_gl_key):
+        if same_api_origin(effective_base, global_base):
+            req_cfg['title_translate_api_key'] = stored_gl_key
+        else:
+            req_cfg['title_translate_api_key'] = ''
+    return req_cfg
+
+
+@routes.post('/v1/title-translate/models')
+async def title_translate_models(request):
+    raw_body = await request.read()
+    if not raw_body or not raw_body.strip():
+        payload = {}
+    else:
+        try:
+            payload = json.loads(raw_body.decode('utf-8'))
+        except Exception:
+            raise web.HTTPBadRequest(text="Invalid JSON body")
+        if not isinstance(payload, dict):
+            raise web.HTTPBadRequest(text="Invalid request body")
+
+    req_cfg = await asyncio.to_thread(_resolve_title_translate_request_cfg, payload)
+    try:
+        result = await asyncio.to_thread(fetch_upstream_models, req_cfg)
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc))
+    except Exception as exc:
+        logger.warning("获取标题翻译上游模型列表失败: %s", exc)
+        return web.Response(status=502, text=f"获取上游模型列表失败: {exc}")
+    return web.json_response(result)
+
+
+@routes.post('/v1/title-translate/test')
+async def title_translate_test(request):
+    raw_body = await request.read()
+    if not raw_body or not raw_body.strip():
+        payload = {}
+    else:
+        try:
+            payload = json.loads(raw_body.decode('utf-8'))
+        except Exception:
+            raise web.HTTPBadRequest(text="Invalid JSON body")
+        if not isinstance(payload, dict):
+            raise web.HTTPBadRequest(text="Invalid request body")
+
+    sample_title = payload.get('sample_title')
+    if sample_title is not None and not isinstance(sample_title, str):
+        raise web.HTTPBadRequest(text="sample_title 必须为字符串")
+
+    req_cfg = await asyncio.to_thread(_resolve_title_translate_request_cfg, payload)
+    try:
+        result = await asyncio.to_thread(test_title_translate, req_cfg, sample_title)
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc))
+    except Exception as exc:
+        logger.warning("标题翻译连通性测试失败: %s", exc)
+        return web.Response(status=502, text=f"标题翻译连通性测试失败: {exc}")
+    return web.json_response(result)
 
 
 def _validate_upload_request_paths(files: list, cover_path) -> tuple[list[str], Optional[str]]:

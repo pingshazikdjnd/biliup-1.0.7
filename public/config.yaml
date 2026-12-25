@@ -187,6 +187,20 @@ check_sourcecode: 15
 #youtube_tool_proxy: ""
 ### GitHub Release 下载加速前缀（留空直连 GitHub）
 #youtube_github_mirror: ""
+### YouTube 视频上传前标题自动翻译/精简（OpenAI 兼容协议，支持单主播 override 覆写），默认关闭
+#title_translate_enabled: false
+### OpenAI 兼容 API Base URL（例如 https://api.openai.com/v1 或 http://127.0.0.1:11434/v1）
+#title_translate_api_base: "https://api.openai.com/v1"
+### API Key（本地 Ollama 等无需鉴权的服务可留空）
+#title_translate_api_key: ""
+### 模型名称（例如 gpt-4o-mini、deepseek-chat、qwen2.5:7b）
+#title_translate_model: "gpt-4o-mini"
+### 触发模式：on_overflow（默认，仅超 80 字触发）/ always（检测到外文标题即翻译）
+#title_translate_mode: "on_overflow"
+### 自定义系统提示词（留空使用内置默认提示词）
+#title_translate_prompt: ""
+### 单次请求超时时间，单位：秒（默认 10）
+#title_translate_timeout: 10
 
 #------Twitch直播录制------#
 ### 录制Twitch弹幕，默认关闭

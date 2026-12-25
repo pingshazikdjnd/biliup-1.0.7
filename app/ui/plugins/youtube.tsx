@@ -1,6 +1,20 @@
 'use client'
-import React, { useEffect, useRef, useState } from 'react'
-import { Banner, Button, Collapse, Form, Modal, Notification, Space, Tag, useFormApi } from '@douyinfe/semi-ui'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Banner,
+  Button,
+  Collapse,
+  Divider,
+  Form,
+  Modal,
+  Notification,
+  Space,
+  Tag,
+  Toast,
+  Typography,
+  useFormApi,
+} from '@douyinfe/semi-ui'
+import { IconRefresh, IconSend } from '@douyinfe/semi-icons'
 import { fetcher, sendRequest } from '../../lib/api-streamer'
 
 type Props = {
@@ -58,15 +72,174 @@ const YouTube: React.FC<Props> = props => {
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [updatingYtDlp, setUpdatingYtDlp] = useState(false)
+  const [upstreamModels, setUpstreamModels] = useState<string[]>([])
+  const [modelSearchQuery, setModelSearchQuery] = useState('')
+  const [fetchingModels, setFetchingModels] = useState(false)
+  const [testingTranslate, setTestingTranslate] = useState(false)
+  const [showAdvancedTranslateOverride, setShowAdvancedTranslateOverride] = useState(
+    Boolean(
+      isOverride &&
+        (initValues?.title_translate_api_base || initValues?.title_translate_api_key)
+    )
+  )
   const statusSeqRef = useRef(0)
+  const modelsFetchSeqRef = useRef(0)
+
+  const invalidateFetchedModels = () => {
+    modelsFetchSeqRef.current += 1
+    setUpstreamModels([])
+    setModelSearchQuery('')
+  }
+
+  const filteredUpstreamModels = useMemo(() => {
+    const q = modelSearchQuery.trim().toLowerCase()
+    if (!q) return upstreamModels
+    return upstreamModels.filter(item => item.toLowerCase().includes(q))
+  }, [upstreamModels, modelSearchQuery])
 
   useEffect(() => {
     if (initValues) {
       Object.entries(initValues).forEach(([key, value]) => {
-        formApi.setValue(key, value)
+        if (isOverride && key === 'title_translate_enabled' && typeof value === 'boolean') {
+          formApi.setValue(key, value ? 'true' : 'false')
+        } else {
+          formApi.setValue(key, value)
+        }
       })
+      if (isOverride && (initValues.title_translate_api_base || initValues.title_translate_api_key)) {
+        setShowAdvancedTranslateOverride(true)
+      }
     }
-  }, [initValues, formApi])
+  }, [initValues, formApi, isOverride])
+
+  const validateTranslateRequired = (label: string) => (val: unknown) => {
+    if (isOverride) return ''
+    if (!formApi.getValue('title_translate_enabled')) {
+      return ''
+    }
+    if (typeof val !== 'string' || !val.trim()) {
+      return `开启标题翻译时必须填写${label}`
+    }
+    return ''
+  }
+
+  const handleFetchTranslateModels = async () => {
+    if (fetchingModels) return
+    const values = formApi.getValues() || {}
+    const payload: Record<string, any> = {
+      title_translate_api_base: values.title_translate_api_base,
+      title_translate_api_key: values.title_translate_api_key,
+      title_translate_timeout: values.title_translate_timeout,
+    }
+    if (isOverride && entity?.id != null) {
+      payload.streamer_id = entity.id
+    }
+    if (!isOverride) {
+      formApi.setError('title_translate_api_base', '')
+      if (typeof payload.title_translate_api_base !== 'string' || !payload.title_translate_api_base.trim()) {
+        formApi.setError('title_translate_api_base', '请先填写 API Base URL')
+        Toast.warning('请先填写 API Base URL（例如 https://api.openai.com/v1）')
+        return
+      }
+    }
+    const seq = ++modelsFetchSeqRef.current
+    const reqBase = String(payload.title_translate_api_base ?? '').trim()
+    const reqKey = String(payload.title_translate_api_key ?? '').trim()
+    setFetchingModels(true)
+    try {
+      const res = await sendRequest('/v1/title-translate/models', { arg: payload })
+      const latestValues = formApi.getValues() || {}
+      const latestBase = String(latestValues.title_translate_api_base ?? '').trim()
+      const latestKey = String(latestValues.title_translate_api_key ?? '').trim()
+      if (seq !== modelsFetchSeqRef.current || latestBase !== reqBase || latestKey !== reqKey) {
+        return
+      }
+      const models: string[] = Array.isArray(res?.models) ? res.models : []
+      setUpstreamModels(models)
+      setModelSearchQuery('')
+      if (models.length === 0) {
+        Toast.warning('已连接上游接口，但未返回任何模型，可直接在输入框手动填写模型名')
+      } else {
+        Toast.success(`已获取 ${models.length} 个上游模型，可下拉选择或继续手动输入`)
+      }
+    } catch (err: any) {
+      if (seq !== modelsFetchSeqRef.current) {
+        return
+      }
+      Notification.error({
+        title: '获取上游模型列表失败',
+        content: (
+          <Typography style={{ maxWidth: 450 }}>
+            {extractErrorMessage(err)}
+          </Typography>
+        ),
+        style: { width: 'min-content' },
+      })
+    } finally {
+      if (seq === modelsFetchSeqRef.current) {
+        setFetchingModels(false)
+      }
+    }
+  }
+
+  const handleTestTitleTranslate = async () => {
+    if (testingTranslate) return
+    const values = formApi.getValues() || {}
+    const payload: Record<string, any> = {
+      title_translate_api_base: values.title_translate_api_base,
+      title_translate_api_key: values.title_translate_api_key,
+      title_translate_model: values.title_translate_model,
+      title_translate_prompt: values.title_translate_prompt,
+      title_translate_timeout: values.title_translate_timeout,
+    }
+    formApi.setError('title_translate_api_base', '')
+    formApi.setError('title_translate_model', '')
+    const missing: string[] = []
+    if (typeof payload.title_translate_api_base !== 'string' || !payload.title_translate_api_base.trim()) {
+      formApi.setError('title_translate_api_base', '请填写 API Base URL')
+      missing.push('API Base URL')
+    }
+    if (typeof payload.title_translate_model !== 'string' || !payload.title_translate_model.trim()) {
+      formApi.setError('title_translate_model', '请填写或选择模型名称')
+      missing.push('模型名称')
+    }
+    if (missing.length > 0) {
+      Toast.warning(`请先填写完整配置：${missing.join('、')}`)
+      return
+    }
+    setTestingTranslate(true)
+    try {
+      const res = await sendRequest('/v1/title-translate/test', { arg: payload })
+      Notification.success({
+        title: `标题翻译连通性测试成功（${res?.elapsed_ms ?? '-'}ms）`,
+        content: (
+          <div style={{ maxWidth: 460, lineHeight: 1.6 }}>
+            <div>
+              <b>测试模型：</b>
+              {res?.model || payload.title_translate_model}
+            </div>
+            <div>
+              <b>翻译结果：</b>
+              {res?.translated_title || res?.message}
+            </div>
+          </div>
+        ),
+        duration: 6,
+      })
+    } catch (err: any) {
+      Notification.error({
+        title: '标题翻译连通性测试失败',
+        content: (
+          <Typography style={{ maxWidth: 450 }}>
+            {extractErrorMessage(err)}
+          </Typography>
+        ),
+        style: { width: 'min-content' },
+      })
+    } finally {
+      setTestingTranslate(false)
+    }
+  }
 
   useEffect(() => {
     if (isOverride) return
@@ -572,6 +745,240 @@ bilibili支持 mp4 mkv webm 无需筛选也能上传
             padding: 0,
           }}
         />
+        <Divider margin="16px" align="left">
+          <span style={{ fontWeight: 600, fontSize: 14 }}>
+            YouTube 标题自动翻译（OpenAI 兼容协议）
+          </span>
+        </Divider>
+        {!isOverride ? (
+          <>
+            <Form.Switch
+              field="title_translate_enabled"
+              label="启用 YouTube 上传前标题自动翻译/精简（title_translate_enabled）"
+              extraText={
+                <div style={{ fontSize: '13px', lineHeight: 1.6 }}>
+                  默认关闭，当前仅对 YouTube 视频生效。仅在上传前格式化标题阶段触发，不影响本地下载落盘文件名；翻译后会自动将原始外文标题前置写入视频简介（<code>原标题：...</code>），API 异常或超时时静默降级回退原标题，绝不阻塞投稿。
+                </div>
+              }
+              onChange={checked => {
+                if (!checked) {
+                  formApi.setError('title_translate_api_base', '')
+                  formApi.setError('title_translate_model', '')
+                }
+              }}
+              fieldStyle={{
+                alignSelf: 'stretch',
+                padding: 0,
+              }}
+            />
+            <Form.Input
+              field="title_translate_api_base"
+              label="API Base URL（title_translate_api_base）"
+              placeholder="例如 https://api.openai.com/v1、https://api.deepseek.com/v1 或 http://127.0.0.1:11434/v1"
+              extraText="兼容 OpenAI Chat Completions 协议（/v1/chat/completions），支持 OpenAI、DeepSeek、硅基流动、Gemini 兼容端点及本地 Ollama。"
+              validate={validateTranslateRequired('API Base URL')}
+              onChange={invalidateFetchedModels}
+              style={{ width: '100%' }}
+              fieldStyle={{
+                alignSelf: 'stretch',
+                padding: 0,
+              }}
+              showClear={true}
+            />
+            <Form.Input
+              field="title_translate_api_key"
+              mode="password"
+              label="API Key（title_translate_api_key）"
+              placeholder="本地 Ollama 等无需鉴权服务可留空；已保存密钥将脱敏显示"
+              extraText="接口与页面均脱敏展示，日志严禁明文打印；保持脱敏占位符不变即可继续使用已保存密钥。"
+              onChange={invalidateFetchedModels}
+              style={{ width: '100%' }}
+              fieldStyle={{
+                alignSelf: 'stretch',
+                padding: 0,
+              }}
+              showClear={true}
+            />
+          </>
+        ) : (
+          <Form.Select
+            field="title_translate_enabled"
+            label="单主播标题翻译开关（title_translate_enabled）"
+            placeholder="留空继承全局设置"
+            extraText="仅针对当前 YouTube 主播覆写开关，清空则继承全局配置。"
+            style={{ width: '100%' }}
+            fieldStyle={{
+              alignSelf: 'stretch',
+              padding: 0,
+            }}
+            showClear={true}
+          >
+            <Form.Select.Option value="true">强制开启（true）</Form.Select.Option>
+            <Form.Select.Option value="false">强制关闭（false）</Form.Select.Option>
+          </Form.Select>
+        )}
+        <Form.Select
+          field="title_translate_mode"
+          initValue={
+            isOverride
+              ? undefined
+              : entity && Object.prototype.hasOwnProperty.call(entity, 'title_translate_mode')
+                ? entity['title_translate_mode']
+                : 'on_overflow'
+          }
+          label="触发模式（title_translate_mode）"
+          placeholder={isOverride ? '留空继承全局设置' : 'on_overflow（默认）'}
+          extraText="on_overflow：仅当拼接后的投稿标题超过 80 字符时翻译/精简；always：检测到外文标题（或超 80 字符）即翻译。"
+          style={{ width: '100%' }}
+          fieldStyle={{
+            alignSelf: 'stretch',
+            padding: 0,
+          }}
+          showClear={true}
+        >
+          <Form.Select.Option value="on_overflow">
+            仅超 80 字时翻译/精简（on_overflow，默认）
+          </Form.Select.Option>
+          <Form.Select.Option value="always">
+            检测到外文即翻译（always）
+          </Form.Select.Option>
+        </Form.Select>
+        <div style={{ width: '100%' }}>
+          <Form.AutoComplete
+            field="title_translate_model"
+            label="模型名称（title_translate_model）"
+            placeholder={
+              isOverride
+                ? '留空继承全局模型，可手动输入或点击下方拉取上游列表'
+                : '可直接输入模型名（如 gpt-4o-mini、deepseek-chat），或点击下方获取上游模型'
+            }
+            data={filteredUpstreamModels}
+            onSearch={val => setModelSearchQuery(val)}
+            onFocus={() => setModelSearchQuery('')}
+            validate={validateTranslateRequired('模型名称')}
+            emptyContent={
+              upstreamModels.length > 0
+                ? '无匹配模型，可直接保持当前输入'
+                : '点击下方「获取模型列表」拉取上游可用模型，或直接打字输入'
+            }
+            style={{ width: '100%' }}
+            fieldStyle={{
+              alignSelf: 'stretch',
+              padding: 0,
+            }}
+            showClear={true}
+          />
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 10,
+              flexWrap: 'wrap',
+              marginTop: 6,
+              marginBottom: 10,
+            }}
+          >
+            <Button
+              type="tertiary"
+              size="small"
+              icon={<IconRefresh />}
+              loading={fetchingModels}
+              onClick={handleFetchTranslateModels}
+            >
+              获取模型列表
+            </Button>
+            {!isOverride && (
+              <Button
+                type="secondary"
+                size="small"
+                icon={<IconSend />}
+                loading={testingTranslate}
+                onClick={handleTestTitleTranslate}
+              >
+                测试连通性
+              </Button>
+            )}
+            <Typography.Text type="tertiary" style={{ fontSize: 12 }}>
+              {upstreamModels.length > 0
+                ? `已拉取 ${upstreamModels.length} 个模型，可在上方下拉选择或直接打字填写。`
+                : '通过 GET /models 拉取上游模型；即使上游不支持也可直接手动输入模型名。'}
+            </Typography.Text>
+          </div>
+        </div>
+        <Form.InputNumber
+          field="title_translate_timeout"
+          label="请求超时时间（title_translate_timeout）"
+          placeholder={isOverride ? '留空继承全局（默认 10s）' : '10'}
+          suffix="s"
+          min={1}
+          max={300}
+          step={1}
+          extraText="单次翻译 API 请求超时时间（1~300 秒，默认 10 秒）。超时后自动降级回退原标题，不阻塞上传。"
+          style={{ width: '100%' }}
+          fieldStyle={{
+            alignSelf: 'stretch',
+            padding: 0,
+          }}
+          showClear={true}
+        />
+        <Form.TextArea
+          field="title_translate_prompt"
+          label="自定义系统提示词（title_translate_prompt）"
+          placeholder={
+            isOverride
+              ? '留空继承全局提示词'
+              : '可选，留空使用内置默认提示词（仅输出单行中文标题、保留专有名词、不含引号与解释、控制在目标字数内）'
+          }
+          autosize={{ minRows: 2, maxRows: 5 }}
+          style={{ width: '100%' }}
+          fieldStyle={{
+            alignSelf: 'stretch',
+            padding: 0,
+          }}
+          showClear={true}
+        />
+        {isOverride && (
+          <div style={{ width: '100%', marginTop: 4 }}>
+            <Button
+              type="tertiary"
+              theme="borderless"
+              size="small"
+              style={{ paddingLeft: 0 }}
+              onClick={() => setShowAdvancedTranslateOverride(prev => !prev)}
+            >
+              {showAdvancedTranslateOverride
+                ? '收起高级覆写（API Base / Key）'
+                : '展开高级覆写（单独指定 API Base / Key，默认继承全局）'}
+            </Button>
+            <div style={{ display: showAdvancedTranslateOverride ? 'block' : 'none', width: '100%' }}>
+              <Form.Input
+                field="title_translate_api_base"
+                label="覆写 API Base URL（title_translate_api_base）"
+                placeholder="留空继承全局 API Base URL"
+                onChange={invalidateFetchedModels}
+                style={{ width: '100%' }}
+                fieldStyle={{
+                  alignSelf: 'stretch',
+                  padding: 0,
+                }}
+                showClear={true}
+              />
+              <Form.Input
+                field="title_translate_api_key"
+                mode="password"
+                label="覆写 API Key（title_translate_api_key）"
+                placeholder="留空继承全局 API Key（已保存值脱敏显示）"
+                onChange={invalidateFetchedModels}
+                style={{ width: '100%' }}
+                fieldStyle={{
+                  alignSelf: 'stretch',
+                  padding: 0,
+                }}
+                showClear={true}
+              />
+            </div>
+          </div>
+        )}
       </Collapse.Panel>
     </>
   )
