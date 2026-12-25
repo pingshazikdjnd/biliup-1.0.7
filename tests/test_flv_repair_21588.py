@@ -579,6 +579,43 @@ class TestFlvRepairAnd21588Recovery(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self._tmpdir, 'part2_repaired_p000.flv')))
         self.assertFalse(os.path.exists(os.path.join(self._tmpdir, 'part2_repaired_p001.flv')))
 
+    def test_sync_db_split_files_handles_missing_table_and_updates_filelist_rows(self):
+        from datetime import datetime
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from biliup.common.flv_repair import _sync_db_split_files
+        from biliup.database.models import BaseModel, FileList, StreamerInfo
+
+        # 1. 空表/未初始化库安全放行
+        empty_engine = create_engine('sqlite:///:memory:')
+        empty_session = sessionmaker(bind=empty_engine, autocommit=False)
+        with patch('biliup.database.db.SessionLocal', empty_session):
+            self.assertTrue(_sync_db_split_files('part2.flv', ['part2_repaired_p000.flv']))
+        empty_engine.dispose()
+
+        # 2. 已登记 FileList 行时准确替换为多段新文件名
+        engine = create_engine('sqlite:///:memory:')
+        BaseModel.metadata.create_all(engine)
+        test_session = sessionmaker(bind=engine, autocommit=False)
+        with test_session() as db:
+            si = StreamerInfo(name='tester', url='https://live.test/1', title='t', date=datetime.now(), live_cover_path='')
+            db.add(si)
+            db.flush()
+            db.add(FileList(file='part2.flv', streamer_info_id=si.id))
+            db.commit()
+
+        with patch('biliup.database.db.SessionLocal', test_session):
+            self.assertTrue(
+                _sync_db_split_files(
+                    'part2.flv',
+                    ['part2_repaired_p000.flv', 'part2_repaired_p001.flv'],
+                )
+            )
+        with test_session() as db:
+            names = [row.file for row in db.query(FileList).all()]
+        self.assertEqual(names, ['part2_repaired_p000.flv', 'part2_repaired_p001.flv'])
+        engine.dispose()
+
     @patch('biliup.handler.repair_flv_with_mesio')
     @patch('biliup.handler.send_notification')
     @patch('biliup.handler.uploaded')

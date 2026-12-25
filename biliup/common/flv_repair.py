@@ -175,11 +175,14 @@ def _sync_db_split_files(orig_path: str, new_paths: Sequence[str]) -> bool:
     """当 mesio 拆分出多段新文件名时，同步更新 DB FileList，确保跨模板名反查仍能识别。"""
     if not new_paths:
         return True
+    from sqlalchemy import inspect as sa_inspect
     from biliup.database.db import SessionLocal
     from biliup.database.models import FileList
 
     orig_name = os.path.basename(orig_path)
     with SessionLocal() as db:
+        if not sa_inspect(db.get_bind()).has_table(FileList.__tablename__):
+            return True
         matched_rows = db.query(FileList).filter(FileList.file == orig_name).all()
         if not matched_rows:
             return True
