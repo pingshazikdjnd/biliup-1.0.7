@@ -119,7 +119,11 @@ const OverrideModalContent: React.FC<OverrideModalContentProps> = ({
     const base: Record<string, any> = entity ? { ...entity } : {}
     Object.entries(initialOverride).forEach(([key, value]) => {
       if (!ENTITY_FIELDS.has(key)) {
-        base[key] = value
+        if (key === 'title_translate_enabled' && typeof value === 'boolean') {
+          base[key] = value ? 'true' : 'false'
+        } else {
+          base[key] = value
+        }
       }
     })
     if (typeof initialOverride.filename_prefix === 'string' && initialOverride.filename_prefix !== '') {
@@ -284,7 +288,11 @@ const OverrideModalContent: React.FC<OverrideModalContentProps> = ({
         } else if (overrideTextChanged && !isTouchedTop) {
           // 用户直接清空或修改了 override_text，未在之后手动修改的表单旧值不再回写覆盖
         } else if (val !== undefined && val !== null && val !== '') {
-          overrideConfig[key] = val
+          if (key === 'title_translate_enabled' && (val === 'true' || val === 'false')) {
+            overrideConfig[key] = val === 'true'
+          } else {
+            overrideConfig[key] = val
+          }
         } else if (isTouchedTop) {
           delete overrideConfig[key]
         }

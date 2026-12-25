@@ -613,7 +613,7 @@ def _resolve_upload_stream_info(stream_info: dict, name: str, file_list: List[Up
             merged["date"] = earliest_date
         elif "date" in merged and _date_sort_key(merged["date"]) is None:
             merged.pop("date", None)
-        formatted, _ = fmt_title_and_desc(merged)
+        formatted, _ = fmt_title_and_desc(merged, apply_translate=False)
         stream_info.update(formatted)
         if not stream_info.get("title"):
             stream_info.pop("title", None)

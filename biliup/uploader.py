@@ -5,6 +5,7 @@ import time
 import json
 
 from biliup.config import config
+from .common.title_translate import apply_youtube_title_translation
 from .common.tools import NamedLock
 from .engine.decorators import Plugin
 from .engine.upload import UploadBase
@@ -173,7 +174,7 @@ def biliup_uploader(filelist, data):
                         pass
 
 
-def fmt_title_and_desc_m(data):
+def fmt_title_and_desc_m(data, *, apply_translate: bool = True):
     index = data['name']
     context = {**data}
     streamer = data.get('streamer') or index
@@ -181,14 +182,39 @@ def fmt_title_and_desc_m(data):
     title_tpl = context.get('title') or f'%Y.%m.%d{index}'
     live_title = data.get('room_title') or streamer
     url = data.get('url')
-    data["format_title"] = custom_fmtstr(title_tpl, date, live_title, streamer, url)
+    raw_formatted = custom_fmtstr(title_tpl, date, live_title, streamer, url)
+    data["format_title"] = raw_formatted
     if context.get('description'):
         context['description'] = custom_fmtstr(context.get('description'), date, live_title, streamer, url)
+    if apply_translate and url:
+        _, matched_cfg = resolve_streamer_entry(index, url)
+        effective_streamer_cfg = dict(matched_cfg) if isinstance(matched_cfg, dict) else {}
+        if isinstance(data.get('override'), dict):
+            existing_ov = effective_streamer_cfg.get('override')
+            merged_ov = dict(existing_ov) if isinstance(existing_ov, dict) else {}
+            merged_ov.update(data['override'])
+            effective_streamer_cfg['override'] = merged_ov
+        for key, val in data.items():
+            if key.startswith('title_translate_') and val is not None:
+                effective_streamer_cfg[key] = val
+        final_title, final_desc = apply_youtube_title_translation(
+            raw_formatted_title=raw_formatted,
+            title_template=title_tpl,
+            live_title=live_title,
+            stream_url=url,
+            description=context.get('description'),
+            global_cfg=config.data,
+            streamer_cfg=effective_streamer_cfg or None,
+            format_fn=lambda t: custom_fmtstr(title_tpl, date, t, streamer, url),
+        )
+        data["format_title"] = final_title
+        if final_desc is not None and final_desc != context.get('description'):
+            context['description'] = final_desc
     return data, context
 
 
 # 将格式化标题和简介拆分出来方便复用
-def fmt_title_and_desc(data):
+def fmt_title_and_desc(data, *, apply_translate: bool = True):
     """
     格式化标题和简介
     :param data: {name,url,{
@@ -218,12 +244,30 @@ def fmt_title_and_desc(data):
     stream_url = data.get('url')
 
     if "{title}" in user_format_string:
-        data["format_title"] = custom_fmtstr(user_format_string, upload_date, live_stream_title, streamer_name, stream_url)
+        raw_formatted = custom_fmtstr(user_format_string, upload_date, live_stream_title, streamer_name, stream_url)
     else:
-        data["format_title"] = custom_fmtstr(user_format_string, upload_date, streamer_name, streamer_name, stream_url)
+        raw_formatted = custom_fmtstr(user_format_string, upload_date, streamer_name, streamer_name, stream_url)
+    data["format_title"] = raw_formatted
 
     if context.get('description'):
         context['description'] = custom_fmtstr(context.get('description'), upload_date, live_stream_title, streamer_name, stream_url)
+
+    if apply_translate:
+        effective_url = stream_url or context.get('url')
+        final_title, final_desc = apply_youtube_title_translation(
+            raw_formatted_title=raw_formatted,
+            title_template=user_format_string,
+            live_title=live_stream_title,
+            stream_url=effective_url,
+            description=context.get('description'),
+            global_cfg=config.data,
+            streamer_cfg=streamer_cfg,
+            format_fn=lambda t: custom_fmtstr(user_format_string, upload_date, t, streamer_name, stream_url),
+        )
+        data["format_title"] = final_title
+        if final_desc is not None and final_desc != context.get('description'):
+            context['description'] = final_desc
+
     return data, context
 
 
