@@ -154,6 +154,38 @@ class TestTitleTranslateCore(unittest.TestCase):
             'http://localhost:11434/v1/models',
         )
 
+    def test_override_different_api_base_host_does_not_leak_global_api_key(self):
+        global_cfg = {
+            'title_translate_enabled': True,
+            'title_translate_api_base': 'https://api.openai.com/v1',
+            'title_translate_api_key': 'sk-global-openai-secret',
+            'title_translate_model': 'gpt-4o-mini',
+        }
+        # 1. 覆写不同主机（如本地 Ollama）且未提供 override key -> 不继承全局 key
+        resolved_diff = tt.resolve_translate_config(global_cfg, {
+            'override': {
+                'title_translate_api_base': 'http://127.0.0.1:11434/v1',
+                'title_translate_model': 'qwen2.5:7b',
+            }
+        })
+        self.assertEqual(resolved_diff['api_base'], 'http://127.0.0.1:11434/v1')
+        self.assertEqual(resolved_diff['api_key'], '')
+
+        # 2. 仅覆写模型（同主机）-> 正常继承全局 key
+        resolved_same = tt.resolve_translate_config(global_cfg, {
+            'override': {'title_translate_model': 'gpt-4o'}
+        })
+        self.assertEqual(resolved_same['api_key'], 'sk-global-openai-secret')
+
+        # 3. 覆写不同主机但自带 override key -> 使用自己的 key
+        resolved_own = tt.resolve_translate_config(global_cfg, {
+            'override': {
+                'title_translate_api_base': 'https://api.deepseek.com/v1',
+                'title_translate_api_key': 'sk-deepseek-own-key',
+            }
+        })
+        self.assertEqual(resolved_own['api_key'], 'sk-deepseek-own-key')
+
     def test_non_youtube_is_skipped_completely(self):
         config.data.update({
             'title_translate_enabled': True,

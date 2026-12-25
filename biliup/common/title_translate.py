@@ -299,8 +299,28 @@ def resolve_translate_config(
     if isinstance(streamer_cfg, dict) and isinstance(streamer_cfg.get('override'), dict):
         _apply_layer(streamer_cfg.get('override'))
 
+    # 安全隔离：若单主播覆写切换了不同主机/端口的 api_base 且未自带 api_key，不将全局 api_key 转发至新主机
+    global_base = normalize_api_base(
+        (global_cfg or {}).get('title_translate_api_base') or '', strict=False
+    )
+    override_layer = streamer_cfg.get('override') if isinstance(streamer_cfg, dict) else None
+    streamer_has_own_key = any(
+        isinstance(layer, dict)
+        and isinstance(layer.get('title_translate_api_key'), str)
+        and layer.get('title_translate_api_key').strip()
+        for layer in (streamer_cfg, override_layer)
+    )
+    resolved_base_raw = normalize_api_base(merged.get('title_translate_api_base') or '', strict=False)
+    if (
+        not streamer_has_own_key
+        and global_base
+        and resolved_base_raw
+        and urlparse(global_base).netloc.lower() != urlparse(resolved_base_raw).netloc.lower()
+    ):
+        merged['title_translate_api_key'] = ''
+
     enabled = parse_bool_flag(merged.get('title_translate_enabled'), default=False)
-    api_base = normalize_api_base(merged.get('title_translate_api_base') or '', strict=False)
+    api_base = resolved_base_raw
     raw_key = merged.get('title_translate_api_key')
     api_key = raw_key.strip() if isinstance(raw_key, str) else ''
     raw_model = merged.get('title_translate_model')
