@@ -1624,6 +1624,7 @@ async def users(request):
         raise web.HTTPBadRequest(text="Invalid JSON body")
     if not isinstance(json_data, dict):
         raise web.HTTPBadRequest(text="Invalid request body")
+    _validate_configuration_payload(json_data)
     with SessionLocal() as db:
         try:
             record = db.execute(
@@ -1634,11 +1635,9 @@ async def users(request):
             except Exception:
                 existing_cfg = None
             restore_masked_api_key(json_data, existing_cfg)
-            _validate_configuration_payload(json_data)
             record.value = json.dumps(json_data)
             resp = record.as_dict()
         except NoResultFound:  # 如果数据库中没有空间配置行，新建
-            _validate_configuration_payload(json_data)
             to_save = Configuration(key='config', value=json.dumps(json_data))
             db.add(to_save)
             db.commit()
