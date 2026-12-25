@@ -186,6 +186,61 @@ class TestTitleTranslateCore(unittest.TestCase):
         })
         self.assertEqual(resolved_own['api_key'], 'sk-deepseek-own-key')
 
+    def test_inject_description_preserves_existing_credits_and_single_flight_coalescing(self):
+        # 1. 原简介接近 2000 字且末尾含 @credit 占位符时，缩短前置原标题、绝不截断原简介
+        existing_desc = ('简介内容' * 490) + ' @credit'
+        long_orig = 'Very Long Original English Video Title That Should Be Trimmed Not Existing Desc ' * 3
+        result_desc = tt.inject_original_title_into_description(existing_desc, long_orig)
+        self.assertLessEqual(len(result_desc), tt.MAX_BILI_DESC_LEN)
+        self.assertTrue(result_desc.endswith(existing_desc))
+        self.assertTrue(result_desc.startswith('原标题：'))
+
+        # 2. 并发请求同一 cache key 仅发起 1 次上游 HTTP 请求
+        import threading
+        started = threading.Event()
+        release = threading.Event()
+        call_count = 0
+
+        def _slow_post(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            started.set()
+            release.wait(timeout=3)
+            return _mock_httpx_response(200, {
+                'choices': [{'message': {'content': '并发去重后的翻译标题'}}]
+            })
+
+        mock_client = MagicMock()
+        mock_client.__enter__.return_value = mock_client
+        mock_client.post.side_effect = _slow_post
+
+        resolved_cfg = {
+            'api_base': 'https://api.example.com/v1',
+            'api_key': 'sk-test-concurrent',
+            'model': 'gpt-4o-mini',
+            'mode': 'always',
+            'prompt': '',
+            'timeout': 5.0,
+        }
+        results = []
+        with patch('biliup.common.title_translate.httpx.Client', return_value=mock_client):
+            t1 = threading.Thread(
+                target=lambda: results.append(tt.translate_title_cached('Concurrent Title', resolved_cfg))
+            )
+            t2 = threading.Thread(
+                target=lambda: results.append(tt.translate_title_cached('Concurrent Title', resolved_cfg))
+            )
+            t1.start()
+            self.assertTrue(started.wait(timeout=2))
+            t2.start()
+            time.sleep(0.05)
+            release.set()
+            t1.join(timeout=3)
+            t2.join(timeout=3)
+
+        self.assertEqual(call_count, 1)
+        self.assertEqual(results, ['并发去重后的翻译标题', '并发去重后的翻译标题'])
+
     def test_non_youtube_is_skipped_completely(self):
         config.data.update({
             'title_translate_enabled': True,
@@ -635,14 +690,41 @@ class TestTitleTranslateWebAPI(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r_ov_models.status, 200)
             self.assertEqual(mock_client.get.call_args.kwargs['headers']['Authorization'], f'Bearer {global_key}')
 
-            # 3. 单主播覆写填写了不同的 api_base 且空 api_key -> 不把全局 Key 发给新地址
+            # 3. 单主播覆写填写了不同的 api_base（无论是否带空 key）-> 不把全局 Key 发给新地址
             r_ov_diff = await auth_client.post('/v1/title-translate/models', headers=headers, json={
                 'streamer_id': streamer_id,
                 'title_translate_api_base': 'http://127.0.0.1:11434/v1',
-                'title_translate_api_key': '',
             })
             self.assertEqual(r_ov_diff.status, 200)
             self.assertEqual(mock_client.get.call_args.args[0], 'http://127.0.0.1:11434/v1/models')
+            self.assertNotIn('Authorization', mock_client.get.call_args.kwargs['headers'])
+
+            # 3b. 单主播已保存自定义 override api_base，前端显式清空 api_base 预览 -> 回退全局配置而非沿用旧 override
+            r_ov_custom = await auth_client.post('/v1/streamers', headers=headers, json={
+                'remark': 'yt_cleared',
+                'url': 'https://www.youtube.com/@cleared/videos',
+                'override': {
+                    'title_translate_api_base': 'https://override-only.example.com/v1',
+                    'title_translate_api_key': 'sk-override-key-9999',
+                },
+            })
+            cleared_id = (await r_ov_custom.json())['id']
+            r_ov_clear_preview = await auth_client.post('/v1/title-translate/models', headers=headers, json={
+                'streamer_id': cleared_id,
+                'title_translate_api_base': '',
+                'title_translate_api_key': '',
+            })
+            self.assertEqual(r_ov_clear_preview.status, 200)
+            self.assertEqual(mock_client.get.call_args.args[0], 'https://api.example.com/v1/models')
+            self.assertEqual(mock_client.get.call_args.kwargs['headers']['Authorization'], f'Bearer {global_key}')
+
+            # 3c. 全局请求修改了不同 api_base 但携带原脱敏占位符 -> 不向新主机恢复旧全局 Key
+            r_global_diff_host = await auth_client.post('/v1/title-translate/models', headers=headers, json={
+                'title_translate_api_base': 'https://other-provider.example.com/v1',
+                'title_translate_api_key': 'sk-****7777',
+            })
+            self.assertEqual(r_global_diff_host.status, 200)
+            self.assertEqual(mock_client.get.call_args.args[0], 'https://other-provider.example.com/v1/models')
             self.assertNotIn('Authorization', mock_client.get.call_args.kwargs['headers'])
 
             # 4. 测试连通性端点携带脱敏占位符 -> 自动还原真实 Key 并返回翻译预览

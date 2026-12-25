@@ -83,6 +83,13 @@ const YouTube: React.FC<Props> = props => {
     )
   )
   const statusSeqRef = useRef(0)
+  const modelsFetchSeqRef = useRef(0)
+
+  const invalidateFetchedModels = () => {
+    modelsFetchSeqRef.current += 1
+    setUpstreamModels([])
+    setModelSearchQuery('')
+  }
 
   const filteredUpstreamModels = useMemo(() => {
     const q = modelSearchQuery.trim().toLowerCase()
@@ -135,9 +142,18 @@ const YouTube: React.FC<Props> = props => {
         return
       }
     }
+    const seq = ++modelsFetchSeqRef.current
+    const reqBase = String(payload.title_translate_api_base ?? '').trim()
+    const reqKey = String(payload.title_translate_api_key ?? '').trim()
     setFetchingModels(true)
     try {
       const res = await sendRequest('/v1/title-translate/models', { arg: payload })
+      const latestValues = formApi.getValues() || {}
+      const latestBase = String(latestValues.title_translate_api_base ?? '').trim()
+      const latestKey = String(latestValues.title_translate_api_key ?? '').trim()
+      if (seq !== modelsFetchSeqRef.current || latestBase !== reqBase || latestKey !== reqKey) {
+        return
+      }
       const models: string[] = Array.isArray(res?.models) ? res.models : []
       setUpstreamModels(models)
       setModelSearchQuery('')
@@ -147,6 +163,9 @@ const YouTube: React.FC<Props> = props => {
         Toast.success(`已获取 ${models.length} 个上游模型，可下拉选择或继续手动输入`)
       }
     } catch (err: any) {
+      if (seq !== modelsFetchSeqRef.current) {
+        return
+      }
       Notification.error({
         title: '获取上游模型列表失败',
         content: (
@@ -157,7 +176,9 @@ const YouTube: React.FC<Props> = props => {
         style: { width: 'min-content' },
       })
     } finally {
-      setFetchingModels(false)
+      if (seq === modelsFetchSeqRef.current) {
+        setFetchingModels(false)
+      }
     }
   }
 
@@ -756,6 +777,7 @@ bilibili支持 mp4 mkv webm 无需筛选也能上传
               placeholder="例如 https://api.openai.com/v1、https://api.deepseek.com/v1 或 http://127.0.0.1:11434/v1"
               extraText="兼容 OpenAI Chat Completions 协议（/v1/chat/completions），支持 OpenAI、DeepSeek、硅基流动、Gemini 兼容端点及本地 Ollama。"
               validate={validateTranslateRequired('API Base URL')}
+              onChange={invalidateFetchedModels}
               style={{ width: '100%' }}
               fieldStyle={{
                 alignSelf: 'stretch',
@@ -769,6 +791,7 @@ bilibili支持 mp4 mkv webm 无需筛选也能上传
               label="API Key（title_translate_api_key）"
               placeholder="本地 Ollama 等无需鉴权服务可留空；已保存密钥将脱敏显示"
               extraText="接口与页面均脱敏展示，日志严禁明文打印；保持脱敏占位符不变即可继续使用已保存密钥。"
+              onChange={invalidateFetchedModels}
               style={{ width: '100%' }}
               fieldStyle={{
                 alignSelf: 'stretch',
@@ -932,6 +955,7 @@ bilibili支持 mp4 mkv webm 无需筛选也能上传
                 field="title_translate_api_base"
                 label="覆写 API Base URL（title_translate_api_base）"
                 placeholder="留空继承全局 API Base URL"
+                onChange={invalidateFetchedModels}
                 style={{ width: '100%' }}
                 fieldStyle={{
                   alignSelf: 'stretch',
@@ -944,6 +968,7 @@ bilibili支持 mp4 mkv webm 无需筛选也能上传
                 mode="password"
                 label="覆写 API Key（title_translate_api_key）"
                 placeholder="留空继承全局 API Key（已保存值脱敏显示）"
+                onChange={invalidateFetchedModels}
                 style={{ width: '100%' }}
                 fieldStyle={{
                   alignSelf: 'stretch',

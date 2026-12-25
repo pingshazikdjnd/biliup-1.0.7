@@ -76,12 +76,16 @@ _EDGE_STRIP_CHARS = ' \t\n\r"\'\u201c\u201d\u2018\u2019`'
 
 _cache_lock = threading.Lock()
 _translation_cache: "OrderedDict[Tuple[Any, ...], str]" = OrderedDict()
+_inflight_events: Dict[Tuple[Any, ...], threading.Event] = {}
 
 
 def clear_translation_cache() -> None:
     """清空进程内标题翻译缓存（主要供测试使用）。"""
     with _cache_lock:
         _translation_cache.clear()
+        for ev in _inflight_events.values():
+            ev.set()
+        _inflight_events.clear()
 
 
 def _get_ssl_verify():
@@ -252,6 +256,17 @@ def normalize_api_base(api_base: Any, *, strict: bool = False) -> str:
     return cleaned
 
 
+def same_api_origin(base_a: Any, base_b: Any) -> bool:
+    """判断两个 API Base URL 是否属于同一 origin（scheme + netloc）。"""
+    norm_a = normalize_api_base(base_a or '', strict=False)
+    norm_b = normalize_api_base(base_b or '', strict=False)
+    if not norm_a or not norm_b:
+        return False
+    pa = urlparse(norm_a)
+    pb = urlparse(norm_b)
+    return pa.scheme.lower() == pb.scheme.lower() and pa.netloc.lower() == pb.netloc.lower()
+
+
 def build_chat_completions_url(api_base: str) -> str:
     base = normalize_api_base(api_base, strict=True)
     if not base:
@@ -299,7 +314,7 @@ def resolve_translate_config(
     if isinstance(streamer_cfg, dict) and isinstance(streamer_cfg.get('override'), dict):
         _apply_layer(streamer_cfg.get('override'))
 
-    # 安全隔离：若单主播覆写切换了不同主机/端口的 api_base 且未自带 api_key，不将全局 api_key 转发至新主机
+    # 安全隔离：若单主播覆写切换了不同 origin（scheme + netloc）的 api_base 且未自带 api_key，不将全局 api_key 转发至新地址
     global_base = normalize_api_base(
         (global_cfg or {}).get('title_translate_api_base') or '', strict=False
     )
@@ -315,7 +330,7 @@ def resolve_translate_config(
         not streamer_has_own_key
         and global_base
         and resolved_base_raw
-        and urlparse(global_base).netloc.lower() != urlparse(resolved_base_raw).netloc.lower()
+        and not same_api_origin(global_base, resolved_base_raw)
     ):
         merged['title_translate_api_key'] = ''
 
@@ -506,10 +521,36 @@ def translate_title_cached(
         return None
 
     cache_key = (source_title, api_base, model, mode, max_chars, prompt)
-    cached = _cache_get(cache_key)
-    if cached is not None:
-        logger.debug('YouTube 标题翻译命中缓存: %r -> %r', source_title, cached)
-        return cached
+    while True:
+        with _cache_lock:
+            cached = _translation_cache.get(cache_key)
+            if cached is not None:
+                _translation_cache.move_to_end(cache_key)
+                logger.debug('YouTube 标题翻译命中缓存: %r -> %r', source_title, cached)
+                return cached
+            existing_event = _inflight_events.get(cache_key)
+            if existing_event is None:
+                leader_event = threading.Event()
+                _inflight_events[cache_key] = leader_event
+                is_leader = True
+            else:
+                leader_event = existing_event
+                is_leader = False
+
+        if is_leader:
+            break
+
+        # 等待同 Key 的首个上游请求完成（限制最大等待时间避免长阻塞）
+        finished = leader_event.wait(timeout=timeout)
+        cached = _cache_get(cache_key)
+        if cached is not None:
+            logger.debug('YouTube 标题翻译复用并发结果: %r -> %r', source_title, cached)
+            return cached
+        if not finished:
+            logger.warning('YouTube 标题翻译等待并发请求超时，回退原标题')
+            return None
+        # 首个请求失败未写入缓存：直接回退原标题，避免同一瞬间惊群打爆失败上游
+        return None
 
     try:
         translated = _call_chat_completions(
@@ -525,29 +566,35 @@ def translate_title_cached(
         safe_err = scrub_secret(str(exc), api_key)
         logger.warning('YouTube 标题翻译失败，回退原标题: %s', safe_err)
         return None
-
-    _cache_set(cache_key, translated)
-    logger.info('YouTube 标题翻译完成 (model=%s): %r -> %r', model, source_title, translated)
-    return translated
+    else:
+        _cache_set(cache_key, translated)
+        logger.info('YouTube 标题翻译完成 (model=%s): %r -> %r', model, source_title, translated)
+        return translated
+    finally:
+        with _cache_lock:
+            if _inflight_events.get(cache_key) is leader_event:
+                _inflight_events.pop(cache_key, None)
+            leader_event.set()
 
 
 def inject_original_title_into_description(description: Optional[str], original_title: Optional[str]) -> str:
-    """将原始标题前置写入视频简介（若简介已包含该原标题则不重复写入），并遵守 B 站 2000 字上限。"""
+    """将原始标题前置写入视频简介（若简介已包含该原标题则不重复写入）；超 2000 字时优先缩短前置标题，保留原简介与 @credit 完整。"""
     orig = (original_title or '').strip()
     existing = '' if description is None else str(description)
     if not orig:
         return existing
     if orig in existing:
         return existing
-    header = f'原标题：{orig}'
     existing_stripped = existing.strip()
+    prefix = '原标题：'
+    separator_len = 2 if existing_stripped else 0
+    budget = MAX_BILI_DESC_LEN - len(prefix) - separator_len - len(existing_stripped)
+    if budget <= 0:
+        return existing
+    header = f'{prefix}{orig[:budget]}'
     if not existing_stripped:
-        combined = header
-    else:
-        combined = f'{header}\n\n{existing_stripped}'
-    if len(combined) > MAX_BILI_DESC_LEN:
-        combined = combined[:MAX_BILI_DESC_LEN]
-    return combined
+        return header
+    return f'{header}\n\n{existing_stripped}'
 
 
 def apply_youtube_title_translation(

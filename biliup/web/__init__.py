@@ -48,10 +48,12 @@ from biliup.common.title_translate import (
     TITLE_TRANSLATE_CONFIG_KEYS as _TITLE_TRANSLATE_CONFIG_KEYS,
     VALID_MODES as _TITLE_TRANSLATE_VALID_MODES,
     fetch_upstream_models,
+    is_masked_api_key,
     normalize_api_base,
     parse_bool_flag,
     redact_title_translate_api_key,
     restore_masked_api_key,
+    same_api_origin,
     test_title_translate,
 )
 from biliup.config import (
@@ -1738,32 +1740,53 @@ def _resolve_title_translate_request_cfg(payload: dict) -> dict:
     has_translate_payload = any(
         k in payload for k in _TITLE_TRANSLATE_CONFIG_KEYS
     )
+    global_base = normalize_api_base(stored_global.get('title_translate_api_base') or '', strict=False)
+    override_base = normalize_api_base(
+        (stored_override or {}).get('title_translate_api_base') or '', strict=False
+    )
+
     if streamer_id is not None:
         req_cfg = {
             k: stored_global[k]
             for k in _TITLE_TRANSLATE_CONFIG_KEYS
             if k in stored_global and stored_global[k] not in (None, '')
         }
+        # 区分「未传字段」（保留已保存 override）与「显式清空字段」（回退全局配置，与保存行为一致）
         if isinstance(stored_override, dict):
             for k in _TITLE_TRANSLATE_CONFIG_KEYS:
+                if k in payload and payload[k] in (None, ''):
+                    continue
                 if k in stored_override and stored_override[k] not in (None, ''):
                     req_cfg[k] = stored_override[k]
         for k in _TITLE_TRANSLATE_CONFIG_KEYS:
             if k in payload and payload[k] not in (None, ''):
                 req_cfg[k] = payload[k]
-        # 若单主播覆写明确指定了与全局不同的 api_base 且同时提交了空 api_key，不把全局密钥转发到新地址
-        if (
-            payload.get('title_translate_api_base')
-            and 'title_translate_api_key' in payload
-            and (payload.get('title_translate_api_key') in (None, ''))
-        ):
-            payload_base = normalize_api_base(payload.get('title_translate_api_base'), strict=False)
-            global_base = normalize_api_base(stored_global.get('title_translate_api_base') or '', strict=False)
-            if payload_base and payload_base != global_base:
+
+        effective_base = normalize_api_base(req_cfg.get('title_translate_api_base') or '', strict=False)
+        # 严格按 origin 绑定密钥，防止把旧/全局密钥转发到新切换的主机
+        if 'title_translate_api_key' in payload and payload['title_translate_api_key'] not in (None, ''):
+            submitted_key = payload['title_translate_api_key']
+            stored_ov_key = (stored_override or {}).get('title_translate_api_key')
+            stored_gl_key = stored_global.get('title_translate_api_key')
+            if is_masked_api_key(submitted_key, stored_ov_key):
+                ov_key_base = override_base or global_base
+                req_cfg['title_translate_api_key'] = (
+                    stored_ov_key if same_api_origin(effective_base, ov_key_base) else ''
+                )
+            elif is_masked_api_key(submitted_key, stored_gl_key):
+                req_cfg['title_translate_api_key'] = (
+                    stored_gl_key if same_api_origin(effective_base, global_base) else ''
+                )
+        else:
+            # 未显式输入新密钥（省略或清空）：仅在与密钥来源同一 origin 时才允许继承已存密钥
+            key_from_override = (
+                'title_translate_api_key' not in payload
+                and isinstance(stored_override, dict)
+                and bool(str(stored_override.get('title_translate_api_key') or '').strip())
+            )
+            key_source_base = (override_base or global_base) if key_from_override else global_base
+            if effective_base and not same_api_origin(effective_base, key_source_base):
                 req_cfg['title_translate_api_key'] = ''
-        if isinstance(stored_override, dict):
-            restore_masked_api_key(req_cfg, stored_override)
-        restore_masked_api_key(req_cfg, stored_global)
         return req_cfg
 
     if not has_translate_payload:
@@ -1774,7 +1797,14 @@ def _resolve_title_translate_request_cfg(payload: dict) -> dict:
         for k in _TITLE_TRANSLATE_CONFIG_KEYS
         if k in payload
     }
-    restore_masked_api_key(req_cfg, stored_global)
+    effective_base = normalize_api_base(req_cfg.get('title_translate_api_base') or '', strict=False)
+    submitted_key = req_cfg.get('title_translate_api_key')
+    stored_gl_key = stored_global.get('title_translate_api_key')
+    if is_masked_api_key(submitted_key, stored_gl_key):
+        if same_api_origin(effective_base, global_base):
+            req_cfg['title_translate_api_key'] = stored_gl_key
+        else:
+            req_cfg['title_translate_api_key'] = ''
     return req_cfg
 
 
