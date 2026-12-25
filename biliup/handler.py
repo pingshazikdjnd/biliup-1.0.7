@@ -7,6 +7,7 @@ import requests
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from functools import reduce
 from pathlib import Path
@@ -14,7 +15,12 @@ from typing import Dict, List, Set, Union
 
 from biliup.config import config
 from .app import event_manager, context, pending_download_urls
-from .common.notify import send_notification
+from .common.flv_repair import (
+    is_timestamp_jump_error,
+    parse_21588_part_index,
+    repair_flv_with_mesio,
+)
+from .common.notify import is_notify_enabled_value, send_notification
 from .common.tools import NamedLock, get_file_birth_timestamp, get_file_create_timestamp, processor
 from .common.util import check_timerange
 from .database.db import get_stream_info_by_filename, SessionLocal
@@ -317,7 +323,136 @@ def is_unrecoverable_error(e: Union[Exception, str, None]) -> bool:
         return True
     if _UNRECOVERABLE_OS_ERROR_RE.search(err_str):
         return True
+    if is_timestamp_jump_error(e):
+        return True
     return bool(_UNRECOVERABLE_CODE_RE.search(err_str))
+
+
+@contextmanager
+def _hold_upload_filename_lock(file_path: str):
+    """修复阶段临时占用 upload_filename，避免并发/手动上传同时读取正在替换的文件。"""
+    base_name = os.path.normpath(os.path.splitext(file_path)[0])
+    added = False
+    with NamedLock('upload_filename'):
+        current = context.setdefault('upload_filename', [])
+        if base_name not in current:
+            current.append(base_name)
+            added = True
+    try:
+        yield
+    finally:
+        if added:
+            with NamedLock('upload_filename'):
+                current = context.setdefault('upload_filename', [])
+                try:
+                    current.remove(base_name)
+                except ValueError:
+                    pass
+
+
+def _delete_corrupt_part_and_danmaku(item: UploadBase.FileInfo) -> None:
+    """磁盘空间不足无法修复时，删除明确损坏的分P及其同名弹幕并清理计数。"""
+    for path in (item.video, item.danmaku):
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+                logger.warning(f'已删除损坏分P/关联文件（磁盘空间不足以修复）: {path}')
+            except OSError:
+                logger.warning(f'删除损坏分P/关联文件失败: {path}', exc_info=True)
+    with NamedLock("file_upload_count"):
+        file_upload_count = context.setdefault('file_upload_count', {})
+        file_upload_count.pop(item.video, None)
+
+
+def _transfer_upload_counts(old_video: str, new_videos: List[str]) -> None:
+    if not new_videos or new_videos == [old_video]:
+        return
+    with NamedLock("file_upload_count"):
+        file_upload_count = context.setdefault('file_upload_count', {})
+        prev = file_upload_count.pop(old_video, 0)
+        for new_video in new_videos:
+            file_upload_count[new_video] = prev
+
+
+def _build_unrecoverable_alert_content(name: str, url: str, err: Exception, repair_detail: str = '') -> str:
+    if is_timestamp_jump_error(err):
+        hint = repair_detail or (
+            '检测到视频存在时间戳跳变/需重新压制问题（21588），该批文件已停止自动重试。'
+            '可使用 mesio --fix 修复对应分P后重新上传，或在全局设置中开启 auto_repair_flv。'
+        )
+        return f"主播: {name}\nURL: {url}\n错误信息: {err}\n{hint}"
+    return f"主播: {name}\nURL: {url}\n错误信息: {err}\n该批文件已被标记跳过重试，请检查账号状态或Cookie。"
+
+
+def _attempt_21588_recovery(
+    name: str,
+    url: str,
+    err: Exception,
+    affected_files: List[UploadBase.FileInfo],
+):
+    """收到 21588 且开启 auto_repair_flv 时尝试定位修复目标分P，低磁盘时直接删除坏分P并续传。"""
+    target_idx = parse_21588_part_index(err, len(affected_files))
+    if target_idx is None:
+        return (
+            'abort',
+            affected_files,
+            '多P投稿报错未指明具体损坏分P，为避免误操作已保留全部原文件并熔断重试。',
+        )
+
+    target_item = affected_files[target_idx]
+    target_name = os.path.basename(target_item.video)
+    with _hold_upload_filename_lock(target_item.video):
+        outcome = repair_flv_with_mesio(
+            target_item.video,
+            disk_stop_threshold_gb=config.get('disk_stop_threshold_gb', 0) or 0,
+            mesio_path=config.get('mesio_path'),
+            stop_event=_upload_shutdown_event,
+        )
+
+    if outcome.status == 'repaired':
+        repaired_items: List[UploadBase.FileInfo] = []
+        for idx_out, out_path in enumerate(outcome.replaced_files):
+            if out_path == target_item.video:
+                repaired_items.append(target_item)
+            else:
+                xml_candidate = os.path.splitext(out_path)[0] + '.xml'
+                danmaku = xml_candidate if idx_out == 0 and target_item.danmaku and os.path.exists(xml_candidate) else None
+                repaired_items.append(UploadBase.FileInfo(video=out_path, danmaku=danmaku))
+        _transfer_upload_counts(target_item.video, outcome.replaced_files)
+        new_files = affected_files[:target_idx] + repaired_items + affected_files[target_idx + 1:]
+        logger.warning(f"{name} 第 {target_idx + 1}P（{target_name}）21588 自动修复完成，立即重传 1 次")
+        return ('retry', new_files, '')
+
+    if outcome.status == 'insufficient_disk':
+        _delete_corrupt_part_and_danmaku(target_item)
+        remaining_files = [item for idx, item in enumerate(affected_files) if idx != target_idx]
+        if remaining_files:
+            action_note = f"将立即使用剩余 {len(remaining_files)} 个完好分P自动重传 1 次。"
+        else:
+            action_note = "该次投稿仅此 1P，已清理并结束本轮上传。"
+        send_notification(
+            title=f"biliup 磁盘不足丢弃损坏分P告警: {name}",
+            content=(
+                f"主播: {name}\nURL: {url}\n"
+                f"第 {target_idx + 1}P（{target_name}）存在时间戳跳变（21588），但{outcome.reason}。\n"
+                f"已直接删除该损坏分P以保护磁盘空间，{action_note}"
+            ),
+            streamer_name=name,
+            error_type="low_disk_corrupt_part_deleted",
+        )
+        if remaining_files:
+            logger.warning(
+                f"{name} 磁盘空间不足，已删除损坏第 {target_idx + 1}P（{target_name}），继续重传剩余 {len(remaining_files)} 个分P"
+            )
+            return ('retry', remaining_files, '')
+        logger.warning(f"{name} 磁盘空间不足，已删除唯一损坏分P（{target_name}），结束本轮上传")
+        return ('done_empty', [], '')
+
+    return (
+        'abort',
+        affected_files,
+        f"尝试自动修复第 {target_idx + 1}P（{target_name}）未成功（{outcome.reason}），原文件已保留并熔断后续重试。",
+    )
 
 
 def _date_sort_key(date_val):
@@ -582,72 +717,107 @@ def process_upload(stream_info):
             # 上传webhook部分
             expt = None
             webhook_failed = False
+            current_files = list(file_list)
+            auto_repair_attempted = False
+            repair_detail = ''
             try:
-                UploadBase.reset_last_claimed_videos()
-                res_files = upload(stream_info, target_files=[item.video for item in file_list])
-                claimed_videos = UploadBase.get_last_claimed_videos()
-                if res_files:
-                    filelist = res_files
-                    if claimed_videos is not None:
-                        claimed_set = set(claimed_videos)
-                        unclaimed_files = [item for item in file_list if item.video not in claimed_set]
-                        if unclaimed_files:
-                            _rollback_file_upload_counts(unclaimed_files)
-                else:
-                    logger.info(f"{name} 未实际占用待传文件，回退本批重试计数")
-                    _rollback_file_upload_counts(file_list)
-            except Exception as e:
-                claimed_videos = UploadBase.get_last_claimed_videos()
-                expt = e
-                logger.error(f"{name} 上传异常: {e}")
-                if claimed_videos is not None:
-                    claimed_set = set(claimed_videos)
-                    affected_files = [item for item in file_list if item.video in claimed_set]
-                    unclaimed_files = [item for item in file_list if item.video not in claimed_set]
-                    if unclaimed_files:
-                        _rollback_file_upload_counts(unclaimed_files)
-                else:
-                    affected_files = file_list
+                while True:
+                    if _upload_shutdown_event.is_set():
+                        logger.info(f'{name} -> {url} 收到停机信号，回退计数并取消本次上传')
+                        _rollback_file_upload_counts(current_files)
+                        return
+                    expt = None
+                    try:
+                        UploadBase.reset_last_claimed_videos()
+                        res_files = upload(stream_info, target_files=[item.video for item in current_files])
+                        claimed_videos = UploadBase.get_last_claimed_videos()
+                        if res_files:
+                            filelist = res_files
+                            if claimed_videos is not None:
+                                claimed_set = set(claimed_videos)
+                                unclaimed_files = [item for item in current_files if item.video not in claimed_set]
+                                if unclaimed_files:
+                                    _rollback_file_upload_counts(unclaimed_files)
+                        else:
+                            logger.info(f"{name} 未实际占用待传文件，回退本批重试计数")
+                            _rollback_file_upload_counts(current_files)
+                        break
+                    except Exception as e:
+                        claimed_videos = UploadBase.get_last_claimed_videos()
+                        expt = e
+                        logger.error(f"{name} 上传异常: {e}")
+                        if claimed_videos is not None:
+                            claimed_set = set(claimed_videos)
+                            file_by_video = {item.video: item for item in current_files}
+                            affected_files = [file_by_video[v] for v in claimed_videos if v in file_by_video]
+                            unclaimed_files = [item for item in current_files if item.video not in claimed_set]
+                            if unclaimed_files:
+                                _rollback_file_upload_counts(unclaimed_files)
+                        else:
+                            affected_files = list(current_files)
 
-                if not affected_files:
-                    pass
-                elif is_unrecoverable_error(e):
-                    logger.error(f"{name} 检测到不可自愈上传错误 ({e})，标记该批文件不再重试")
-                    with NamedLock("file_upload_count"):
-                        file_upload_count = context.setdefault('file_upload_count', {})
-                        for item in affected_files:
-                            file_upload_count[item.video] = max_upload_limit
-                    marked_videos = _mark_notified_exhausted(name, affected_files, max_upload_limit, all_files=True)
-                    send_notification(
-                        title=f"biliup 上传不可自愈错误告警: {name}",
-                        content=f"主播: {name}\nURL: {url}\n错误信息: {e}\n该批文件已被标记跳过重试，请检查账号状态或Cookie。",
-                        streamer_name=name,
-                        error_type="unrecoverable_upload_error",
-                        on_failure=lambda vids=marked_videos: _unmark_notified_exhausted(name, vids),
-                    )
-                else:
-                    if claimed_videos is not None and len(affected_files) < len(file_list):
-                        with NamedLock("file_upload_count"):
-                            file_upload_count = context.setdefault('file_upload_count', {})
-                            affected_max_after = max(
-                                (file_upload_count.get(item.video, 0) for item in affected_files),
-                                default=0,
+                        if not affected_files:
+                            break
+
+                        if (
+                            not auto_repair_attempted
+                            and is_timestamp_jump_error(e)
+                            and is_notify_enabled_value(config.get('auto_repair_flv', False))
+                        ):
+                            auto_repair_attempted = True
+                            rec_action, next_files, detail = _attempt_21588_recovery(
+                                name, url, e, affected_files
                             )
-                        hit_limit = affected_max_after >= max_upload_limit
-                        reported_count = affected_max_after
-                    else:
-                        hit_limit = upload_count + 1 >= max_upload_limit
-                        reported_count = upload_count + 1
-                    if hit_limit:
-                        logger.warning(f"上传次数达到阈值: {name}")
-                        marked_videos = _mark_notified_exhausted(name, affected_files, max_upload_limit)
-                        send_notification(
-                            title=f"biliup 上传达到重试上限告警: {name}",
-                            content=f"主播: {name}\nURL: {url}\n部分或全部待传文件重试次数已达到阈值 ({reported_count}/{max_upload_limit})，达到上限的文件将停止自动重试（其余未达上限文件仍会在后续重试）。最后一次错误: {e}",
-                            streamer_name=name,
-                            error_type="max_upload_limit_reached",
-                            on_failure=lambda vids=marked_videos: _unmark_notified_exhausted(name, vids),
-                        )
+                            if detail:
+                                repair_detail = detail
+                            if rec_action == 'retry':
+                                current_files = next_files
+                                continue
+                            if rec_action == 'done_empty':
+                                expt = None
+                                filelist = None
+                                break
+                        elif auto_repair_attempted and is_timestamp_jump_error(e) and not repair_detail:
+                            repair_detail = '已完成一次 21588 自动修复或低磁盘丢弃坏分P重传，但再次提交仍失败，原文件已保留并熔断重试。'
+
+                        if is_unrecoverable_error(e):
+                            logger.error(f"{name} 检测到不可自愈上传错误 ({e})，标记该批文件不再重试")
+                            with NamedLock("file_upload_count"):
+                                file_upload_count = context.setdefault('file_upload_count', {})
+                                for item in affected_files:
+                                    file_upload_count[item.video] = max_upload_limit
+                            marked_videos = _mark_notified_exhausted(name, affected_files, max_upload_limit, all_files=True)
+                            send_notification(
+                                title=f"biliup 上传不可自愈错误告警: {name}",
+                                content=_build_unrecoverable_alert_content(name, url, e, repair_detail=repair_detail),
+                                streamer_name=name,
+                                error_type="unrecoverable_upload_error",
+                                on_failure=lambda vids=marked_videos: _unmark_notified_exhausted(name, vids),
+                            )
+                        else:
+                            if claimed_videos is not None and len(affected_files) < len(current_files):
+                                with NamedLock("file_upload_count"):
+                                    file_upload_count = context.setdefault('file_upload_count', {})
+                                    affected_max_after = max(
+                                        (file_upload_count.get(item.video, 0) for item in affected_files),
+                                        default=0,
+                                    )
+                                hit_limit = affected_max_after >= max_upload_limit
+                                reported_count = affected_max_after
+                            else:
+                                hit_limit = upload_count + 1 >= max_upload_limit
+                                reported_count = upload_count + 1
+                            if hit_limit:
+                                logger.warning(f"上传次数达到阈值: {name}")
+                                marked_videos = _mark_notified_exhausted(name, affected_files, max_upload_limit)
+                                send_notification(
+                                    title=f"biliup 上传达到重试上限告警: {name}",
+                                    content=f"主播: {name}\nURL: {url}\n部分或全部待传文件重试次数已达到阈值 ({reported_count}/{max_upload_limit})，达到上限的文件将停止自动重试（其余未达上限文件仍会在后续重试）。最后一次错误: {e}",
+                                    streamer_name=name,
+                                    error_type="max_upload_limit_reached",
+                                    on_failure=lambda vids=marked_videos: _unmark_notified_exhausted(name, vids),
+                                )
+                        break
             finally:
                 UploadBase.reset_last_claimed_videos()
                 streamer_cfg_for_post = _get_streamer_cfg_by_name_or_url(name, url)

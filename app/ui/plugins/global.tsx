@@ -552,6 +552,20 @@ const Global: React.FC = () => {
           showClear={true}
         />
 
+        <Form.Switch
+          field="auto_repair_flv"
+          extraText={
+            <div style={{ fontSize: '14px' }}>
+              默认关闭。开启后，当投稿提交被 B 站打回 21588（时间戳跳变）且能精确定位到损坏分P时，自动调用 mesio --fix 无损修复该分P并重传一次；若磁盘剩余空间不足以修复（含硬水位余量），将直接删除该损坏分P并重传其余完好分P（若无 mesio 或修复失败则保留原文件并停止重试）。
+            </div>
+          }
+          label="21588 时间戳跳变自动修复（auto_repair_flv）"
+          fieldStyle={{
+            alignSelf: 'stretch',
+            padding: 0,
+          }}
+        />
+
         <Form.InputNumber
           field="pool2_size"
           extraText={

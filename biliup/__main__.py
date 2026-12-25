@@ -150,11 +150,13 @@ async def main(args):
         logging.getLogger('biliup').warning('初始化 yt-dlp 本地版本覆盖失败', exc_info=True)
 
     from biliup.app import event_manager
+    from biliup.common.flv_repair import recover_stale_repair_tmp
     from biliup.engine.download import recover_stale_mesio_tmp, reset_download_shutdown
     reset_download_shutdown()
 
     # 启动时删除临时文件夹，并恢复异常退出残留的 mesio 分段录像
     shutil.rmtree('./cache/temp', ignore_errors=True)
+    recover_stale_repair_tmp()
     try:
         recover_stale_mesio_tmp()
     except Exception:
