@@ -620,6 +620,18 @@ def _validate_configuration_payload(data: dict) -> None:
             data[key] = _validate_non_negative_number(data[key], key)
     if 'filename_prefix' in data:
         _validate_safe_filename_component(data['filename_prefix'], 'filename_prefix', allow_empty=True)
+    if 'auto_repair_flv' in data and data['auto_repair_flv'] is not None:
+        raw_repair = data['auto_repair_flv']
+        if isinstance(raw_repair, bool):
+            pass
+        elif isinstance(raw_repair, str) and raw_repair.strip().lower() in (
+            'true', 'false', '1', '0', 'yes', 'no', 'on', 'off'
+        ):
+            data['auto_repair_flv'] = raw_repair.strip().lower() in ('true', '1', 'yes', 'on')
+        elif isinstance(raw_repair, int) and raw_repair in (0, 1):
+            data['auto_repair_flv'] = bool(raw_repair)
+        else:
+            raise web.HTTPBadRequest(text="auto_repair_flv 必须为布尔值")
     if 'notify_smtp_port' in data and data['notify_smtp_port'] not in (None, ''):
         parsed_smtp, _, port_error = parse_smtp_config(data, strict_port=True)
         if port_error:

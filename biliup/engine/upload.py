@@ -279,8 +279,9 @@ class UploadBase:
             lock_acquired = True
             file_list = UploadBase.file_list(self.principal)
             if allowed_files is not None:
-                allowed_set = set(allowed_files)
-                file_list = [f for f in file_list if f.video in allowed_set]
+                order_index = {path: idx for idx, path in enumerate(allowed_files)}
+                file_list = [f for f in file_list if f.video in order_index]
+                file_list.sort(key=lambda f: order_index[f.video])
 
             if len(file_list) > 0:
                 claimed_files = []
