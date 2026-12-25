@@ -38,12 +38,16 @@ logger = logging.getLogger('biliup')
 
 _notified_exhausted_lock = threading.Lock()
 _notified_exhausted_files: Dict[str, Set[str]] = {}
+_auto_repaired_lock = threading.Lock()
+_auto_repaired_videos: Set[str] = set()
 
 
 def clear_notified_exhausted_files():
     """清理已告警的耗尽/熔断文件记录（主要供测试使用）"""
     with _notified_exhausted_lock:
         _notified_exhausted_files.clear()
+    with _auto_repaired_lock:
+        _auto_repaired_videos.clear()
 
 
 _soft_upload_lock = threading.Lock()
@@ -330,7 +334,7 @@ def is_unrecoverable_error(e: Union[Exception, str, None]) -> bool:
 
 @contextmanager
 def _hold_upload_filename_lock(file_path: str):
-    """修复阶段临时占用 upload_filename，避免并发/手动上传同时读取正在替换的文件。"""
+    """修复阶段尝试占用 upload_filename；仅当本恢复流程成功登记所有权时才 yield True。"""
     base_name = os.path.normpath(os.path.splitext(file_path)[0])
     added = False
     with NamedLock('upload_filename'):
@@ -339,7 +343,7 @@ def _hold_upload_filename_lock(file_path: str):
             current.append(base_name)
             added = True
     try:
-        yield
+        yield added
     finally:
         if added:
             with NamedLock('upload_filename'):
@@ -350,18 +354,29 @@ def _hold_upload_filename_lock(file_path: str):
                     pass
 
 
-def _delete_corrupt_part_and_danmaku(item: UploadBase.FileInfo) -> None:
-    """磁盘空间不足无法修复时，删除明确损坏的分P及其同名弹幕并清理计数。"""
-    for path in (item.video, item.danmaku):
-        if path and os.path.exists(path):
-            try:
-                os.remove(path)
-                logger.warning(f'已删除损坏分P/关联文件（磁盘空间不足以修复）: {path}')
-            except OSError:
-                logger.warning(f'删除损坏分P/关联文件失败: {path}', exc_info=True)
+def _delete_corrupt_part_and_danmaku(item: UploadBase.FileInfo) -> bool:
+    """磁盘空间不足无法修复时，删除明确损坏的分P及其同名弹幕并清理计数；主文件未删除成功时返回 False。"""
+    if item.video and os.path.exists(item.video):
+        try:
+            os.remove(item.video)
+            logger.warning(f'已删除损坏分P（磁盘空间不足以修复）: {item.video}')
+        except OSError:
+            logger.warning(f'删除损坏分P失败: {item.video}', exc_info=True)
+            return False
+    if os.path.exists(item.video):
+        return False
+    if item.danmaku and os.path.exists(item.danmaku):
+        try:
+            os.remove(item.danmaku)
+            logger.warning(f'已删除损坏分P关联弹幕: {item.danmaku}')
+        except OSError:
+            logger.warning(f'删除损坏分P关联弹幕失败: {item.danmaku}', exc_info=True)
     with NamedLock("file_upload_count"):
         file_upload_count = context.setdefault('file_upload_count', {})
         file_upload_count.pop(item.video, None)
+    with _auto_repaired_lock:
+        _auto_repaired_videos.discard(os.path.abspath(item.video))
+    return True
 
 
 def _transfer_upload_counts(old_video: str, new_videos: List[str]) -> None:
@@ -401,7 +416,20 @@ def _attempt_21588_recovery(
 
     target_item = affected_files[target_idx]
     target_name = os.path.basename(target_item.video)
-    with _hold_upload_filename_lock(target_item.video):
+    target_abs = os.path.abspath(target_item.video)
+    with _auto_repaired_lock:
+        if target_abs in _auto_repaired_videos:
+            return (
+                'abort',
+                affected_files,
+                f'第 {target_idx + 1}P（{target_name}）已执行过一次 21588 自动修复，再次提交仍报错，原文件已保留并熔断重试。',
+            )
+
+    with _hold_upload_filename_lock(target_item.video) as owned:
+        if not owned:
+            logger.warning(f"{name} 第 {target_idx + 1}P（{target_name}）正被其他上传流程占用，暂缓修复并跳过本次熔断")
+            return ('deferred', affected_files, '')
+
         outcome = repair_flv_with_mesio(
             target_item.video,
             disk_stop_threshold_gb=config.get('disk_stop_threshold_gb', 0) or 0,
@@ -409,50 +437,58 @@ def _attempt_21588_recovery(
             stop_event=_upload_shutdown_event,
         )
 
-    if outcome.status == 'repaired':
-        repaired_items: List[UploadBase.FileInfo] = []
-        for idx_out, out_path in enumerate(outcome.replaced_files):
-            if out_path == target_item.video:
-                repaired_items.append(target_item)
+        if outcome.status == 'repaired':
+            repaired_items: List[UploadBase.FileInfo] = []
+            for idx_out, out_path in enumerate(outcome.replaced_files):
+                if out_path == target_item.video:
+                    repaired_items.append(target_item)
+                else:
+                    xml_candidate = os.path.splitext(out_path)[0] + '.xml'
+                    danmaku = xml_candidate if idx_out == 0 and target_item.danmaku and os.path.exists(xml_candidate) else None
+                    repaired_items.append(UploadBase.FileInfo(video=out_path, danmaku=danmaku))
+            with _auto_repaired_lock:
+                for out_path in outcome.replaced_files:
+                    _auto_repaired_videos.add(os.path.abspath(out_path))
+            _transfer_upload_counts(target_item.video, outcome.replaced_files)
+            new_files = affected_files[:target_idx] + repaired_items + affected_files[target_idx + 1:]
+            logger.warning(f"{name} 第 {target_idx + 1}P（{target_name}）21588 自动修复完成，立即重传 1 次")
+            return ('retry', new_files, '')
+
+        if outcome.status == 'insufficient_disk':
+            if not _delete_corrupt_part_and_danmaku(target_item):
+                return (
+                    'abort',
+                    affected_files,
+                    f"磁盘空间不足，尝试删除损坏第 {target_idx + 1}P（{target_name}）失败，已熔断后续重试以防重复扫入。",
+                )
+            remaining_files = [item for idx, item in enumerate(affected_files) if idx != target_idx]
+            if remaining_files:
+                action_note = f"将立即使用剩余 {len(remaining_files)} 个完好分P自动重传 1 次。"
             else:
-                xml_candidate = os.path.splitext(out_path)[0] + '.xml'
-                danmaku = xml_candidate if idx_out == 0 and target_item.danmaku and os.path.exists(xml_candidate) else None
-                repaired_items.append(UploadBase.FileInfo(video=out_path, danmaku=danmaku))
-        _transfer_upload_counts(target_item.video, outcome.replaced_files)
-        new_files = affected_files[:target_idx] + repaired_items + affected_files[target_idx + 1:]
-        logger.warning(f"{name} 第 {target_idx + 1}P（{target_name}）21588 自动修复完成，立即重传 1 次")
-        return ('retry', new_files, '')
-
-    if outcome.status == 'insufficient_disk':
-        _delete_corrupt_part_and_danmaku(target_item)
-        remaining_files = [item for idx, item in enumerate(affected_files) if idx != target_idx]
-        if remaining_files:
-            action_note = f"将立即使用剩余 {len(remaining_files)} 个完好分P自动重传 1 次。"
-        else:
-            action_note = "该次投稿仅此 1P，已清理并结束本轮上传。"
-        send_notification(
-            title=f"biliup 磁盘不足丢弃损坏分P告警: {name}",
-            content=(
-                f"主播: {name}\nURL: {url}\n"
-                f"第 {target_idx + 1}P（{target_name}）存在时间戳跳变（21588），但{outcome.reason}。\n"
-                f"已直接删除该损坏分P以保护磁盘空间，{action_note}"
-            ),
-            streamer_name=name,
-            error_type="low_disk_corrupt_part_deleted",
-        )
-        if remaining_files:
-            logger.warning(
-                f"{name} 磁盘空间不足，已删除损坏第 {target_idx + 1}P（{target_name}），继续重传剩余 {len(remaining_files)} 个分P"
+                action_note = "该次投稿仅此 1P，已清理并结束本轮上传。"
+            send_notification(
+                title=f"biliup 磁盘不足丢弃损坏分P告警: {name}",
+                content=(
+                    f"主播: {name}\nURL: {url}\n"
+                    f"第 {target_idx + 1}P（{target_name}）存在时间戳跳变（21588），但{outcome.reason}。\n"
+                    f"已直接删除该损坏分P以保护磁盘空间，{action_note}"
+                ),
+                streamer_name=name,
+                error_type="low_disk_corrupt_part_deleted",
             )
-            return ('retry', remaining_files, '')
-        logger.warning(f"{name} 磁盘空间不足，已删除唯一损坏分P（{target_name}），结束本轮上传")
-        return ('done_empty', [], '')
+            if remaining_files:
+                logger.warning(
+                    f"{name} 磁盘空间不足，已删除损坏第 {target_idx + 1}P（{target_name}），继续重传剩余 {len(remaining_files)} 个分P"
+                )
+                return ('retry', remaining_files, '')
+            logger.warning(f"{name} 磁盘空间不足，已删除唯一损坏分P（{target_name}），结束本轮上传")
+            return ('done_empty', [], '')
 
-    return (
-        'abort',
-        affected_files,
-        f"尝试自动修复第 {target_idx + 1}P（{target_name}）未成功（{outcome.reason}），原文件已保留并熔断后续重试。",
-    )
+        return (
+            'abort',
+            affected_files,
+            f"尝试自动修复第 {target_idx + 1}P（{target_name}）未成功（{outcome.reason}），原文件已保留并熔断后续重试。",
+        )
 
 
 def _date_sort_key(date_val):
@@ -768,11 +804,22 @@ def process_upload(stream_info):
                             rec_action, next_files, detail = _attempt_21588_recovery(
                                 name, url, e, affected_files
                             )
+                            if _upload_shutdown_event.is_set():
+                                logger.info(f'{name} -> {url} 修复阶段收到停机信号，回退计数并保留原文件')
+                                _rollback_file_upload_counts(affected_files)
+                                expt = None
+                                filelist = None
+                                return
                             if detail:
                                 repair_detail = detail
                             if rec_action == 'retry':
                                 current_files = next_files
                                 continue
+                            if rec_action == 'deferred':
+                                _rollback_file_upload_counts(affected_files)
+                                expt = None
+                                filelist = None
+                                break
                             if rec_action == 'done_empty':
                                 expt = None
                                 filelist = None
@@ -855,6 +902,9 @@ def process_upload(stream_info):
             )
 
         if filelist:
+            with _auto_repaired_lock:
+                for item in filelist:
+                    _auto_repaired_videos.discard(os.path.abspath(item.video))
             if not webhook_failed:
                 resolved_name, _ = _resolve_streamer_entry(name, url)
                 uploaded(resolved_name, stream_info.get('live_cover_path'), filelist)

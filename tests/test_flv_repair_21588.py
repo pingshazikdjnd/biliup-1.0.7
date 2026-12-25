@@ -521,6 +521,230 @@ class TestFlvRepairAnd21588Recovery(unittest.TestCase):
         mock_notify.assert_called_once()
         self.assertEqual(mock_notify.call_args.kwargs['error_type'], 'unrecoverable_upload_error')
 
+    def test_upload_base_start_preserves_allowed_files_order_despite_new_birth_order(self):
+        class _DummyUpload(UploadBase):
+            def upload(self, file_list):
+                return file_list
+
+        f1 = UploadBase.FileInfo(video='p1.flv', danmaku=None)
+        f2 = UploadBase.FileInfo(video='p2.flv', danmaku=None)
+        f3 = UploadBase.FileInfo(video='p3.flv', danmaku=None)
+        up = _DummyUpload('tester', {'format_title': 't'})
+        context['upload_filename'] = []
+        # 即使重新扫描目录时因新建文件 birth time 变成 [p1, p3, p2]，也必须按 allowed_files 顺序上传
+        with patch.object(UploadBase, 'file_list', return_value=[f1, f3, f2]):
+            res = up.start(allowed_files=['p1.flv', 'p2.flv', 'p3.flv'])
+        self.assertEqual([item.video for item in res], ['p1.flv', 'p2.flv', 'p3.flv'])
+        self.assertEqual(up.last_claimed_videos, ['p1.flv', 'p2.flv', 'p3.flv'])
+
+    def test_repair_flv_multi_output_rolls_back_if_db_sync_fails(self):
+        target = os.path.join(self._tmpdir, 'part2.flv')
+        orig_bytes = _build_flv_bytes([(9, 0, b'v0' * 100)])
+        with open(target, 'wb') as f:
+            f.write(orig_bytes)
+
+        seg_a = _build_flv_bytes([(9, 0, b'v0' * 60), (9, 33, b'v1' * 60)])
+        seg_b = _build_flv_bytes([(9, 0, b'v2' * 60), (9, 33, b'v3' * 60)])
+
+        class _FakeSplitProc:
+            returncode = 0
+
+            def __init__(self, out_dir):
+                self.stdout = MagicMock()
+                self.stdout.read.return_value = 'split ok'
+                with open(os.path.join(out_dir, 'part2_p000.flv'), 'wb') as fa:
+                    fa.write(seg_a)
+                with open(os.path.join(out_dir, 'part2_p001.flv'), 'wb') as fb:
+                    fb.write(seg_b)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def poll(self):
+                return 0
+
+        with patch('biliup.engine.download._resolve_mesio_binary', return_value='/usr/local/bin/mesio'), \
+             patch('biliup.common.flv_repair.shutil.disk_usage', return_value=SimpleNamespace(free=2 * 1024 ** 3)), \
+             patch('biliup.common.flv_repair.subprocess.Popen', side_effect=lambda cmd, **kw: _FakeSplitProc(cmd[cmd.index('-o') + 1])), \
+             patch('biliup.common.flv_repair._sync_db_split_files', side_effect=RuntimeError('db locked')):
+            outcome = repair_flv_with_mesio(target)
+
+        self.assertEqual(outcome.status, 'repair_failed')
+        self.assertTrue(os.path.exists(target))
+        with open(target, 'rb') as f:
+            self.assertEqual(f.read(), orig_bytes)
+        self.assertFalse(os.path.exists(os.path.join(self._tmpdir, 'part2_repaired_p000.flv')))
+        self.assertFalse(os.path.exists(os.path.join(self._tmpdir, 'part2_repaired_p001.flv')))
+
+    @patch('biliup.handler.repair_flv_with_mesio')
+    @patch('biliup.handler.send_notification')
+    @patch('biliup.handler.uploaded')
+    @patch('biliup.handler.upload')
+    @patch('biliup.handler.UploadBase.file_list')
+    @patch('biliup.handler.UploadBase.get_max_upload_count')
+    def test_process_upload_21588_defers_when_upload_filename_already_claimed(
+        self, mock_get_count, mock_file_list, mock_upload, mock_uploaded, mock_notify, mock_repair
+    ):
+        f1 = UploadBase.FileInfo(video='p1.flv', danmaku=None)
+        f2 = UploadBase.FileInfo(video='p2.flv', danmaku=None)
+        mock_file_list.return_value = [f1, f2]
+        mock_get_count.return_value = 0
+        config['max_upload_limit'] = 7
+        config['auto_repair_flv'] = True
+        context['url_upload_count']['http://test.com'] = 0
+        context['file_upload_count'] = {'p1.flv': 1, 'p2.flv': 1}
+        context['upload_filename'] = ['p2']  # 模拟手动上传正在占用 p2
+        context['PluginInfo'] = MagicMock()
+        context['PluginInfo'].url_status = {'http://test.com': 2}
+
+        def _fail_21588(stream_info, target_files=None):
+            UploadBase._claim_state.last_claimed_videos = list(target_files)
+            raise Exception("{'code': 21588, 'message': '2P视频问题：该视频内部存在时间戳跳变'}")
+
+        mock_upload.side_effect = _fail_21588
+        process_upload(Event(UPLOAD, ({'name': 'tester', 'url': 'http://test.com', 'title': 't'},)))
+
+        mock_repair.assert_not_called()
+        mock_notify.assert_not_called()
+        mock_uploaded.assert_not_called()
+        self.assertEqual(context['file_upload_count']['p1.flv'], 0)
+        self.assertEqual(context['file_upload_count']['p2.flv'], 0)
+        self.assertEqual(context['upload_filename'], ['p2'])
+        context['upload_filename'] = []
+
+    @patch('biliup.handler.repair_flv_with_mesio')
+    @patch('biliup.handler.send_notification')
+    @patch('biliup.handler.uploaded')
+    @patch('biliup.handler.upload')
+    @patch('biliup.handler.UploadBase.file_list')
+    @patch('biliup.handler.UploadBase.get_max_upload_count')
+    def test_process_upload_21588_low_disk_delete_failure_keeps_exhausted(
+        self, mock_get_count, mock_file_list, mock_upload, mock_uploaded, mock_notify, mock_repair
+    ):
+        for fname in ('p1.flv', 'p2.flv', 'p2.xml'):
+            with open(fname, 'wb') as f:
+                f.write(b'dummy')
+        f1 = UploadBase.FileInfo(video='p1.flv', danmaku=None)
+        f2 = UploadBase.FileInfo(video='p2.flv', danmaku='p2.xml')
+        mock_file_list.return_value = [f1, f2]
+        mock_get_count.return_value = 0
+        config['max_upload_limit'] = 7
+        config['auto_repair_flv'] = True
+        context['url_upload_count']['http://test.com'] = 0
+        context['file_upload_count'] = {'p1.flv': 0, 'p2.flv': 0}
+        context['upload_filename'] = []
+        context['PluginInfo'] = MagicMock()
+        context['PluginInfo'].url_status = {'http://test.com': 2}
+
+        def _fail_21588(stream_info, target_files=None):
+            UploadBase._claim_state.last_claimed_videos = list(target_files)
+            raise Exception("{'code': 21588, 'message': '2P视频问题：该视频内部存在时间戳跳变'}")
+
+        mock_upload.side_effect = _fail_21588
+        mock_repair.return_value = RepairOutcome(status='insufficient_disk', reason='磁盘剩余空间不足')
+
+        with patch('biliup.handler.os.remove', side_effect=PermissionError('locked')):
+            process_upload(Event(UPLOAD, ({'name': 'tester', 'url': 'http://test.com', 'title': 't'},)))
+
+        self.assertTrue(os.path.exists('p2.flv'))
+        self.assertTrue(os.path.exists('p2.xml'))
+        self.assertEqual(context['file_upload_count']['p1.flv'], 7)
+        self.assertEqual(context['file_upload_count']['p2.flv'], 7)
+        mock_notify.assert_called_once()
+        self.assertEqual(mock_notify.call_args.kwargs['error_type'], 'unrecoverable_upload_error')
+
+    @patch('biliup.handler.repair_flv_with_mesio')
+    @patch('biliup.handler.send_notification')
+    @patch('biliup.handler.uploaded')
+    @patch('biliup.handler.upload')
+    @patch('biliup.handler.UploadBase.file_list')
+    @patch('biliup.handler.UploadBase.get_max_upload_count')
+    def test_process_upload_21588_shutdown_during_repair_rolls_back_without_alert(
+        self, mock_get_count, mock_file_list, mock_upload, mock_uploaded, mock_notify, mock_repair
+    ):
+        import biliup.handler as handler_mod
+
+        f1 = UploadBase.FileInfo(video='p1.flv', danmaku=None)
+        mock_file_list.return_value = [f1]
+        mock_get_count.return_value = 0
+        config['max_upload_limit'] = 7
+        config['auto_repair_flv'] = True
+        context['url_upload_count']['http://test.com'] = 0
+        context['file_upload_count'] = {'p1.flv': 1}
+        context['upload_filename'] = []
+        context['PluginInfo'] = MagicMock()
+        context['PluginInfo'].url_status = {'http://test.com': 2}
+
+        def _fail_21588(stream_info, target_files=None):
+            UploadBase._claim_state.last_claimed_videos = list(target_files)
+            raise Exception("{'code': 21588, 'message': '视频内部存在时间戳跳变'}")
+
+        def _repair_interrupted(*args, **kwargs):
+            handler_mod.request_upload_shutdown()
+            return RepairOutcome(status='repair_failed', reason='收到停机信号，中止 FLV 修复')
+
+        mock_upload.side_effect = _fail_21588
+        mock_repair.side_effect = _repair_interrupted
+        try:
+            process_upload(Event(UPLOAD, ({'name': 'tester', 'url': 'http://test.com', 'title': 't'},)))
+        finally:
+            handler_mod.reset_upload_shutdown()
+
+        mock_notify.assert_not_called()
+        mock_uploaded.assert_not_called()
+        self.assertEqual(context['file_upload_count']['p1.flv'], 0)
+
+    @patch('biliup.handler.repair_flv_with_mesio')
+    @patch('biliup.handler.send_notification')
+    @patch('biliup.handler.uploaded')
+    @patch('biliup.handler.upload')
+    @patch('biliup.handler.UploadBase.file_list')
+    @patch('biliup.handler.UploadBase.get_max_upload_count')
+    def test_process_upload_21588_does_not_re_repair_same_file_across_events(
+        self, mock_get_count, mock_file_list, mock_upload, mock_uploaded, mock_notify, mock_repair
+    ):
+        f1 = UploadBase.FileInfo(video='p1.flv', danmaku=None)
+        f2 = UploadBase.FileInfo(video='p2.flv', danmaku=None)
+        mock_file_list.return_value = [f1, f2]
+        mock_get_count.return_value = 0
+        config['max_upload_limit'] = 7
+        config['auto_repair_flv'] = True
+        context['url_upload_count']['http://test.com'] = 0
+        context['file_upload_count'] = {'p1.flv': 0, 'p2.flv': 0}
+        context['upload_filename'] = []
+        context['PluginInfo'] = MagicMock()
+        context['PluginInfo'].url_status = {'http://test.com': 2}
+
+        calls = []
+
+        def _upload_side_effect(stream_info, target_files=None):
+            calls.append(len(calls) + 1)
+            UploadBase._claim_state.last_claimed_videos = list(target_files)
+            if len(calls) == 2:
+                # 修复后的立即重试遇临时 502（可恢复网络抖动）
+                raise ConnectionResetError('502 Bad Gateway')
+            raise Exception("{'code': 21588, 'message': '2P视频问题：该视频内部存在时间戳跳变'}")
+
+        mock_upload.side_effect = _upload_side_effect
+        mock_repair.return_value = RepairOutcome(status='repaired', replaced_files=['p2.flv'])
+
+        # 第一次事件：21588 -> 修复 -> 重试遇 502（不丢弃已修文件，正常回落）
+        process_upload(Event(UPLOAD, ({'name': 'tester', 'url': 'http://test.com', 'title': 't'},)))
+        mock_repair.assert_called_once()
+        self.assertLess(context['file_upload_count']['p2.flv'], 7)
+        mock_notify.assert_not_called()
+
+        # 第二次事件：再次遇 21588，绝不会再次修复，直接熔断并告警
+        process_upload(Event(UPLOAD, ({'name': 'tester', 'url': 'http://test.com', 'title': 't'},)))
+        mock_repair.assert_called_once()
+        self.assertEqual(context['file_upload_count']['p1.flv'], 7)
+        self.assertEqual(context['file_upload_count']['p2.flv'], 7)
+        mock_notify.assert_called_once()
+        self.assertEqual(mock_notify.call_args.kwargs['error_type'], 'unrecoverable_upload_error')
+
     def test_validate_configuration_payload_auto_repair_flv(self):
         d1 = {'auto_repair_flv': True}
         _validate_configuration_payload(d1)

@@ -171,31 +171,26 @@ def _terminate_proc(proc: subprocess.Popen) -> None:
             pass
 
 
-def _sync_db_split_files(orig_path: str, new_paths: Sequence[str]) -> None:
-    """当 mesio 拆分出多段新文件名时，尽量同步更新 DB FileList，确保跨模板名反查仍能识别。"""
+def _sync_db_split_files(orig_path: str, new_paths: Sequence[str]) -> bool:
+    """当 mesio 拆分出多段新文件名时，同步更新 DB FileList，确保跨模板名反查仍能识别。"""
     if not new_paths:
-        return
-    try:
-        from biliup.database.db import SessionLocal
-        from biliup.database.models import FileList
-    except Exception:
-        return
+        return True
+    from biliup.database.db import SessionLocal
+    from biliup.database.models import FileList
 
     orig_name = os.path.basename(orig_path)
-    try:
-        with SessionLocal() as db:
-            matched_rows = db.query(FileList).filter(FileList.file == orig_name).all()
-            if not matched_rows:
-                return
-            streamer_ids = {row.streamer_info_id for row in matched_rows}
-            for row in matched_rows:
-                db.delete(row)
-            for sid in streamer_ids:
-                for p in new_paths:
-                    db.add(FileList(file=os.path.basename(p), streamer_info_id=sid))
-            db.commit()
-    except Exception:
-        logger.debug(f'同步更新拆分修复文件到数据库失败 ({orig_path})', exc_info=True)
+    with SessionLocal() as db:
+        matched_rows = db.query(FileList).filter(FileList.file == orig_name).all()
+        if not matched_rows:
+            return True
+        streamer_ids = {row.streamer_info_id for row in matched_rows}
+        for row in matched_rows:
+            db.delete(row)
+        for sid in streamer_ids:
+            for p in new_paths:
+                db.add(FileList(file=os.path.basename(p), streamer_info_id=sid))
+        db.commit()
+    return True
 
 
 def _allocate_sibling_paths(orig_path: str, count: int) -> List[str]:
@@ -443,7 +438,45 @@ def repair_flv_with_mesio(
                 reason=f'写回多段修复文件失败（已回滚，原文件未修改）: {exc}',
             )
 
-        _sync_db_split_files(target_path, moved_paths)
+        orig_backup = os.path.join(session_dir, '.orig_backup.flv')
+        try:
+            os.replace(target_path, orig_backup)
+        except Exception as exc:
+            for rollback_path in moved_paths:
+                try:
+                    if os.path.exists(rollback_path):
+                        os.remove(rollback_path)
+                except OSError:
+                    pass
+            return RepairOutcome(
+                status='repair_failed',
+                orig_size=orig_size,
+                free_bytes=free_bytes,
+                required_bytes=required_bytes,
+                reason=f'移除被拆分的原损坏文件失败（已回滚，原文件保留）: {exc}',
+            )
+
+        try:
+            _sync_db_split_files(target_path, moved_paths)
+        except Exception as exc:
+            try:
+                os.replace(orig_backup, target_path)
+            except Exception:
+                logger.warning(f'回滚原损坏文件失败: {target_path}', exc_info=True)
+            for rollback_path in moved_paths:
+                try:
+                    if os.path.exists(rollback_path):
+                        os.remove(rollback_path)
+                except OSError:
+                    pass
+            return RepairOutcome(
+                status='repair_failed',
+                orig_size=orig_size,
+                free_bytes=free_bytes,
+                required_bytes=required_bytes,
+                reason=f'登记多段修复文件到数据库失败（已回滚并保留原文件）: {exc}',
+            )
+
         orig_xml = os.path.splitext(target_path)[0] + '.xml'
         if os.path.isfile(orig_xml):
             first_xml = os.path.splitext(moved_paths[0])[0] + '.xml'
@@ -452,10 +485,6 @@ def repair_flv_with_mesio(
                     os.replace(orig_xml, first_xml)
                 except OSError:
                     pass
-        try:
-            os.remove(target_path)
-        except OSError:
-            logger.warning(f'删除已拆分的原损坏文件失败: {target_path}', exc_info=True)
         return RepairOutcome(
             status='repaired',
             replaced_files=moved_paths,
