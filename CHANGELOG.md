@@ -8,6 +8,12 @@
 
 # 更新日志
 
+## 1.5.1
+
+### Patch Changes
+
+- fix(upload): B站 21588 时间戳跳变熔断止损与可选 mesio 自动修复重传 (#63)
+
 ## 1.5.0
 
 ### Minor Changes
